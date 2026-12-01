@@ -32,7 +32,13 @@
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "sharp": "^0.35.5",
-    "vite": "^8.3.0"
+    "vite": "^8.3.0",
+    "path": "^0.12.7",
+    "child_process": "^1.0.2",
+    "https": "^1.0.0",
+    "fs": "^0.0.1-security",
+    "os": "^0.1.2",
+    "url": "^0.11.4"
   },
   "devDependencies": {
     "@types/node": "^22.14.0",
