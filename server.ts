@@ -1822,8 +1822,16 @@ setInterval(() => {
   }
 }, 25000);
 
+const keepAliveConfig = {
+  enabled: true,
+  currentIntervalMs: 240000, // default 4 minutes
+  baseIntervalMs: 240000,
+  minIntervalMs: 60000, // 1 min under high latency / cold start
+  maxIntervalMs: 300000, // 5 min max
+};
+
 const keepAliveStats = {
-  intervalSeconds: 45,
+  intervalSeconds: 240,
   cyclesCompleted: 0,
   lastCycleAt: null as string | null,
   lastLocalPingOk: false,
@@ -1832,77 +1840,107 @@ const keepAliveStats = {
   lastTunnelPingOk: false,
   lastCloudSqlHeartbeatAt: null as string | null,
   lastSignalReceived: null as string | null,
+  dynamicAdjustmentNotice: 'Normal (4m interval)',
 };
 
+let keepAliveTimer: ReturnType<typeof setTimeout> | null = null;
+
 async function runKeepAliveHeartbeatCycle() {
+  if (!keepAliveConfig.enabled) {
+    scheduleNextKeepAlive(240000);
+    return;
+  }
+
   const nginxPort = Number(process.env.NGINX_PORT) || 8080;
   const appUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
 
-  const tasks: Array<Promise<void>> = [
-    // 1. Direct Express port keep-alive
-    fetch(`http://127.0.0.1:${serverPort}/api/health`, {
+  const tStart = Date.now();
+  const tasks: Array<Promise<{ name: string; ok: boolean; latency: number; status?: number }>> = [
+    // 1. Direct Express port keep-alive /ping endpoint
+    fetch(`http://127.0.0.1:${serverPort}/api/ping`, {
       headers: { 'x-keepalive': '1' },
       signal: AbortSignal.timeout(5000),
     })
-      .then((r) => {
-        keepAliveStats.lastLocalPingOk = r.ok;
-      })
-      .catch(() => {
-        keepAliveStats.lastLocalPingOk = false;
-      }),
+      .then((r) => ({ name: 'local', ok: r.ok, latency: Date.now() - tStart }))
+      .catch(() => ({ name: 'local', ok: false, latency: 9999 })),
 
-    // 2. Nginx reverse proxy (port 8080) keep-alive (prevents nginx 300s proxy_read_timeout / idle drop)
-    fetch(`http://127.0.0.1:${nginxPort}/api/health`, {
+    // 2. Nginx reverse proxy (port 8080) /ping endpoint keep-alive
+    fetch(`http://127.0.0.1:${nginxPort}/api/ping`, {
       headers: { 'x-keepalive': '1' },
       signal: AbortSignal.timeout(5000),
     })
-      .then((r) => {
-        keepAliveStats.lastNginxPingOk = r.ok;
-      })
-      .catch(() => {
-        keepAliveStats.lastNginxPingOk = false;
-      }),
+      .then((r) => ({ name: 'nginx', ok: r.ok, latency: Date.now() - tStart }))
+      .catch(() => ({ name: 'nginx', ok: false, latency: 9999 })),
 
     // 3. Public Tunnel (Zrok / Cloudflare) external keep-alive
     pingZrokPublicHealth()
-      .then((ok) => {
-        keepAliveStats.lastTunnelPingOk = ok;
-      })
-      .catch(() => {
-        keepAliveStats.lastTunnelPingOk = false;
-      }),
+      .then((ok) => ({ name: 'tunnel', ok, latency: Date.now() - tStart }))
+      .catch(() => ({ name: 'tunnel', ok: false, latency: 9999 })),
   ];
 
-  // 4. External Cloud Run ingress ping via APP_URL (counts as active external HTTP request on Cloud Run revision)
+  // 4. External Cloud Run ingress ping via APP_URL (/api/ping)
   if (appUrl && /^https?:\/\//i.test(appUrl)) {
     tasks.push(
-      fetch(`${appUrl}/api/health`, {
+      fetch(`${appUrl}/api/ping`, {
         method: 'GET',
         redirect: 'manual',
-        headers: { 'User-Agent': 'WhatsOmni-KeepAlive/1.0' },
+        headers: { 'User-Agent': 'WhatsOmni-KeepAlive/dynamic' },
         signal: AbortSignal.timeout(6000),
       })
-        .then((r) => {
-          keepAliveStats.lastCloudRunIngressStatus = r.status;
-        })
-        .catch(() => {
-          keepAliveStats.lastCloudRunIngressStatus = 0;
-        })
+        .then((r) => ({ name: 'ingress', ok: r.ok, latency: Date.now() - tStart, status: r.status }))
+        .catch(() => ({ name: 'ingress', ok: false, latency: 9999, status: 0 }))
     );
   }
 
-  await Promise.allSettled(tasks);
+  const results = await Promise.allSettled(tasks);
+  let maxLatency = 0;
+  let coldStartDetected = false;
+
+  for (const res of results) {
+    if (res.status === 'fulfilled') {
+      const val = res.value;
+      if (val.name === 'local') keepAliveStats.lastLocalPingOk = val.ok;
+      if (val.name === 'nginx') keepAliveStats.lastNginxPingOk = val.ok;
+      if (val.name === 'tunnel') keepAliveStats.lastTunnelPingOk = val.ok;
+      if (val.name === 'ingress') {
+        keepAliveStats.lastCloudRunIngressStatus = val.status || 0;
+        if (val.status === 302 || val.status === 401 || val.status === 403) {
+          coldStartDetected = true; // Google IAP / Cloud Run auth challenge indicates cold start redirect
+        }
+      }
+      if (val.latency > maxLatency) maxLatency = val.latency;
+    }
+  }
+
+  // Dynamic interval adjustment logic
+  // If latency > 1200ms or cold start detected, shorten ping interval to 1 min (60,000ms) to keep container warm.
+  // Otherwise, smoothly scale back to 4 minutes (240,000ms).
+  if (maxLatency > 1200 || coldStartDetected || !keepAliveStats.lastLocalPingOk) {
+    keepAliveConfig.currentIntervalMs = keepAliveConfig.minIntervalMs;
+    keepAliveStats.dynamicAdjustmentNotice = `High Latency / Cold Start (${maxLatency}ms). Interval shortened to 1m.`;
+  } else {
+    keepAliveConfig.currentIntervalMs = keepAliveConfig.baseIntervalMs;
+    keepAliveStats.dynamicAdjustmentNotice = `Stable (${maxLatency}ms). Standard 4m interval.`;
+  }
+
   keepAliveStats.cyclesCompleted++;
   keepAliveStats.lastCycleAt = new Date().toISOString();
+  keepAliveStats.intervalSeconds = Math.round(keepAliveConfig.currentIntervalMs / 1000);
+
+  scheduleNextKeepAlive(keepAliveConfig.currentIntervalMs);
 }
 
-// Execute keep-alive heartbeat 5s after boot and every 45s continuously (well below 300s / 5-min idle timeout)
+function scheduleNextKeepAlive(delayMs: number) {
+  if (keepAliveTimer) clearTimeout(keepAliveTimer);
+  keepAliveTimer = setTimeout(() => {
+    runKeepAliveHeartbeatCycle().catch(() => {});
+  }, delayMs);
+}
+
+// Start keep-alive heartbeat loop after 5 seconds
 setTimeout(() => {
   runKeepAliveHeartbeatCycle().catch(() => {});
 }, 5000);
-setInterval(() => {
-  runKeepAliveHeartbeatCycle().catch(() => {});
-}, 45000);
 
 // 24/7 Zrok Watchdog (auto-restarts Zrok tunnel if autoStart is true, tunnel dropped, and not in 429 cooldown)
 setInterval(async () => {
@@ -1986,6 +2024,7 @@ async function startServer() {
       !req.url.startsWith('/api/whatsapp/status') &&
       !req.url.startsWith('/api/cloudsql/stats') &&
       !req.url.startsWith('/api/health') &&
+      !req.url.startsWith('/api/ping') &&
       !req.url.startsWith('/api/keepalive/status')
     ) {
       console.log(`[HTTP] ${req.method} ${req.url}`);
@@ -1995,12 +2034,14 @@ async function startServer() {
 
   app.use(express.json({ limit: '20mb' }));
 
-  // Lightweight readiness endpoint (skips verbose HTTP logs on keep-alive pings)
-  app.get('/api/health', (req, res) => {
+  // Dedicated keep-alive heartbeat ping endpoint (every 4 minutes)
+  app.get('/api/ping', (req, res) => {
     res.json({
       ok: true,
+      service: 'WhatsOmni AI KeepAlive',
+      pingAt: new Date().toISOString(),
       uptimeSeconds: Math.floor((Date.now() - serverStartTime) / 1000),
-      keepAliveCycles: keepAliveStats.cyclesCompleted,
+      cyclesCompleted: keepAliveStats.cyclesCompleted,
     });
   });
 
@@ -2015,8 +2056,26 @@ async function startServer() {
         nginx: Number(process.env.NGINX_PORT) || 8080,
       },
       cloudRunTimeoutSeconds: Number(process.env.CLOUD_RUN_TIMEOUT_SECONDS) || 3600,
+      enabled: keepAliveConfig.enabled,
+      currentIntervalMs: keepAliveConfig.currentIntervalMs,
       keepAlive: keepAliveStats,
       lastShutdownEvent: lastShutdown ? JSON.parse(lastShutdown) : null,
+    });
+  });
+
+  // Toggle Keep-Alive background activity
+  app.post('/api/keepalive/toggle', (req, res) => {
+    const { enabled } = req.body || {};
+    if (typeof enabled === 'boolean') {
+      keepAliveConfig.enabled = enabled;
+      if (enabled) {
+        scheduleNextKeepAlive(1000);
+      }
+    }
+    res.json({
+      success: true,
+      enabled: keepAliveConfig.enabled,
+      intervalSeconds: keepAliveStats.intervalSeconds,
     });
   });
 
@@ -2503,6 +2562,14 @@ async function startServer() {
         autoAvatarEnabled: aiSettings.autoAvatarEnabled,
         autoAvatarBatchCount: autoAvatarBatch.length,
         autoAvatarBatchIndex,
+        keepAlive: {
+          enabled: keepAliveConfig.enabled,
+          intervalSeconds: keepAliveStats.intervalSeconds,
+          currentIntervalMs: keepAliveConfig.currentIntervalMs,
+          cyclesCompleted: keepAliveStats.cyclesCompleted,
+          dynamicAdjustmentNotice: keepAliveStats.dynamicAdjustmentNotice,
+          lastCycleAt: keepAliveStats.lastCycleAt,
+        },
         autoHealLogs: cdAutoHealLogs.slice(0, 15),
       });
     } catch (err: any) {
