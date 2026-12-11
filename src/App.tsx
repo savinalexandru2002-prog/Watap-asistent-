@@ -451,6 +451,25 @@ export default function App() {
 
   const inFlightRequestsRef = useRef<Set<string>>(new Set());
 
+  // Apeluri API cu autentificare: token Firebase ID când utilizatorul e
+  // logat cu Google, sau X-Admin-Token (ADMIN_API_TOKEN din .env, introdus
+  // o dată la loginul direct) pentru „Intră Direct ca Alexandru".
+  // Rutele sensibile (POST) cer una dintre ele, altfel răspund 401.
+  const authedFetch = async (url: string, options?: RequestInit): Promise<Response> => {
+    const headers = new Headers(options?.headers || {});
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (token) headers.set('Authorization', `Bearer ${token}`);
+    } catch {}
+    if (!headers.has('Authorization')) {
+      try {
+        const adminToken = localStorage.getItem('alexia_admin_token');
+        if (adminToken) headers.set('X-Admin-Token', adminToken);
+      } catch {}
+    }
+    return fetch(url, { ...options, headers });
+  };
+
   const fetchJsonSafe = async <T = any>(
     url: string,
     options?: RequestInit,
@@ -462,7 +481,7 @@ export default function App() {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const res = await fetch(url, { ...options, signal: controller.signal });
+      const res = await authedFetch(url, { ...options, signal: controller.signal });
       const contentType = res.headers.get('content-type') || '';
       if (!res.ok || !contentType.includes('application/json')) {
         if ([502, 503, 504, 429].includes(res.status) || !contentType.includes('application/json')) {
@@ -522,7 +541,7 @@ export default function App() {
     }
 
     try {
-      const res = await fetch('/api/cd/execute', {
+      const res = await authedFetch('/api/cd/execute', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ command: targetCmd }),
@@ -568,7 +587,7 @@ export default function App() {
       { id: Date.now().toString(), text: '[AUTONOMOUS_REPAIR] AI "cd" declanșează auto-repararea sistemului...', sender: 'system', time: timeStr },
     ]);
     try {
-      const res = await fetch('/api/cd/auto-heal', { method: 'POST' });
+      const res = await authedFetch('/api/cd/auto-heal', { method: 'POST' });
       const data = await res.json();
       if (data.success && data.logs) {
         setCdTerminalLogs((prev) => [
@@ -592,7 +611,7 @@ export default function App() {
     setTestMsgLoading(true);
     setTestMsgReply(null);
     try {
-      const res = await fetch('/api/ai/test-reply', {
+      const res = await authedFetch('/api/ai/test-reply', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: testMsgInput, senderName: user?.displayName || 'Alexandru' }),
@@ -628,7 +647,7 @@ export default function App() {
     const excludeList = isNextPage ? seenGalleryUrls : [];
 
     try {
-      const res = await fetch('/api/ai/search-images', {
+      const res = await authedFetch('/api/ai/search-images', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -683,7 +702,7 @@ export default function App() {
       setCurrentAvatarUrl(selfHealed10[0]);
 
       // Silently invoke backend autonomous self-repair
-      fetch('/api/cd/auto-heal', { method: 'POST' }).catch(() => {});
+      authedFetch('/api/cd/auto-heal', { method: 'POST' }).catch(() => {});
     } finally {
       setGeneratingAvatar(false);
     }
@@ -743,7 +762,7 @@ export default function App() {
     }
     setZrokActionLoading(true);
     try {
-      const res = await fetch('/api/zrok/enable', {
+      const res = await authedFetch('/api/zrok/enable', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token: zrokTokenInput.trim() }),
@@ -766,7 +785,7 @@ export default function App() {
     setZrokActionLoading(true);
     setActionNotice({ type: 'info', text: 'Se pornește tunelul public Zrok pentru întregul site...' });
     try {
-      const res = await fetch('/api/zrok/start', {
+      const res = await authedFetch('/api/zrok/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -797,7 +816,7 @@ export default function App() {
   const handleStopZrok = async () => {
     setZrokActionLoading(true);
     try {
-      const res = await fetch('/api/zrok/stop', { method: 'POST' });
+      const res = await authedFetch('/api/zrok/stop', { method: 'POST' });
       const data = await res.json();
       setZrokStatus(data);
       setActionNotice({ type: 'info', text: 'Tunelul Zrok a fost oprit.' });
@@ -811,7 +830,7 @@ export default function App() {
   const handleDisableZrok = async () => {
     setZrokActionLoading(true);
     try {
-      const res = await fetch('/api/zrok/disable', { method: 'POST' });
+      const res = await authedFetch('/api/zrok/disable', { method: 'POST' });
       const data = await res.json();
       setZrokStatus(data);
       setZrokCustomNameInput('');
@@ -834,7 +853,7 @@ export default function App() {
   const handleTestZrok = async () => {
     setZrokTestLoading(true);
     try {
-      const res = await fetch('/api/zrok/test', { method: 'POST' });
+      const res = await authedFetch('/api/zrok/test', { method: 'POST' });
       const data = await res.json();
       setZrokTestReport(data);
       await fetchZrokStatus();
@@ -1011,7 +1030,7 @@ export default function App() {
       text: 'Se caută pe internet AI-ii vechi și noi și se actualizează toate cele 6 pagini...',
     });
     try {
-      const res = await fetch('/api/app/daily-sync/run', { method: 'POST' });
+      const res = await authedFetch('/api/app/daily-sync/run', { method: 'POST' });
       const data = await res.json();
       if (res.ok && data.success && data.sync) {
         setDailySync(data.sync);
@@ -1083,7 +1102,7 @@ export default function App() {
     if (!councilPrompt.trim() || councilRunning) return;
     setCouncilRunning(true);
     try {
-      const res = await fetch('/api/ai/generate', {
+      const res = await authedFetch('/api/ai/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1116,7 +1135,7 @@ export default function App() {
     setEvolvingNow(true);
     setActionNotice({ type: 'info', text: 'Consiliul Global Multi-AI auditează și optimizează aplicația...' });
     try {
-      const res = await fetch('/api/ai/council-evolve', {
+      const res = await authedFetch('/api/ai/council-evolve', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
@@ -1195,7 +1214,7 @@ export default function App() {
   const handleToggleVip = async (sender: string, senderName?: string | null) => {
     setVipActionLoading(true);
     try {
-      const res = await fetch('/api/contacts/vip/toggle', {
+      const res = await authedFetch('/api/contacts/vip/toggle', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ jid: sender, name: senderName || sender }),
@@ -1222,7 +1241,7 @@ export default function App() {
     if (!newVipPhone.trim() && !newVipName.trim()) return;
     setVipActionLoading(true);
     try {
-      const res = await fetch('/api/contacts/vip/add', {
+      const res = await authedFetch('/api/contacts/vip/add', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1250,7 +1269,7 @@ export default function App() {
   const handleDeleteVip = async (id: string, name?: string) => {
     setVipActionLoading(true);
     try {
-      const res = await fetch(`/api/contacts/vip/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const res = await authedFetch(`/api/contacts/vip/${encodeURIComponent(id)}`, { method: 'DELETE' });
       const data = await res.json();
       if (data.success) {
         setVipContacts(data.contacts);
@@ -1296,7 +1315,7 @@ export default function App() {
     }
   };
 
-  const handleDirectLogin = (name: string = 'Alexandru', email: string = 'savinalexandru2002@gmail.com') => {
+  const handleDirectLogin = (adminToken?: string, name: string = 'Alexandru', email: string = 'savinalexandru2002@gmail.com') => {
     const adminUser: AppUser = {
       uid: 'alexandru_admin',
       email,
@@ -1305,6 +1324,10 @@ export default function App() {
     };
     try {
       localStorage.setItem('alexia_active_user', JSON.stringify(adminUser));
+      // Tokenul admin (ADMIN_API_TOKEN din .env) se păstrează doar în
+      // acest browser și se trimite ca X-Admin-Token la rutele protejate.
+      if (adminToken) localStorage.setItem('alexia_admin_token', adminToken);
+      else localStorage.removeItem('alexia_admin_token');
     } catch {}
     setUser(adminUser);
     setAuthLoading(false);
@@ -1315,6 +1338,7 @@ export default function App() {
   const handleLogout = async () => {
     try {
       localStorage.removeItem('alexia_active_user');
+      localStorage.removeItem('alexia_admin_token');
       setUser(null);
       await signOut(auth);
     } catch {}
@@ -1324,7 +1348,7 @@ export default function App() {
     setSavingSettings(true);
     const newSettings = { ...aiSettings, ...updates };
     try {
-      const res = await fetch('/api/ai/settings', {
+      const res = await authedFetch('/api/ai/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(newSettings),
@@ -1345,7 +1369,7 @@ export default function App() {
     setLoading(true);
     setActionNotice({ type: 'info', text: 'Se reinițializează conexiunea WhatsApp...' });
     try {
-      const res = await fetch('/api/whatsapp/restart-session', { method: 'POST' });
+      const res = await authedFetch('/api/whatsapp/restart-session', { method: 'POST' });
       const data = await res.json();
       if (data.success) {
         setActionNotice({ type: 'success', text: 'Sesiune reinițializată. Codul nou este pregătit.' });
@@ -1364,7 +1388,7 @@ export default function App() {
     setPairingError(null);
     setLoading(true);
     try {
-      const res = await fetch('/api/whatsapp/switch-method', {
+      const res = await authedFetch('/api/whatsapp/switch-method', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ method: targetMethod }),
@@ -1409,7 +1433,7 @@ export default function App() {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 32000);
     try {
-      const res = await fetch('/api/whatsapp/request-pairing-code', {
+      const res = await authedFetch('/api/whatsapp/request-pairing-code', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ phoneNumber: targetPhone }),
@@ -1455,7 +1479,7 @@ export default function App() {
     setActionNotice(null);
     setStatus((prev) => ({ ...prev, pairingCode: null, pairingPhone: null }));
     try {
-      await fetch('/api/whatsapp/clear-pairing-code', { method: 'POST' });
+      await authedFetch('/api/whatsapp/clear-pairing-code', { method: 'POST' });
     } catch {}
   };
 
@@ -1524,7 +1548,7 @@ export default function App() {
           r.onload = () => resolve(String(r.result || ''));
           r.readAsDataURL(file);
         });
-        const convRes = await fetch('/api/images/convert', {
+        const convRes = await authedFetch('/api/images/convert', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ imageData: rawDataUrl }),
@@ -1546,7 +1570,7 @@ export default function App() {
     setUpdatingAvatar(true);
     setActionNotice({ type: 'info', text: 'Se transmite poza către profilul WhatsApp...' });
     try {
-      const res = await fetch('/api/whatsapp/update-avatar', {
+      const res = await authedFetch('/api/whatsapp/update-avatar', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ avatarUrl: currentAvatarUrl }),
@@ -1594,7 +1618,7 @@ export default function App() {
     setUpdatingAvatar(true);
     setActionNotice({ type: 'info', text: 'Se aplică următoarea poză din lotul tematic...' });
     try {
-      const res = await fetch('/api/whatsapp/trigger-auto-avatar', { method: 'POST' });
+      const res = await authedFetch('/api/whatsapp/trigger-auto-avatar', { method: 'POST' });
       const data = await res.json();
       if (data.success) {
         if (data.url) setCurrentAvatarUrl(data.url);
@@ -1640,7 +1664,7 @@ export default function App() {
         loginError={loginError}
         loginLoading={loginLoading}
         onGoogleLogin={handleLogin}
-        onDirectAdminLogin={() => handleDirectLogin('Alexandru', 'savinalexandru2002@gmail.com')}
+        onDirectAdminLogin={(token) => handleDirectLogin(token)}
       />
     );
   }
@@ -1975,7 +1999,7 @@ export default function App() {
                       onClick={async () => {
                         setLoading(true);
                         setActionNotice({ type: 'info', text: 'Se reconectează sesiunea din Cloud SQL...' });
-                        await fetch('/api/whatsapp/reconnect', { method: 'POST' });
+                        await authedFetch('/api/whatsapp/reconnect', { method: 'POST' });
                         setTimeout(fetchStatus, 1800);
                         setLoading(false);
                       }}
@@ -3768,7 +3792,7 @@ export default function App() {
                         onClick={async () => {
                           const nextState = !(cdStatus?.keepAlive?.enabled ?? true);
                           try {
-                            const res = await fetch('/api/keepalive/toggle', {
+                            const res = await authedFetch('/api/keepalive/toggle', {
                               method: 'POST',
                               headers: { 'Content-Type': 'application/json' },
                               body: JSON.stringify({ enabled: nextState }),
@@ -3973,7 +3997,7 @@ export default function App() {
                           const checked = e.target.checked;
                           setZrokAutoStartInput(checked);
                           try {
-                            await fetch('/api/zrok/preferences', {
+                            await authedFetch('/api/zrok/preferences', {
                               method: 'POST',
                               headers: { 'Content-Type': 'application/json' },
                               body: JSON.stringify({ autoStart: checked }),

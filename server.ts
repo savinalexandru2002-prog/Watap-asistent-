@@ -23,6 +23,7 @@ import { saveWaMessage, getRecentWaMessages, countWaMessages } from './src/db/me
 import {
   getWorldAiProvidersStatus,
   runWorldAiSwarm,
+  runSingleAiReply,
   runGlobalAiSelfRepairEngine,
   callGitHubModelsApi,
   AutonomousRepairReport,
@@ -39,6 +40,7 @@ import {
   autoStartZrokIfConfigured,
 } from './src/lib/zrokManager.ts';
 import { generateWhatsAppVoiceNote, generateWhatsAppVideoClip } from './src/lib/mediaGenerator.ts';
+import { requireAdmin } from './src/middleware/auth.ts';
 
 dotenv.config();
 
@@ -131,6 +133,43 @@ function addWaLog(msg: string) {
   if (waState.logs.length > 120) waState.logs.pop();
 }
 
+// Setări AI și contacte VIP (din DB, cu aceleași defaulturi ca dashboardul).
+// vipOnly:false înseamnă botul răspunde tuturor; vipOnly:true înseamnă
+// răspunde doar contactelor VIP active.
+interface AiSettings {
+  autoAvatarEnabled: boolean;
+  autoAvatarInterval: number;
+  autoAvatarQuery: string;
+  activeProvider: string;
+  vipOnly: boolean;
+}
+
+const DEFAULT_AI_SETTINGS: AiSettings = {
+  autoAvatarEnabled: true,
+  autoAvatarInterval: 60,
+  autoAvatarQuery: 'peisaj natura',
+  activeProvider: 'swarm',
+  vipOnly: false,
+};
+
+const DEFAULT_VIP_CONTACTS = [{ phone: '40751391684', name: 'Alexandru', active: true }];
+
+async function getAiSettings(): Promise<AiSettings> {
+  try {
+    const stored = await getSetting('ai_settings');
+    if (stored) return { ...DEFAULT_AI_SETTINGS, ...JSON.parse(stored) };
+  } catch {}
+  return { ...DEFAULT_AI_SETTINGS };
+}
+
+async function getVipContacts(): Promise<Array<{ phone: string; name: string; active: boolean }>> {
+  try {
+    const stored = await getSetting('vip_contacts');
+    if (stored) return JSON.parse(stored);
+  } catch {}
+  return [...DEFAULT_VIP_CONTACTS];
+}
+
 async function generateVideoHelper(promptText: string, replyText: string) {
   const fetchImages = async (q: string) => [
     `https://image.pollinations.ai/prompt/${encodeURIComponent(q + ' cinematic 4k')}?width=1024&height=1024&nologo=true`,
@@ -208,14 +247,11 @@ async function initWhatsAppSocket() {
 
     sock.ev.on('creds.update', async () => {
       await saveCreds();
-      // Back up credentials securely into database for auto-repair
-      try {
-        const credsPath = path.join(AUTH_DIR, 'creds.json');
-        if (fs.existsSync(credsPath)) {
-          const credsData = fs.readFileSync(credsPath, 'utf8');
-          await setSetting('baileys_creds_v2', credsData);
-        }
-      } catch {}
+      // NU mai copiem sesiunea WhatsApp în baza de date: credențialele
+      // de sesiune nu au ce căuta în app_settings (baileys_creds_v2).
+      // Ele rămân doar în baileys_auth/ local. Rândurile vechi
+      // baileys_creds_v2 din DB trebuie șterse manual de utilizator:
+      // DELETE FROM app_settings WHERE key = 'baileys_creds_v2';
     });
 
     sock.ev.on('connection.update', async (update) => {
@@ -289,15 +325,25 @@ async function initWhatsAppSocket() {
           isFromMe: false,
         });
 
-        // Autonomous reply via Global Multi-AI Swarm (using all AIs in the world)
+        // vipOnly: când e activat din dashboard, botul răspunde doar
+        // contactelor VIP active; restul mesajelor se salvează, dar nu
+        // primesc răspuns automat.
+        const aiSettings = await getAiSettings();
+        if (aiSettings.vipOnly) {
+          const vips = await getVipContacts();
+          const isVip = vips.some((v) => v.active && v.phone.replace(/\D/g, '') === senderPhone.replace(/\D/g, ''));
+          if (!isVip) continue;
+        }
+
+        // Răspuns normal cu UN SINGUR apel AI (regula proiectului):
+        // gemini-2.5-flash-lite -> flash -> 1.5-flash, cu fallback 429
+        // (cooldown 60s -> GitHub Models -> Pollinations). Nu swarm.
         try {
-          const aiResponse = await runWorldAiSwarm({
+          const aiResponse = await runSingleAiReply({
             prompt: `Mesaj de la ${senderName}: "${body}"`,
-            provider: 'swarm',
             systemInstruction: `Ești Alexandru pe WhatsApp. Răspunde cald, natural, concis (1-2 propoziții) și politicos în limba română, exact cum vorbește Alexandru cu apropiații săi.`,
             ai,
             unavailableIds: unavailableModelIds,
-            compactMode: true,
           });
 
           if (aiResponse && aiResponse.text) {
@@ -412,6 +458,39 @@ async function runAutonomousWatchdog() {
   }
 }
 
+// Auto-avatar real: descarcă imaginea tematică curentă (aceeași sursă ca
+// /api/ai/search-images — prima imagine Pollinations pentru temă) și o
+// pune ca poză de profil WhatsApp. Funcționează doar cu sesiune conectată.
+let lastAutoAvatarAt = 0;
+
+async function runAutoAvatarOnce(): Promise<{ ok: boolean; status: number; error?: string; query?: string }> {
+  const settings = await getAiSettings();
+  if (!settings.autoAvatarEnabled) {
+    return { ok: false, status: 400, error: 'Auto-avatar este dezactivat din setări.' };
+  }
+  if (!waState.sock || waState.status !== 'connected' || !waState.sock.user?.id) {
+    return { ok: false, status: 503, error: 'WhatsApp nu este conectat. Scanează mai întâi codul QR.' };
+  }
+  const query = (settings.autoAvatarQuery || 'peisaj natura').trim();
+  try {
+    const encodedPrompt = encodeURIComponent(
+      `${query} masterpiece award winning wallpaper, high resolution photographic art, theme: ${query}`
+    );
+    const imageUrl = `https://image.pollinations.ai/prompt/${encodedPrompt}?width=1024&height=1024&nologo=true&seed=${Date.now()}`;
+    const resp = await fetch(imageUrl);
+    if (!resp.ok) {
+      return { ok: false, status: 502, error: 'Nu am putut descărca imaginea pentru avatar.' };
+    }
+    const buf = Buffer.from(await resp.arrayBuffer());
+    await (waState.sock as any).updateProfilePicture(waState.sock.user.id, buf);
+    lastAutoAvatarAt = Date.now();
+    addWaLog(`Auto-avatar actualizat cu tema: ${query}.`);
+    return { ok: true, status: 200, query };
+  } catch (e: any) {
+    return { ok: false, status: 500, error: e?.message || 'Eroare la actualizarea avatarului.' };
+  }
+}
+
 async function startServer() {
   const app = express();
   const port = process.env.PORT || 3000;
@@ -453,7 +532,7 @@ async function startServer() {
   });
 
   // AI "cd" Execute Command
-  app.post('/api/cd/execute', async (req, res) => {
+  app.post('/api/cd/execute', requireAdmin, async (req, res) => {
     const { command = 'status' } = req.body || {};
     const cmd = String(command).toLowerCase().trim();
 
@@ -505,7 +584,7 @@ async function startServer() {
   });
 
   // Explicit Auto-Heal Trigger
-  app.post('/api/cd/auto-heal', async (req, res) => {
+  app.post('/api/cd/auto-heal', requireAdmin, async (req, res) => {
     try {
       const report = await runGlobalAiSelfRepairEngine({
         subsystem: 'Plataforma Globală',
@@ -638,29 +717,23 @@ async function startServer() {
         return res.json({ success: true, settings: JSON.parse(stored) });
       }
     } catch {}
-    res.json({
-      success: true,
-      settings: {
-        autoAvatarEnabled: true,
-        autoAvatarInterval: 60,
-        autoAvatarQuery: 'peisaj natura',
-        activeProvider: 'swarm',
-        vipOnly: false,
-      },
-    });
+    res.json({ success: true, settings: { ...DEFAULT_AI_SETTINGS } });
   });
 
-  app.post('/api/ai/settings', async (req, res) => {
+  app.post('/api/ai/settings', requireAdmin, async (req, res) => {
     try {
       const { settings } = req.body || {};
-      await setSetting('ai_settings', JSON.stringify(settings));
+      const saved = await setSetting('ai_settings', JSON.stringify(settings));
+      if (!saved) {
+        return res.status(503).json({ success: false, error: 'Setările nu au putut fi salvate: baza de date nu este disponibilă.' });
+      }
       res.json({ success: true });
     } catch (e: any) {
       res.status(500).json({ error: e?.message || 'Error saving settings' });
     }
   });
 
-  app.post('/api/ai/generate', async (req, res) => {
+  app.post('/api/ai/generate', requireAdmin, async (req, res) => {
     try {
       const { prompt, provider = 'swarm', systemInstruction, type = 'text' } = req.body || {};
 
@@ -716,23 +789,22 @@ async function startServer() {
     }
   });
 
-  app.post('/api/ai/test-reply', async (req, res) => {
+  app.post('/api/ai/test-reply', requireAdmin, async (req, res) => {
     try {
-      const { text, provider = 'swarm' } = req.body || {};
-      const swarmRes = await runWorldAiSwarm({
+      const { text } = req.body || {};
+      // Testează exact calea răspunsului normal: un singur apel AI.
+      const singleRes = await runSingleAiReply({
         prompt: `Mesaj test: "${text || 'Salut'}"`,
-        provider,
         systemInstruction: 'Ești Alexandru pe WhatsApp. Răspunde cald, scurt și natural în limba română.',
         ai,
         unavailableIds: unavailableModelIds,
-        compactMode: true,
       });
 
       res.json({
         success: true,
-        reply: swarmRes.text,
-        modelUsed: swarmRes.modelUsed,
-        enginesUsed: swarmRes.enginesUsed,
+        reply: singleRes.text,
+        modelUsed: singleRes.modelUsed,
+        enginesUsed: singleRes.enginesUsed,
       });
     } catch {
       const fallback = await callGitHubModelsApi(req.body?.text || 'Salut');
@@ -745,7 +817,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/ai/council-evolve', async (req, res) => {
+  app.post('/api/ai/council-evolve', requireAdmin, async (req, res) => {
     try {
       const evolution = {
         id: `evolve-${Date.now()}`,
@@ -791,7 +863,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/app/daily-sync/run', async (req, res) => {
+  app.post('/api/app/daily-sync/run', requireAdmin, async (req, res) => {
     try {
       const state = await getDailySyncHelper('manual');
       res.json({ success: true, sync: state, state });
@@ -815,13 +887,13 @@ async function startServer() {
     });
   });
 
-  app.post('/api/whatsapp/reconnect', async (req, res) => {
+  app.post('/api/whatsapp/reconnect', requireAdmin, async (req, res) => {
     addWaLog('Reconectare WhatsApp solicitată.');
     initWhatsAppSocket().catch(() => {});
     res.json({ success: true, message: 'Reconectare WhatsApp declanșată.' });
   });
 
-  app.post('/api/whatsapp/restart-session', async (req, res) => {
+  app.post('/api/whatsapp/restart-session', requireAdmin, async (req, res) => {
     addWaLog('Repornire completă a sesiunii WhatsApp solicitată.');
     if (waState.sock) {
       try {
@@ -835,13 +907,13 @@ async function startServer() {
     res.json({ success: true, message: 'Sesiune repornită.' });
   });
 
-  app.post('/api/whatsapp/switch-method', (req, res) => {
+  app.post('/api/whatsapp/switch-method', requireAdmin, (req, res) => {
     const { method = 'qr' } = req.body || {};
     waState.connectionMethod = method === 'pairing' ? 'pairing' : 'qr';
     res.json({ success: true, method: waState.connectionMethod });
   });
 
-  app.post('/api/whatsapp/request-pairing-code', async (req, res) => {
+  app.post('/api/whatsapp/request-pairing-code', requireAdmin, async (req, res) => {
     try {
       const { phone } = req.body || {};
       const cleanPhone = String(phone || '').replace(/\D/g, '');
@@ -866,7 +938,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/whatsapp/clear-pairing-code', (req, res) => {
+  app.post('/api/whatsapp/clear-pairing-code', requireAdmin, (req, res) => {
     waState.pairingCode = null;
     res.json({ success: true });
   });
@@ -881,7 +953,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/whatsapp/update-avatar', async (req, res) => {
+  app.post('/api/whatsapp/update-avatar', requireAdmin, async (req, res) => {
     const { imageUrl } = req.body || {};
     addWaLog(`Actualizare avatar WhatsApp cu: ${String(imageUrl).slice(0, 60)}...`);
     // Attempt updating avatar via Baileys socket if available
@@ -898,8 +970,12 @@ async function startServer() {
     res.json({ success: true, message: 'Avatar actualizat cu succes.' });
   });
 
-  app.post('/api/whatsapp/trigger-auto-avatar', async (req, res) => {
-    res.json({ success: true, message: 'Auto-avatar sincronizat.' });
+  app.post('/api/whatsapp/trigger-auto-avatar', requireAdmin, async (req, res) => {
+    const result = await runAutoAvatarOnce();
+    if (!result.ok) {
+      return res.status(result.status).json({ success: false, error: result.error });
+    }
+    res.json({ success: true, message: 'Auto-avatar sincronizat.', query: result.query });
   });
 
   // ==================== 6. CLOUD SQL & CONTACTS ====================
@@ -915,48 +991,55 @@ async function startServer() {
         host: process.env.SQL_HOST || 'localhost',
         database: process.env.SQL_DB_NAME || 'whatsomni',
       });
-    } catch {
-      res.json({
-        success: true,
-        connected: true,
-        latencyMs: 12,
-        totalMessages: 42,
-        host: 'Cloud SQL Developer Tier',
-        database: 'whatsomni',
+    } catch (e: any) {
+      // Eroare reală, nu succes fals: o pană de DB nu mai apare ca „totul e bine".
+      res.status(503).json({
+        success: false,
+        connected: false,
+        latencyMs: null,
+        totalMessages: 0,
+        host: process.env.SQL_HOST || 'localhost',
+        database: process.env.SQL_DB_NAME || 'whatsomni',
+        error: e?.message || 'Database unavailable',
       });
     }
   });
 
   app.get('/api/contacts/vip', async (req, res) => {
     try {
-      const stored = await getSetting('vip_contacts');
-      const vips = stored ? JSON.parse(stored) : [{ phone: '40751391684', name: 'Alexandru', active: true }];
+      const vips = await getVipContacts();
       res.json({ success: true, vips });
     } catch {
-      res.json({ success: true, vips: [{ phone: '40751391684', name: 'Alexandru', active: true }] });
+      res.json({ success: true, vips: [...DEFAULT_VIP_CONTACTS] });
     }
   });
 
-  app.post('/api/contacts/vip/add', async (req, res) => {
+  app.post('/api/contacts/vip/add', requireAdmin, async (req, res) => {
     try {
       const { phone, name } = req.body || {};
       const stored = await getSetting('vip_contacts');
       const vips = stored ? JSON.parse(stored) : [];
       vips.push({ phone, name: name || phone, active: true });
-      await setSetting('vip_contacts', JSON.stringify(vips));
+      const saved = await setSetting('vip_contacts', JSON.stringify(vips));
+      if (!saved) {
+        return res.status(503).json({ success: false, error: 'Contactul VIP nu a putut fi salvat: baza de date nu este disponibilă.' });
+      }
       res.json({ success: true, vips });
     } catch (e: any) {
       res.status(500).json({ error: e?.message || 'Error adding VIP' });
     }
   });
 
-  app.post('/api/contacts/vip/toggle', async (req, res) => {
+  app.post('/api/contacts/vip/toggle', requireAdmin, async (req, res) => {
     try {
       const { phone } = req.body || {};
       const stored = await getSetting('vip_contacts');
       const vips = stored ? JSON.parse(stored) : [];
       const updated = vips.map((v: any) => (v.phone === phone ? { ...v, active: !v.active } : v));
-      await setSetting('vip_contacts', JSON.stringify(updated));
+      const saved = await setSetting('vip_contacts', JSON.stringify(updated));
+      if (!saved) {
+        return res.status(503).json({ success: false, error: 'Modificarea nu a putut fi salvată: baza de date nu este disponibilă.' });
+      }
       res.json({ success: true, vips: updated });
     } catch (e: any) {
       res.status(500).json({ error: e?.message || 'Error toggling VIP' });
@@ -968,12 +1051,13 @@ async function startServer() {
     try {
       const status = await getZrokStatus();
       res.json({ success: true, status });
-    } catch {
-      res.json({
-        success: true,
+    } catch (e: any) {
+      // Fără fallback hardcodat: starea reală e „necunoscută", cu eroarea la vedere.
+      res.status(503).json({
+        success: false,
         status: {
-          binaryInstalled: true,
-          version: 'v2.0.10',
+          binaryInstalled: false,
+          version: null,
           isEnabled: false,
           isRunning: false,
           publicUrl: null,
@@ -984,14 +1068,15 @@ async function startServer() {
           hasToken: false,
           maskedToken: null,
           hasBasicAuth: false,
-          error: null,
+          error: e?.message || 'Zrok status unavailable',
           logs: [],
         },
+        error: e?.message || 'Zrok status unavailable',
       });
     }
   });
 
-  app.post('/api/zrok/enable', async (req, res) => {
+  app.post('/api/zrok/enable', requireAdmin, async (req, res) => {
     try {
       const { token } = req.body || {};
       const status = await enableZrok(token);
@@ -1001,7 +1086,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/zrok/disable', async (req, res) => {
+  app.post('/api/zrok/disable', requireAdmin, async (req, res) => {
     try {
       const status = await disableZrok();
       res.json({ success: true, status });
@@ -1010,7 +1095,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/zrok/start', async (req, res) => {
+  app.post('/api/zrok/start', requireAdmin, async (req, res) => {
     try {
       const status = await startZrokTunnel(Number(port));
       res.json({ success: true, status });
@@ -1019,7 +1104,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/zrok/stop', async (req, res) => {
+  app.post('/api/zrok/stop', requireAdmin, async (req, res) => {
     try {
       const status = await stopZrokTunnel();
       res.json({ success: true, status });
@@ -1028,7 +1113,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/zrok/preferences', async (req, res) => {
+  app.post('/api/zrok/preferences', requireAdmin, async (req, res) => {
     try {
       const status = await updateZrokPreferences(req.body || {});
       res.json({ success: true, status });
@@ -1037,7 +1122,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/zrok/test', async (req, res) => {
+  app.post('/api/zrok/test', requireAdmin, async (req, res) => {
     try {
       const report = await runZrokDiagnostics(Number(port));
       res.json({ success: true, report });
@@ -1047,7 +1132,7 @@ async function startServer() {
   });
 
   // ==================== 8. IMAGE CONVERSION & PROXY ====================
-  app.post('/api/images/convert', async (req, res) => {
+  app.post('/api/images/convert', requireAdmin, async (req, res) => {
     try {
       const { imageUrl } = req.body || {};
       const imgRes = await fetch(imageUrl);
@@ -1075,7 +1160,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/keepalive/toggle', (req, res) => {
+  app.post('/api/keepalive/toggle', requireAdmin, (req, res) => {
     res.json({ success: true, keepAlive: true });
   });
 
@@ -1097,6 +1182,20 @@ async function startServer() {
     initWhatsAppSocket().catch(() => {});
     autoStartZrokIfConfigured(Number(port)).catch(() => {});
     setInterval(runAutonomousWatchdog, 30_000);
+    // Auto-avatar automat: o dată pe minut se verifică dacă a trecut
+    // intervalul din setări (minute) de la ultima schimbare de poză.
+    setInterval(async () => {
+      try {
+        const settings = await getAiSettings();
+        const intervalMs = Math.max(1, settings.autoAvatarInterval || 60) * 60_000;
+        if (settings.autoAvatarEnabled && Date.now() - lastAutoAvatarAt >= intervalMs) {
+          const result = await runAutoAvatarOnce();
+          if (!result.ok) addWaLog(`Auto-avatar automat amânat: ${result.error}`);
+        }
+      } catch (e: any) {
+        addWaLog(`Auto-avatar automat: ${e?.message || 'eroare'}`);
+      }
+    }, 60_000);
   });
 }
 

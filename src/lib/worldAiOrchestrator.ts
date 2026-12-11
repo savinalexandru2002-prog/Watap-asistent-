@@ -812,6 +812,52 @@ export async function runWorldAiSwarm(params: {
   };
 }
 
+/**
+ * Răspuns normal cu UN SINGUR apel AI (regula proiectului).
+ * Un singur apel Gemini, în ordinea gemini-2.5-flash-lite ->
+ * gemini-2.5-flash -> gemini-1.5-flash. La 429 / quota, callGeminiSafe
+ * face cooldown 60s și fallback la GitHub Models, apoi Pollinations.
+ * Nu pornește niciodată modul swarm / consiliu.
+ */
+export async function runSingleAiReply(params: {
+  prompt: string;
+  systemInstruction?: string;
+  ai: GoogleGenAI | null;
+  unavailableIds: Set<string>;
+}): Promise<WorldAiResult> {
+  const start = Date.now();
+  // Limită totală 45s: fără chei, lanțul de fallback-uri secvențiale
+  // (GitHub Models × 2 endpointuri × 6 modele) poate dura minute întregi,
+  // iar handlerul WhatsApp nu trebuie să rămână blocat atât.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const res = await Promise.race([
+      callGeminiSafe(
+        params.ai,
+        ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-1.5-flash'],
+        params.unavailableIds,
+        params.prompt,
+        params.systemInstruction
+      ),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), 45_000);
+      }),
+    ]);
+    if (!res) {
+      throw new Error('Niciun motor AI nu a putut genera un răspuns momentan.');
+    }
+    return {
+      text: res.text,
+      modelUsed: res.modelId,
+      routedVia: 'single-call',
+      enginesUsed: [res.modelId],
+      durationMs: Date.now() - start,
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export interface AutonomousRepairReport {
   timestamp: string;
   subsystem: string;
