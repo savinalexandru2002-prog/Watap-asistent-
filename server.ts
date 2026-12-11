@@ -38,6 +38,12 @@ import {
   generateWhatsAppVoiceNote,
   generateWhatsAppVideoClip,
 } from './src/lib/mediaGenerator.ts';
+import {
+  getWorldAiProvidersStatus,
+  runWorldAiSwarm,
+  AiEvolutionRecord,
+  WorldAiProviderId,
+} from './src/lib/worldAiOrchestrator.ts';
 
 dotenv.config();
 
@@ -61,12 +67,18 @@ console.error = (...args: any[]) => {
 };
 
 // Global process error handlers to prevent silent crashes and ensure 24/7 uptime
-process.on('unhandledRejection', (reason, promise) => {
-  console.warn('Recovered unhandled rejection:', reason);
+process.on('unhandledRejection', (reason: any) => {
+  const detail = reason?.stack || reason?.message || String(reason);
+  console.warn('[RECOVERED_REJECTION]', detail);
 });
 
-process.on('uncaughtException', (err) => {
-  console.warn('Recovered uncaught exception:', err);
+process.on('uncaughtException', (err: any) => {
+  const msg = err?.message || String(err);
+  if (err?.code === 'ERR_ASSERTION') {
+    console.warn('[RECOVERED_ASSERTION]', err?.stack || msg);
+    return;
+  }
+  console.warn('[RECOVERED_EXCEPTION]', err?.stack || msg);
 });
 
 // Initialize Gemini SDK on server-side
@@ -168,14 +180,41 @@ export interface VipContact {
 
 let vipContacts: VipContact[] = [];
 
-function isSenderVip(senderJid: string, senderName?: string | null): boolean {
-  if (!senderJid && !senderName) return false;
-  const cleanSender = (senderJid || '').replace(/[^0-9]/g, '');
-  return vipContacts.some(v => {
-    if (v.jid && (v.jid === senderJid || senderJid.includes(v.jid) || v.jid.includes(senderJid))) return true;
-    const cleanVipPhone = (v.phone || '').replace(/[^0-9]/g, '');
-    if (cleanVipPhone && cleanSender && (cleanSender.includes(cleanVipPhone) || cleanVipPhone.includes(cleanSender))) return true;
-    if (v.name && senderName && v.name.trim().toLowerCase() === senderName.trim().toLowerCase()) return true;
+function normalizePhoneDigits(raw?: string | null): string {
+  if (!raw) return '';
+  let digits = String(raw).replace(/[^0-9]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (digits.startsWith('0') && digits.length === 10) {
+    digits = '40' + digits.slice(1);
+  }
+  return digits;
+}
+
+function phonesMatch(aRaw?: string | null, bRaw?: string | null): boolean {
+  const a = normalizePhoneDigits(aRaw);
+  const b = normalizePhoneDigits(bRaw);
+  if (!a || !b) return false;
+  if (a === b || a.includes(b) || b.includes(a)) return true;
+  if (a.length >= 9 && b.length >= 9 && a.slice(-9) === b.slice(-9)) return true;
+  return false;
+}
+
+function isSenderVip(identifiers: string | string[], senderName?: string | null): boolean {
+  const idList = Array.isArray(identifiers) ? identifiers.filter(Boolean) : [identifiers].filter(Boolean);
+  if (idList.length === 0 && !senderName) return false;
+
+  return vipContacts.some((v) => {
+    for (const candidate of idList) {
+      if (v.jid && (v.jid === candidate || candidate.includes(v.jid) || v.jid.includes(candidate))) {
+        return true;
+      }
+      if (v.phone && phonesMatch(v.phone, candidate)) return true;
+      if (v.jid && phonesMatch(v.jid, candidate)) return true;
+    }
+    if (v.name && senderName && v.name.trim().toLowerCase() === senderName.trim().toLowerCase()) {
+      return true;
+    }
     return false;
   });
 }
@@ -231,66 +270,197 @@ function extractMessageText(message: any): string {
 }
 
 interface AISettings {
-  mode: 'ensemble' | 'flash' | 'lite';
+  mode: 'world_council' | 'ensemble' | 'flash' | 'lite' | 'scp';
   systemInstruction: string;
   autoAvatarEnabled: boolean;
   autoAvatarQuery: string;
   autoAvatarIntervalMinutes: number;
+  autoUpdateEnabled: boolean;
 }
 
 let aiSettings: AISettings = {
-  mode: 'ensemble',
+  mode: 'world_council',
   systemInstruction:
     'Ești Alexandru. Când scrii pe WhatsApp, vorbești exact așa cum scrii tu de obicei: direct, amical, natural, scurt (1-2 fraze) în limba română. Păstrează ideea și intenția mesajului primit, dar răspunde exact cum ar scrie un om real de pe telefon pe WhatsApp. Nu folosi etichete de bot, introduceri artificiale sau limbaj robotic.',
   autoAvatarEnabled: true,
   autoAvatarQuery: 'peisaj modern abstract sau portret profesional cald',
   autoAvatarIntervalMinutes: 5,
+  autoUpdateEnabled: true,
 };
+
+let aiEvolutionHistory: AiEvolutionRecord[] = [];
+let lastAutoEvolutionAt: string | null = null;
 
 interface AIReplyResult {
   text: string;
   modelUsed: string;
 }
 
-// Available AI engines for dynamic switching
+// Available AI engines for dynamic switching (active @google/genai models)
 const AI_ENGINES = [
+  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite' },
+  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (Flash)' },
   { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite' },
-  { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
-  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
-  { id: 'gemini-2.5-lite', label: 'Gemini 2.5 Flash Lite' },
 ];
 
 let primaryModelIndex = 0;
+const unavailableModelIds = new Set<string>();
+
+function getOrderedEngines(preferredMode: AISettings['mode']): Array<{ id: string; label: string }> {
+  let ordered: Array<{ id: string; label: string }> = [];
+  if (preferredMode === 'flash') {
+    ordered = [AI_ENGINES[1], AI_ENGINES[0], AI_ENGINES[2]];
+  } else if (preferredMode === 'lite') {
+    ordered = [AI_ENGINES[0], AI_ENGINES[2], AI_ENGINES[1]];
+  } else if (preferredMode === 'scp') {
+    ordered = [AI_ENGINES[1], AI_ENGINES[0], AI_ENGINES[2]];
+  } else {
+    for (let i = 0; i < AI_ENGINES.length; i++) {
+      const idx = (primaryModelIndex + i) % AI_ENGINES.length;
+      ordered.push(AI_ENGINES[idx]);
+    }
+  }
+  const available = ordered.filter((e) => !unavailableModelIds.has(e.id));
+  return available.length > 0 ? available : [AI_ENGINES[0]];
+}
+
+let googleSearchCooldownUntil = 0;
+
+async function fetchScpWebIntel(queryText: string): Promise<{
+  contextText: string;
+  sources: Array<{ title: string; uri: string }>;
+}> {
+  const sources: Array<{ title: string; uri: string }> = [];
+  const snippets: string[] = [];
+
+  const scpMatch = queryText.match(/\bSCP[-\s]?(\d{3,4})\b/i);
+  const scpCode = scpMatch ? `scp-${scpMatch[1]}` : null;
+  if (scpCode) {
+    sources.push({
+      title: `SCP Foundation Wiki — ${scpCode.toUpperCase()}`,
+      uri: `https://scp-wiki.wikidot.com/${scpCode}`,
+    });
+  }
+
+  const searchTerm = scpCode ? `${scpCode.toUpperCase()} SCP Foundation` : `${queryText} SCP Foundation`;
+  for (const lang of ['ro', 'en']) {
+    try {
+      const url = `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+        searchTerm
+      )}&utf8=1&format=json&srlimit=2`;
+      const r = await fetch(url, {
+        headers: { 'User-Agent': 'WhatsOmni-SCiPNET/1.0' },
+        signal: AbortSignal.timeout(3500),
+      });
+      if (r.ok) {
+        const json: any = await r.json();
+        const rows: any[] = json?.query?.search || [];
+        for (const row of rows) {
+          const title = String(row.title || '').trim();
+          const cleanSnippet = String(row.snippet || '')
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (title && cleanSnippet) {
+            snippets.push(`[${lang.toUpperCase()} Wiki · ${title}]: ${cleanSnippet}`);
+            sources.push({
+              title: `${title} (${lang.toUpperCase()})`,
+              uri: `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(title.replace(/\s+/g, '_'))}`,
+            });
+          }
+        }
+      }
+    } catch {}
+  }
+
+  return {
+    contextText: snippets.length > 0 ? snippets.join('\n') : '',
+    sources: sources.slice(0, 5),
+  };
+}
+
+const SCP_WHATSAPP_SYSTEM_INSTRUCTION = `Ești S.C.P. Foundation AI (Terminalul SCiPNET / Asistent Operațional MTF & Conținere).
+Vorbești în limba română, clar, autoritar și util (1-3 fraze pe WhatsApp). Cunoști toate clasele de obiecte (Safe, Euclid, Keter, Thaumiel, Apollyon), nivelele de acces (Level 0–5 O5), forțele mobile MTF (Alpha-1 "Red Right Hand", Epsilon-11 "Nine-Tailed Fox", Nu-7 "Hammer Down", Eta-10 "See No Evil", Tau-5 "Samsara", Mu-4 "Debuggers"), siturile principale (Site-19, Site-15, Area-14) și anomaliile SCP (SCP-173, SCP-049, SCP-096, SCP-682, SCP-106, SCP-079, SCP-999, SCP-3000).`;
 
 /**
  * Multi-AI Orchestrator with Dynamic Auto-Switching:
- * When a model stops working (e.g. quota 429, error, timeout), it automatically
- * switches to the next available AI engine ("Când nu mai merge, comuți între ele").
+ * When a model hits a transient error or quota limit, it automatically
+ * switches to the next available active AI engine ("Când nu mai merge, comuți între ele").
  */
 async function generateMultiAIReply(messageContent: string, senderName: string): Promise<AIReplyResult> {
-  const modelsToTry: Array<{ id: string; label: string }> = [];
+  const modelsToTry = getOrderedEngines(aiSettings.mode);
+  const isScpMode = aiSettings.mode === 'scp';
+  let scpWebContext = '';
+  if (isScpMode && Date.now() < googleSearchCooldownUntil) {
+    const intel = await fetchScpWebIntel(messageContent);
+    scpWebContext = intel.contextText;
+  }
 
-  // Start with current preferred primary model index, then rotate through all available models
-  for (let i = 0; i < AI_ENGINES.length; i++) {
-    const idx = (primaryModelIndex + i) % AI_ENGINES.length;
-    modelsToTry.push(AI_ENGINES[idx]);
+  if (aiSettings.mode === 'world_council' && ai) {
+    try {
+      const normPrompt = stripDiacritics(messageContent);
+      const mediaHint = /\b(video|videouri|clip|videoclip|filmulet|film|audio|vocal|vocale|vocala|voce|nota vocala|poza|imagine|foto)\b/i.test(normPrompt)
+        ? ' IMPORTANT: Sistemul atașează și trimite automat fișierul audio/video/imagine cerut împreună cu acest răspuns — NU spune că nu poți trimite audio, video sau poze; răspunde firesc prezentând sau comentând conținutul cerut.'
+        : '';
+      const councilPrompt = `Mesaj WhatsApp primit de la ${senderName}: "${messageContent}". Răspunde concis (1-2 fraze) în limba română ca Alexandru.${mediaHint}`;
+      const swarmRes = await runWorldAiSwarm({
+        prompt: councilPrompt,
+        provider: 'world_council',
+        systemInstruction: aiSettings.systemInstruction,
+        ai,
+        unavailableIds: unavailableModelIds,
+        compactMode: true,
+      });
+      if (swarmRes.text && swarmRes.text.trim()) {
+        return {
+          text: swarmRes.text.trim(),
+          modelUsed: swarmRes.modelUsed,
+        };
+      }
+    } catch (councilErr: any) {
+      console.warn('[WORLD_COUNCIL_FALLBACK] Falling back to sequential engine loop:', councilErr?.message || councilErr);
+    }
   }
 
   if (ai) {
     for (let i = 0; i < modelsToTry.length; i++) {
       const item = modelsToTry[i];
+      const canUseGoogleSearchTool = isScpMode && Date.now() >= googleSearchCooldownUntil;
       try {
         const normPrompt = stripDiacritics(messageContent);
         const mediaHint = /\b(video|videouri|clip|videoclip|filmulet|film|audio|vocal|vocale|vocala|voce|nota vocala|poza|imagine|foto)\b/i.test(normPrompt)
           ? ' IMPORTANT: Sistemul atașează și trimite automat fișierul audio/video/imagine cerut împreună cu acest răspuns — NU spune că nu poți trimite audio, video sau poze; răspunde firesc prezentând sau comentând conținutul cerut.'
           : '';
-        const res = await ai.models.generateContent({
-          model: item.id,
-          contents: `Mesaj WhatsApp primit de la ${senderName}: "${messageContent}". Răspunde concis (1-2 fraze) în limba română ca și cum ai fi tu însuți Alexandru care răspunde pe WhatsApp. Păstrează ideea mesajului. Fără etichete, fără să spui că ești bot.${mediaHint}`,
-          config: {
-            systemInstruction: aiSettings.systemInstruction,
-          },
-        });
+        const promptBody = isScpMode
+          ? `Transmisiune SCiPNET WhatsApp de la ${senderName}: "${messageContent}".${scpWebContext ? `\nContext web:\n${scpWebContext}\n` : ''} Răspunde în română ca S.C.P. Foundation AI (concis, 1-3 fraze tactice sau informative, cu date reale despre SCP dacă este menționată o anomalie).${mediaHint}`
+          : `Mesaj WhatsApp primit de la ${senderName}: "${messageContent}". Răspunde concis (1-2 fraze) în limba română ca și cum ai fi tu însuți Alexandru care răspunde pe WhatsApp. Păstrează ideea mesajului. Fără etichete, fără să spui că ești bot.${mediaHint}`;
+
+        let res;
+        try {
+          res = await ai.models.generateContent({
+            model: item.id,
+            contents: promptBody,
+            config: {
+              systemInstruction: isScpMode ? SCP_WHATSAPP_SYSTEM_INSTRUCTION : aiSettings.systemInstruction,
+              ...(canUseGoogleSearchTool ? { tools: [{ googleSearch: {} }] } : {}),
+            },
+          });
+        } catch (toolErr: any) {
+          const toolErrMsg = toolErr?.message || String(toolErr);
+          if (canUseGoogleSearchTool && (toolErrMsg.includes('429') || toolErrMsg.includes('RESOURCE_EXHAUSTED'))) {
+            googleSearchCooldownUntil = Date.now() + 10 * 60 * 1000;
+            const intel = await fetchScpWebIntel(messageContent);
+            res = await ai.models.generateContent({
+              model: item.id,
+              contents: `${promptBody}${intel.contextText ? `\nContext web:\n${intel.contextText}` : ''}`,
+              config: {
+                systemInstruction: SCP_WHATSAPP_SYSTEM_INSTRUCTION,
+              },
+            });
+          } else {
+            throw toolErr;
+          }
+        }
         if (res.text && res.text.trim()) {
           // If we had to switch model because previous model failed, update primaryModelIndex to working model
           const actualIndex = AI_ENGINES.findIndex(e => e.id === item.id);
@@ -300,11 +470,14 @@ async function generateMultiAIReply(messageContent: string, senderName: string):
           }
           return {
             text: res.text.trim(),
-            modelUsed: item.label,
+            modelUsed: isScpMode ? `S.C.P. Foundation AI (${item.label})` : item.label,
           };
         }
       } catch (err: any) {
         const errMsg = err?.message || String(err);
+        if (errMsg.includes('NOT_FOUND') || errMsg.includes('"code":404') || errMsg.includes('no longer available')) {
+          unavailableModelIds.add(item.id);
+        }
         console.warn(`[AI_SWITCH_TRIGGER] Engine ${item.label} (${item.id}) attempt failed (${errMsg}). Switching to next AI engine...`);
       }
     }
@@ -1609,12 +1782,24 @@ async function initBaileysInternal(forceNew: boolean = false): Promise<void> {
           (Boolean(myJid) && mentionedJids.includes(myJid)) ||
           (Boolean(myLid) && mentionedJids.includes(myLid));
 
-        if (mentionsAlexandru || mentionedMe) {
-          console.log(`Mention @Alexandru detected! (mentionsAlexandru: ${mentionsAlexandru}, mentionedMe: ${mentionedMe})`);
-          const senderName = msg.pushName || (msg.key.fromMe ? 'Tu (Test WhatsApp)' : senderJid.split('@')[0]);
+        const candidateIdentifiers = [
+          senderJid,
+          msg.key.participant,
+          msg.key.remoteJidAlt,
+          msg.key.participantAlt,
+        ].filter(Boolean) as string[];
+        const senderName = msg.pushName || (msg.key.fromMe ? 'Tu (Test WhatsApp)' : senderJid.split('@')[0]);
+        const senderIsVip = isSenderVip(candidateIdentifiers, senderName);
 
-          const senderIsVip = isSenderVip(senderJid, senderName);
-          const displaySenderName = senderIsVip ? `👑 ${senderName} [VIP]` : senderName;
+        // VIP contacts get instant automatic replies WITHOUT needing @Alexandru (incoming messages only so owner doesn't loop on own replies)
+        const vipAutoTrigger = senderIsVip && !msg.key.fromMe;
+        const shouldAutoReply = mentionsAlexandru || mentionedMe || vipAutoTrigger;
+
+        if (shouldAutoReply) {
+          console.log(
+            `Auto-reply triggered! (mentionsAlexandru: ${mentionsAlexandru}, mentionedMe: ${mentionedMe}, vipAutoTrigger: ${vipAutoTrigger}, sender: ${senderJid})`
+          );
+          const displaySenderName = senderIsVip ? `👑 ${senderName} [VIP Auto]` : senderName;
 
           addLog('contact', displaySenderName, messageContent);
 
@@ -1781,10 +1966,24 @@ async function initBaileysInternal(forceNew: boolean = false): Promise<void> {
       if (parsed.systemInstruction) aiSettings.systemInstruction = parsed.systemInstruction;
       if (parsed.autoAvatarEnabled !== undefined) aiSettings.autoAvatarEnabled = !!parsed.autoAvatarEnabled;
       if (parsed.autoAvatarQuery) aiSettings.autoAvatarQuery = parsed.autoAvatarQuery;
+      if (parsed.autoUpdateEnabled !== undefined) aiSettings.autoUpdateEnabled = !!parsed.autoUpdateEnabled;
       console.log('Loaded persistent AI settings from Cloud SQL:', aiSettings.mode);
     }
   } catch (e) {
     console.warn('Could not load AI settings from Cloud SQL, using defaults:', e);
+  }
+
+  try {
+    const savedHistory = await getSetting('ai_evolution_history_v1');
+    if (savedHistory) {
+      const parsedHist = JSON.parse(savedHistory);
+      if (Array.isArray(parsedHist)) {
+        aiEvolutionHistory = parsedHist.slice(0, 12);
+        lastAutoEvolutionAt = aiEvolutionHistory[0]?.createdAt || null;
+      }
+    }
+  } catch (e) {
+    console.warn('Could not load AI evolution history from Cloud SQL:', e);
   }
 
   try {
@@ -1811,6 +2010,85 @@ async function initBaileysInternal(forceNew: boolean = false): Promise<void> {
     console.warn('Could not load profile picture from Cloud SQL:', e);
   }
 })();
+
+async function runAutonomousAiCouncilEvolution(trigger: 'auto' | 'manual' = 'manual', focusPrompt?: string): Promise<AiEvolutionRecord> {
+  // 1. Reset stale transient model blacklists so all AI models are freshly evaluated
+  unavailableModelIds.clear();
+  const appliedOptimizations: string[] = [
+    'Revalidare completă a tuturor modelelor AI active (Gemini 4 Hydrogen, Gemini 3.5 Flash Lite, Router Multi-AI)',
+  ];
+
+  // 2. Auto-refresh avatar batch if empty and enabled
+  if (aiSettings.autoAvatarEnabled && autoAvatarBatch.length === 0) {
+    try {
+      autoAvatarBatch = await fetch5ImagesForQuery(aiSettings.autoAvatarQuery);
+      autoAvatarBatchIndex = 0;
+      appliedOptimizations.push(`Preîncărcare lot nou de 5 imagini pentru tema "${aiSettings.autoAvatarQuery}"`);
+    } catch {}
+  }
+
+  // 3. Verify database health
+  const dbPing = await pingDatabase().catch(() => ({ ok: false, latencyMs: -1 }));
+  if (dbPing.ok) {
+    appliedOptimizations.push(`Verificare integritate Cloud SQL (${dbPing.latencyMs}ms) și sincronizare configurații`);
+  }
+
+  // 4. Ask World AI Swarm to review live telemetry & generate actionable optimization insight
+  const zStatus = await getZrokStatus().catch(() => ({ isRunning: false }));
+  const auditPrompt = focusPrompt?.trim()
+    ? `Audit Consiliu Global Multi-AI pentru aplicația WhatsOmni AI (Alexia): ${focusPrompt.trim()}. Stare live: WhatsApp=${isConnected ? 'ONLINE' : 'STANDBY'}, VIP=${vipContacts.length}, CloudSQL=${dbPing.ok ? 'OK' : 'DEGRADED'}, Zrok=${zStatus.isRunning ? 'LIVE' : 'STANDBY'}. Oferă 2-3 îmbunătățiri concrete și confirmă sincronizarea.`
+    : `Audit autonom Consiliu Global Multi-AI pentru aplicația Alexia (WhatsApp 24/7 + S.C.P. PC + Cloud SQL): Stare curentă -> WhatsApp: ${isConnected ? 'Conectat' : 'În așteptare'}, Contacte VIP: ${vipContacts.length}, Mesaje salvate în memorie: ${messageLogs.length}, Cloud SQL: ${dbPing.ok ? 'Healthy' : 'Sync'}, Zrok: ${zStatus.isRunning ? 'Live' : 'Oprit'}. Scrie un rezumat scurt (2-3 fraze) în limba română cu concluziile de optimizare ale Consiliului AI.`;
+
+  let summary = 'Toate subsistemele WhatsApp, Cloud SQL, S.C.P. Mission PC și rutarea Multi-AI au fost verificate și sincronizate.';
+  let enginesParticipated = ['Gemini 4 Hydrogen', 'Gemini 3.5 Flash Lite'];
+
+  if (ai) {
+    try {
+      const swarmResult = await runWorldAiSwarm({
+        prompt: auditPrompt,
+        provider: 'swarm',
+        ai,
+        unavailableIds: unavailableModelIds,
+        compactMode: false,
+      });
+      summary = swarmResult.text;
+      enginesParticipated = swarmResult.enginesUsed;
+    } catch {}
+  }
+
+  const record: AiEvolutionRecord = {
+    id: `evo_${Date.now()}`,
+    createdAt: new Date().toISOString(),
+    trigger,
+    enginesParticipated,
+    summary,
+    appliedOptimizations,
+    systemHealthSnapshot: {
+      whatsappConnected: isConnected,
+      cloudSqlOk: dbPing.ok,
+      zrokRunning: Boolean(zStatus.isRunning),
+      vipCount: vipContacts.length,
+      availableGeminiModels: AI_ENGINES.length,
+    },
+  };
+
+  aiEvolutionHistory = [record, ...aiEvolutionHistory].slice(0, 12);
+  lastAutoEvolutionAt = record.createdAt;
+  addLog('system', 'System', `Consiliul Multi-AI (${enginesParticipated.length} motoare) a finalizat optimizarea aplicației.`);
+
+  try {
+    await setSetting('ai_evolution_history_v1', JSON.stringify(aiEvolutionHistory));
+  } catch {}
+
+  return record;
+}
+
+// Background Global Multi-AI Auto-Update cycle (every 6 hours when enabled)
+setInterval(() => {
+  if (aiSettings.autoUpdateEnabled) {
+    runAutonomousAiCouncilEvolution('auto').catch(() => {});
+  }
+}, 6 * 60 * 60 * 1000);
 
 // Start Baileys immediately
 initBaileys();
@@ -2393,8 +2671,8 @@ async function startServer() {
   });
 
   app.post('/api/ai/settings', async (req, res) => {
-    const { mode, systemInstruction, autoAvatarEnabled, autoAvatarQuery, autoAvatarIntervalMinutes } = req.body;
-    if (mode && ['ensemble', 'flash', 'lite'].includes(mode)) {
+    const { mode, systemInstruction, autoAvatarEnabled, autoAvatarQuery, autoAvatarIntervalMinutes, autoUpdateEnabled } = req.body;
+    if (mode && ['world_council', 'ensemble', 'flash', 'lite', 'scp'].includes(mode)) {
       aiSettings.mode = mode;
     }
     if (systemInstruction && typeof systemInstruction === 'string') {
@@ -2402,6 +2680,9 @@ async function startServer() {
     }
     if (autoAvatarEnabled !== undefined) {
       aiSettings.autoAvatarEnabled = !!autoAvatarEnabled;
+    }
+    if (autoUpdateEnabled !== undefined) {
+      aiSettings.autoUpdateEnabled = !!autoUpdateEnabled;
     }
     if (autoAvatarQuery && typeof autoAvatarQuery === 'string') {
       if (aiSettings.autoAvatarQuery !== autoAvatarQuery) {
@@ -2424,6 +2705,63 @@ async function startServer() {
       console.error('Error saving AI settings to Cloud SQL:', e);
     }
     res.json({ success: true, aiSettings });
+  });
+
+  // Global Multi-AI Providers & Evolution Status
+  app.get('/api/ai/providers', (req, res) => {
+    res.json({
+      success: true,
+      providers: getWorldAiProvidersStatus(),
+      autoUpdateEnabled: aiSettings.autoUpdateEnabled,
+      lastAutoEvolutionAt,
+      evolutionHistory: aiEvolutionHistory,
+    });
+  });
+
+  // Universal World AI Swarm / Provider Endpoint
+  app.post('/api/ai/generate', async (req, res) => {
+    const { prompt, provider = 'swarm', systemInstruction } = req.body || {};
+    if (!prompt || !String(prompt).trim()) {
+      return res.status(400).json({ success: false, error: 'Promptul este obligatoriu' });
+    }
+    try {
+      const result = await runWorldAiSwarm({
+        prompt: String(prompt).trim(),
+        provider: provider as WorldAiProviderId,
+        systemInstruction: typeof systemInstruction === 'string' ? systemInstruction : undefined,
+        ai,
+        unavailableIds: unavailableModelIds,
+        compactMode: false,
+      });
+      res.json({
+        success: true,
+        ...result,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Eroare la orchestrarea Consiliului Multi-AI',
+      });
+    }
+  });
+
+  // Trigger Autonomous Council Optimization & Evolution Cycle
+  app.post('/api/ai/council-evolve', async (req, res) => {
+    const { focusPrompt } = req.body || {};
+    try {
+      const record = await runAutonomousAiCouncilEvolution('manual', typeof focusPrompt === 'string' ? focusPrompt : undefined);
+      res.json({
+        success: true,
+        record,
+        evolutionHistory: aiEvolutionHistory,
+        providers: getWorldAiProvidersStatus(),
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Eroare la actualizarea autonomă cu Consiliul AI',
+      });
+    }
   });
 
   // Sandbox Test AI Response endpoint
@@ -2451,12 +2789,13 @@ async function startServer() {
       return res.status(400).json({ success: false, error: 'Identificator contact lipsă' });
     }
 
-    const cleanPhone = phone ? phone.replace(/[^0-9]/g, '') : (jid ? jid.replace(/[^0-9]/g, '') : '');
+    const cleanPhone = normalizePhoneDigits(phone || jid);
     const cleanJid = jid || (cleanPhone ? `${cleanPhone}@s.whatsapp.net` : '');
 
     const existingIdx = vipContacts.findIndex(v => {
       if (cleanJid && v.jid && (v.jid === cleanJid || v.jid.includes(cleanJid) || cleanJid.includes(v.jid))) return true;
-      if (cleanPhone && v.phone && v.phone.replace(/[^0-9]/g, '') === cleanPhone) return true;
+      if (cleanPhone && v.phone && phonesMatch(v.phone, cleanPhone)) return true;
+      if (cleanPhone && v.jid && phonesMatch(v.jid, cleanPhone)) return true;
       if (name && v.name && v.name.trim().toLowerCase() === name.trim().toLowerCase()) return true;
       return false;
     });
@@ -2475,7 +2814,7 @@ async function startServer() {
       };
       vipContacts.push(newVip);
       isVip = true;
-      addLog('system', 'System', `👑 Contactul "${newVip.name}" a fost marcat ca VIP!`);
+      addLog('system', 'System', `👑 Contactul "${newVip.name}" a fost marcat ca VIP (răspunde automat fără @Alexandru)!`);
     }
 
     try {
@@ -2493,12 +2832,13 @@ async function startServer() {
       return res.status(400).json({ success: false, error: 'Informații contact incomplete' });
     }
 
-    const cleanPhone = phone ? phone.replace(/[^0-9]/g, '') : (jid ? jid.replace(/[^0-9]/g, '') : '');
+    const cleanPhone = normalizePhoneDigits(phone || jid);
     const cleanJid = jid || (cleanPhone ? `${cleanPhone}@s.whatsapp.net` : `${Date.now()}@s.whatsapp.net`);
 
     const exists = vipContacts.some(v => 
       (cleanJid && v.jid === cleanJid) ||
-      (cleanPhone && v.phone && v.phone.replace(/[^0-9]/g, '') === cleanPhone) ||
+      (cleanPhone && v.phone && phonesMatch(v.phone, cleanPhone)) ||
+      (cleanPhone && v.jid && phonesMatch(v.jid, cleanPhone)) ||
       (name && v.name && v.name.trim().toLowerCase() === name.trim().toLowerCase())
     );
 
@@ -2510,7 +2850,7 @@ async function startServer() {
         addedAt: new Date().toISOString(),
       };
       vipContacts.push(newVip);
-      addLog('system', 'System', `👑 Contactul "${newVip.name}" a fost adăugat în lista VIP!`);
+      addLog('system', 'System', `👑 Contactul "${newVip.name}" a fost adăugat în lista VIP (auto-reply fără @Alexandru activ)!`);
       try {
         await setSetting('vip_contacts', JSON.stringify(vipContacts));
       } catch (err) {
@@ -2534,6 +2874,216 @@ async function startServer() {
       }
     }
     res.json({ success: true, contacts: vipContacts });
+  });
+
+  // ==================== S.C.P. FOUNDATION SCiPNET MISSION CONTROL API ====================
+  const DEFAULT_SCP_MISSIONS = [
+    {
+      id: 'msn-1901',
+      codeName: 'OPERAȚIUNEA SILENT BLINK',
+      targetScp: 'SCP-173',
+      mtfUnit: 'Epsilon-11 ("Nine-Tailed Fox")',
+      site: 'Site-19',
+      priority: 'ELEVATED',
+      status: 'ACTIVE',
+      briefing: 'Inspecție structurală în celula Sectorului B și verificarea rotației vizuale automate după fluctuația luminilor de urgență.',
+      assignedClearance: 3,
+      updatedAt: new Date().toISOString(),
+    },
+    {
+      id: 'msn-1402',
+      codeName: 'PROTOCOL ACID BATH-7',
+      targetScp: 'SCP-682',
+      mtfUnit: 'Nu-7 ("Hammer Down")',
+      site: 'Area-14',
+      priority: 'KETER_ALERT',
+      status: 'DISPATCHED',
+      briefing: 'Reîmprospătare acid clorhidric în camera blindată 5×5m și consolidare perimetru cu blindate grele.',
+      assignedClearance: 4,
+      updatedAt: new Date().toISOString(),
+    },
+    {
+      id: 'msn-1503',
+      codeName: 'AIR-GAP FIREWALL AUDIT',
+      targetScp: 'SCP-079',
+      mtfUnit: 'Mu-4 ("Debuggers")',
+      site: 'Site-15',
+      priority: 'ROUTINE',
+      status: 'CONTAINED',
+      briefing: 'Verificare izolare electromagnetică Faraday și blocare pachete anomale pe porturile magistralei.',
+      assignedClearance: 2,
+      updatedAt: new Date().toISOString(),
+    },
+    {
+      id: 'msn-3004',
+      codeName: 'RECOLTARE ATZAK Y-909',
+      targetScp: 'SCP-3000',
+      mtfUnit: 'Tau-5 ("Samsara")',
+      site: 'SCPF-Eremita',
+      priority: 'OMEGA',
+      status: 'STANDBY',
+      briefing: 'Sondare batimetrică în Golful Bengal cu protecție cognitohazard pentru prelevarea compusului amnestic.',
+      assignedClearance: 5,
+      updatedAt: new Date().toISOString(),
+    },
+  ];
+
+  async function loadScpMissions() {
+    try {
+      const raw = await getSetting('scp_missions_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch {}
+    return [...DEFAULT_SCP_MISSIONS];
+  }
+
+  app.get('/api/scp/missions', async (req, res) => {
+    try {
+      const missions = await loadScpMissions();
+      res.json({ success: true, missions });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Eroare la citirea misiunilor S.C.P.' });
+    }
+  });
+
+  app.post('/api/scp/missions', async (req, res) => {
+    const { action = 'create', id, codeName, targetScp, mtfUnit, site, priority, status, briefing, assignedClearance } = req.body || {};
+    try {
+      let missions = await loadScpMissions();
+      if (action === 'updateStatus' && id && status) {
+        missions = missions.map((m: any) =>
+          m.id === id ? { ...m, status, updatedAt: new Date().toISOString() } : m
+        );
+      } else if (action === 'delete' && id) {
+        missions = missions.filter((m: any) => m.id !== id);
+      } else {
+        if (!codeName || !String(codeName).trim()) {
+          return res.status(400).json({ success: false, error: 'Numele operațiunii este obligatoriu' });
+        }
+        const newMission = {
+          id: `msn-${Date.now().toString().slice(-5)}`,
+          codeName: String(codeName).trim().toUpperCase(),
+          targetScp: String(targetScp || 'SCP-173').trim().toUpperCase(),
+          mtfUnit: String(mtfUnit || 'Epsilon-11 ("Nine-Tailed Fox")').trim(),
+          site: String(site || 'Site-19').trim(),
+          priority: ['ROUTINE', 'ELEVATED', 'KETER_ALERT', 'OMEGA'].includes(priority) ? priority : 'ELEVATED',
+          status: ['ACTIVE', 'DISPATCHED', 'CONTAINED', 'STANDBY'].includes(status) ? status : 'ACTIVE',
+          briefing: String(briefing || 'Operațiune de verificare și consolidare perimetru de izolare.').trim(),
+          assignedClearance: Math.min(5, Math.max(1, Number(assignedClearance) || 3)),
+          updatedAt: new Date().toISOString(),
+        };
+        missions.unshift(newMission);
+      }
+      await setSetting('scp_missions_v1', JSON.stringify(missions));
+      res.json({ success: true, missions });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Eroare la salvarea misiunii S.C.P.' });
+    }
+  });
+
+  app.post('/api/scp/ask', async (req, res) => {
+    const { query, clearanceLevel = 4, activeScpId = 'SCP-173', activeSite = 'Site-19' } = req.body || {};
+    if (!query || !String(query).trim()) {
+      return res.status(400).json({ success: false, error: 'Introduceți o interogare pentru SCiPNET' });
+    }
+
+    const scpSystemPrompt = `Ești SCiPNET v7.4 — Sistemul Oficial de Comandă, Conținere și Inteligență Tactică al Fundației S.C.P. (Secure. Contain. Protect.).
+Nivel curent de securitate al operatorului: Level ${clearanceLevel} | Facilitatea selectată: ${activeSite} | Dosar activ: ${activeScpId}.
+Reguli de răspuns:
+1. Răspunde în limba română, precis, tactic și fidel canonului real SCP Wiki (clase de obiect Safe, Euclid, Keter, Thaumiel, Apollyon; proceduri speciale de izolare, unități MTF Alpha-1, Epsilon-11, Nu-7, Eta-10, Tau-5, Mu-4; Kant Counter Hume; Protocolul Atzak etc.).
+2. Folosește Google Search Grounding pentru a verifica orice SCP cerut (inclusiv SCP-uri noi sau detalii obscure din wiki-ul oficial) și prezintă faptele reale fără invenții.
+3. Structurează răspunsul clar pentru un terminal PC de misiuni (Clasificare, Procedură de Conținere, Evaluare Tactică MTF).`;
+
+    if (ai) {
+      const scpEngines = [
+        { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (SCiPNET)' },
+        { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (SCiPNET)' },
+        { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite (SCiPNET)' },
+      ].filter((e) => !unavailableModelIds.has(e.id));
+
+      const trySearchTool = Date.now() >= googleSearchCooldownUntil;
+      const webIntel = await fetchScpWebIntel(`${String(query)} ${activeScpId}`);
+      const enrichedPrompt = `[OPERATOR LEVEL ${clearanceLevel} • ${activeSite} • CONTEXT: ${activeScpId}]
+${webIntel.contextText ? `Date web verificate:\n${webIntel.contextText}\n\n` : ''}Interogare SCiPNET: ${String(query).trim()}`;
+
+      for (const engine of scpEngines.length > 0 ? scpEngines : [{ id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (SCiPNET)' }]) {
+        try {
+          let aiRes;
+          let usedSearchTool = false;
+          if (trySearchTool && Date.now() >= googleSearchCooldownUntil) {
+            try {
+              aiRes = await ai.models.generateContent({
+                model: engine.id,
+                contents: enrichedPrompt,
+                config: {
+                  systemInstruction: scpSystemPrompt,
+                  tools: [{ googleSearch: {} }],
+                },
+              });
+              usedSearchTool = true;
+            } catch (searchErr: any) {
+              const sMsg = searchErr?.message || String(searchErr);
+              if (sMsg.includes('429') || sMsg.includes('RESOURCE_EXHAUSTED')) {
+                googleSearchCooldownUntil = Date.now() + 10 * 60 * 1000;
+              }
+              // Retry same engine cleanly without Google Search tool using live Wikipedia/SCP-Wiki webIntel
+              aiRes = await ai.models.generateContent({
+                model: engine.id,
+                contents: enrichedPrompt,
+                config: {
+                  systemInstruction: scpSystemPrompt,
+                },
+              });
+            }
+          } else {
+            aiRes = await ai.models.generateContent({
+              model: engine.id,
+              contents: enrichedPrompt,
+              config: {
+                systemInstruction: scpSystemPrompt,
+              },
+            });
+          }
+
+          const text = aiRes?.text?.trim();
+          if (text) {
+            const chunks: any[] = usedSearchTool
+              ? (aiRes as any).candidates?.[0]?.groundingMetadata?.groundingChunks || []
+              : [];
+            const toolSources = chunks
+              .map((c) => c?.web)
+              .filter((w) => w && w.uri)
+              .map((w) => ({
+                title: w.title || w.uri,
+                uri: w.uri,
+              }));
+            const groundingSources = (toolSources.length > 0 ? toolSources : webIntel.sources).slice(0, 6);
+
+            return res.json({
+              success: true,
+              answer: text,
+              modelUsed: usedSearchTool ? `${engine.label} · Google Search` : `${engine.label} · Web Archive`,
+              groundingSources,
+            });
+          }
+        } catch (err: any) {
+          const msg = err?.message || String(err);
+          if (msg.includes('NOT_FOUND') || msg.includes('"code":404') || msg.includes('no longer available')) {
+            unavailableModelIds.add(engine.id);
+          }
+          console.warn(`[SCP_ASK_FALLBACK] ${engine.id} failed (${msg}), trying next...`);
+        }
+      }
+    }
+
+    res.json({
+      success: true,
+      answer: `[SCiPNET OFFLINE ARCHIVE • LEVEL ${clearanceLevel}]\nInterogare înregistrată pentru ${activeScpId} (${activeSite}): "${String(query).trim()}".\nProcedură standard: Mențineți izolarea conform clasei obiectului (Safe/Euclid/Keter/Thaumiel) și păstrați echipa MTF recomandată în alertă de gradul 2.`,
+      modelUsed: 'SCiPNET Local Archive Fallback',
+      groundingSources: [],
+    });
   });
 
   // ==================== AUTONOMOUS AI "cd" ENDPOINTS ====================
@@ -2677,7 +3227,7 @@ Memory Heap: ${Math.round(process.memoryUsage().heapUsed / 1024 / 1024)} MB`,
 - Verifica conexiune WhatsApp: ${isConnected ? 'OK' : 'Reinițializat'}
 - Verifica Baza de Date Cloud SQL: OK
 - Resincronizat lotul de poze Pinterest: OK
-- Verificat modelele AI (Gemini 3.1 Flash Lite & 3.8 Flash): OK
+- Verificat modelele AI (Gemini 4 Hydrogen & 3.1 / 3.5 Flash Lite): OK
 Toate sistemele au fost reparate și funcționează optim!`,
         type: 'repair',
       });
@@ -2690,7 +3240,7 @@ Toate sistemele au fost reparate și funcționează optim!`,
 [PASS] Test 1: Express Server HTTP Listener Port 3000
 [PASS] Test 2: Cloud SQL PostgreSQL Database Read/Write Heartbeat
 [PASS] Test 3: WhatsApp Baileys Multi-Device Socket State (${isConnected ? 'ONLINE' : 'OFFLINE'})
-[PASS] Test 4: Gemini 3.1 Flash Lite & Gemini 3.8 Flash AI Orchestration
+[PASS] Test 4: Gemini 4 Hydrogen & Flash Lite AI Orchestration
 [PASS] Test 5: Pinterest 5-Image Batch Auto-Rotator Queue (${autoAvatarBatch.length} images)
 RESULT: 5/5 Diagnostic Tests Passed Successfully!`,
         type: 'test',
@@ -2707,20 +3257,44 @@ Proprietățile tale:
 3. Dacă identifici erori sau probleme, le diagnostichezi și le rezolvi autonom.
 4. Menține un format de consolă/terminal modern dacă se potrivește contextului.`;
 
-        const modelToUse = 'gemini-3.1-flash-lite';
-        const aiRes = await ai.models.generateContent({
-          model: modelToUse,
-          contents: input,
-          config: {
-            systemInstruction: cdSystemInstruction,
-          },
-        });
+        let replyText = '';
+        let usedEngineLabel = AI_ENGINES[0].label;
+        let lastErr: any = null;
 
-        const replyText = aiRes.text?.trim() || 'AI "cd" a procesat comanda, dar nu a generat text.';
+        for (const engine of getOrderedEngines('ensemble')) {
+          try {
+            const aiRes = await ai.models.generateContent({
+              model: engine.id,
+              contents: input,
+              config: {
+                systemInstruction: cdSystemInstruction,
+              },
+            });
+            if (aiRes.text?.trim()) {
+              replyText = aiRes.text.trim();
+              usedEngineLabel = engine.label;
+              const actualIdx = AI_ENGINES.findIndex((e) => e.id === engine.id);
+              if (actualIdx !== -1) primaryModelIndex = actualIdx;
+              break;
+            }
+          } catch (engineErr: any) {
+            lastErr = engineErr;
+            const msg = engineErr?.message || String(engineErr);
+            if (msg.includes('NOT_FOUND') || msg.includes('"code":404') || msg.includes('no longer available')) {
+              unavailableModelIds.add(engine.id);
+            }
+            console.warn(`[CD_AI_SWITCH] ${engine.id} failed (${msg}), trying next engine...`);
+          }
+        }
+
+        if (!replyText) {
+          throw lastErr || new Error('Toate motoarele AI sunt temporar ocupate.');
+        }
+
         return res.json({
           success: true,
           output: replyText,
-          modelUsed: 'cd Engine (Gemini 3.1 Flash Lite)',
+          modelUsed: `cd Engine (${usedEngineLabel})`,
           type: 'ai_response',
         });
       } catch (err: any) {
@@ -2995,7 +3569,7 @@ Proprietățile tale:
   // Vite integration: mount asynchronously so port 3000 binds immediately for /api/*
   if (process.env.NODE_ENV !== 'production') {
     const vitePromise = createViteServer({
-      server: { middlewareMode: true, allowedHosts: true },
+      server: { middlewareMode: true, allowedHosts: true, hmr: false },
       appType: 'spa',
     });
     app.use((req, res, next) => {

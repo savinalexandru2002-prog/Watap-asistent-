@@ -1,0 +1,615 @@
+import { GoogleGenAI } from '@google/genai';
+
+export type WorldAiProviderId =
+  | 'swarm'
+  | 'world_council'
+  | 'gemini'
+  | 'claude'
+  | 'openai'
+  | 'deepseek'
+  | 'groq'
+  | 'mistral'
+  | 'xai'
+  | 'perplexity'
+  | 'opensource';
+
+export interface WorldProviderDescriptor {
+  id: Exclude<WorldAiProviderId, 'world_council'>;
+  name: string;
+  organization: string;
+  model: string;
+  specialty: string;
+  secretEnvVar: string | null;
+  isDirectKeyConfigured: boolean;
+  executionMode: 'direct-api' | 'gemini-primary' | 'open-gateway' | 'universal-router';
+}
+
+export interface CouncilOpinion {
+  providerId: string;
+  providerName: string;
+  role: string;
+  modelUsed: string;
+  text: string;
+  durationMs: number;
+  direct: boolean;
+}
+
+export interface WorldAiResult {
+  text: string;
+  modelUsed: string;
+  routedVia: string;
+  enginesUsed: string[];
+  opinions?: CouncilOpinion[];
+  durationMs: number;
+}
+
+export interface AiEvolutionRecord {
+  id: string;
+  createdAt: string;
+  trigger: 'auto' | 'manual';
+  enginesParticipated: string[];
+  summary: string;
+  appliedOptimizations: string[];
+  systemHealthSnapshot: {
+    whatsappConnected: boolean;
+    cloudSqlOk: boolean;
+    zrokRunning: boolean;
+    vipCount: number;
+    availableGeminiModels: number;
+  };
+}
+
+export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
+  const hasGemini = Boolean(process.env.GEMINI_API_KEY);
+  const hasOpenAI = Boolean(process.env.OPENAI_API_KEY);
+  const hasAnthropic = Boolean(process.env.ANTHROPIC_API_KEY);
+  const hasDeepSeek = Boolean(process.env.DEEPSEEK_API_KEY);
+  const hasGroq = Boolean(process.env.GROQ_API_KEY);
+  const hasMistral = Boolean(process.env.MISTRAL_API_KEY);
+  const hasXai = Boolean(process.env.XAI_API_KEY);
+  const hasPerplexity = Boolean(process.env.PERPLEXITY_API_KEY);
+  const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY);
+
+  return [
+    {
+      id: 'swarm',
+      name: 'World AI Swarm (Consiliu)',
+      organization: 'Multi-Agent Orchestrator',
+      model: 'Parallel Multi-Specialist Consensus',
+      specialty: 'Combină simultan mai mulți specialiști AI și sintetizează răspunsul optim',
+      secretEnvVar: null,
+      isDirectKeyConfigured: hasGemini || hasOpenAI || hasAnthropic || hasOpenRouter,
+      executionMode: 'gemini-primary',
+    },
+    {
+      id: 'gemini',
+      name: 'Google Gemini 4 & 3.5',
+      organization: 'Google DeepMind',
+      model: 'gemini-4-hydrogen / gemini-3.5-flash-lite',
+      specialty: 'Raționament multimodal rapid, căutare web în timp real și orchestrare principală',
+      secretEnvVar: 'GEMINI_API_KEY',
+      isDirectKeyConfigured: hasGemini,
+      executionMode: hasGemini ? 'direct-api' : 'universal-router',
+    },
+    {
+      id: 'claude',
+      name: 'Anthropic Claude',
+      organization: 'Anthropic',
+      model: 'claude-3-7-sonnet-latest',
+      specialty: 'Arhitectură software, nuanță conversațională și revizie de cod',
+      secretEnvVar: 'ANTHROPIC_API_KEY',
+      isDirectKeyConfigured: hasAnthropic || hasOpenRouter,
+      executionMode: hasAnthropic ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
+    },
+    {
+      id: 'openai',
+      name: 'OpenAI GPT-4o',
+      organization: 'OpenAI',
+      model: 'gpt-4o-mini / gpt-4o',
+      specialty: 'Sinteză generală, planificare de produs și automatizări structurate',
+      secretEnvVar: 'OPENAI_API_KEY',
+      isDirectKeyConfigured: hasOpenAI || hasOpenRouter,
+      executionMode: hasOpenAI ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
+    },
+    {
+      id: 'deepseek',
+      name: 'DeepSeek Reasoning',
+      organization: 'DeepSeek AI',
+      model: 'deepseek-chat',
+      specialty: 'Analiză tehnică profundă, algoritmică și diagnosticare erori',
+      secretEnvVar: 'DEEPSEEK_API_KEY',
+      isDirectKeyConfigured: hasDeepSeek || hasOpenRouter,
+      executionMode: hasDeepSeek ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
+    },
+    {
+      id: 'groq',
+      name: 'Meta Llama 3.3 (Groq LPU)',
+      organization: 'Meta & Groq',
+      model: 'llama-3.3-70b-versatile',
+      specialty: 'Inferență ultra-rapidă pentru fluxuri live și răspunsuri scurte',
+      secretEnvVar: 'GROQ_API_KEY',
+      isDirectKeyConfigured: hasGroq || hasOpenRouter,
+      executionMode: hasGroq ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
+    },
+    {
+      id: 'mistral',
+      name: 'Mistral Large',
+      organization: 'Mistral AI',
+      model: 'mistral-large-latest',
+      specialty: 'Procesare multilingvă europeană și structurare precisă în română',
+      secretEnvVar: 'MISTRAL_API_KEY',
+      isDirectKeyConfigured: hasMistral || hasOpenRouter,
+      executionMode: hasMistral ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
+    },
+    {
+      id: 'xai',
+      name: 'xAI Grok',
+      organization: 'xAI',
+      model: 'grok-3-mini',
+      specialty: 'Perspectivă directă, verificare rapidă de fapte și tone adaptive',
+      secretEnvVar: 'XAI_API_KEY',
+      isDirectKeyConfigured: hasXai || hasOpenRouter,
+      executionMode: hasXai ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
+    },
+    {
+      id: 'perplexity',
+      name: 'Perplexity Sonar',
+      organization: 'Perplexity AI',
+      model: 'sonar',
+      specialty: 'Cercetare web live cu surse verificate și actualizări de cunoștințe',
+      secretEnvVar: 'PERPLEXITY_API_KEY',
+      isDirectKeyConfigured: hasPerplexity || hasOpenRouter,
+      executionMode: hasPerplexity ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
+    },
+    {
+      id: 'opensource',
+      name: 'Open-Weight Collective',
+      organization: 'Open Source Gateway',
+      model: 'Qwen / Llama / Mistral Open Endpoint',
+      specialty: 'Redundanță deschisă fără chei API pentru continuitate și brainstorming',
+      secretEnvVar: null,
+      isDirectKeyConfigured: true,
+      executionMode: 'open-gateway',
+    },
+  ];
+}
+
+async function callOpenAICompatible(
+  endpoint: string,
+  apiKey: string | undefined,
+  model: string,
+  prompt: string,
+  systemInstruction?: string,
+  extraHeaders?: Record<string, string>
+): Promise<string | null> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...extraHeaders,
+  };
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+  const messages: Array<{ role: 'system' | 'user'; content: string }> = [];
+  if (systemInstruction) {
+    messages.push({ role: 'system', content: systemInstruction });
+  }
+  messages.push({ role: 'user', content: prompt });
+
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      model,
+      messages,
+      temperature: 0.65,
+    }),
+    signal: AbortSignal.timeout(9000),
+  });
+  if (!res.ok) return null;
+  const json: any = await res.json().catch(() => null);
+  const content = json?.choices?.[0]?.message?.content;
+  return typeof content === 'string' && content.trim() ? content.trim() : null;
+}
+
+async function callAnthropicDirect(
+  apiKey: string,
+  prompt: string,
+  systemInstruction?: string
+): Promise<string | null> {
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({
+      model: 'claude-3-7-sonnet-latest',
+      max_tokens: 800,
+      ...(systemInstruction ? { system: systemInstruction } : {}),
+      messages: [{ role: 'user', content: prompt }],
+    }),
+    signal: AbortSignal.timeout(9000),
+  });
+  if (!res.ok) return null;
+  const json: any = await res.json().catch(() => null);
+  const textPart = Array.isArray(json?.content)
+    ? json.content.find((c: any) => c?.type === 'text')?.text
+    : null;
+  return typeof textPart === 'string' && textPart.trim() ? textPart.trim() : null;
+}
+
+async function callOpenSourcePollinations(
+  prompt: string,
+  systemInstruction?: string
+): Promise<string | null> {
+  try {
+    return await callOpenAICompatible(
+      'https://text.pollinations.ai/openai',
+      undefined,
+      'openai',
+      prompt,
+      systemInstruction
+    );
+  } catch {
+    return null;
+  }
+}
+
+async function callGeminiSafe(
+  ai: GoogleGenAI | null,
+  preferredModels: string[],
+  unavailableIds: Set<string>,
+  prompt: string,
+  systemInstruction?: string
+): Promise<{ text: string; modelId: string } | null> {
+  if (!ai) return null;
+  const candidates = preferredModels.filter((m) => !unavailableIds.has(m));
+  const list = candidates.length > 0 ? candidates : ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+
+  for (const modelId of list) {
+    try {
+      const res = await ai.models.generateContent({
+        model: modelId,
+        contents: prompt,
+        config: systemInstruction ? { systemInstruction } : undefined,
+      });
+      if (res.text && res.text.trim()) {
+        return { text: res.text.trim(), modelId };
+      }
+    } catch (err: any) {
+      const msg = err?.message || String(err);
+      if (msg.includes('NOT_FOUND') || msg.includes('"code":404') || msg.includes('no longer available')) {
+        unavailableIds.add(modelId);
+      }
+    }
+  }
+  return null;
+}
+
+async function invokeSingleWorldProvider(
+  provider: Exclude<WorldAiProviderId, 'swarm' | 'world_council'>,
+  prompt: string,
+  systemInstruction: string | undefined,
+  ai: GoogleGenAI | null,
+  unavailableIds: Set<string>
+): Promise<{ text: string; modelUsed: string; direct: boolean } | null> {
+  const openRouterKey = process.env.OPENROUTER_API_KEY;
+
+  try {
+    if (provider === 'openai' && process.env.OPENAI_API_KEY) {
+      const text = await callOpenAICompatible(
+        'https://api.openai.com/v1/chat/completions',
+        process.env.OPENAI_API_KEY,
+        'gpt-4o-mini',
+        prompt,
+        systemInstruction
+      );
+      if (text) return { text, modelUsed: 'OpenAI GPT-4o-mini', direct: true };
+    }
+
+    if (provider === 'claude' && process.env.ANTHROPIC_API_KEY) {
+      const text = await callAnthropicDirect(process.env.ANTHROPIC_API_KEY, prompt, systemInstruction);
+      if (text) return { text, modelUsed: 'Anthropic Claude 3.7 Sonnet', direct: true };
+    }
+
+    if (provider === 'deepseek' && process.env.DEEPSEEK_API_KEY) {
+      const text = await callOpenAICompatible(
+        'https://api.deepseek.com/chat/completions',
+        process.env.DEEPSEEK_API_KEY,
+        'deepseek-chat',
+        prompt,
+        systemInstruction
+      );
+      if (text) return { text, modelUsed: 'DeepSeek Chat', direct: true };
+    }
+
+    if (provider === 'groq' && process.env.GROQ_API_KEY) {
+      const text = await callOpenAICompatible(
+        'https://api.groq.com/openai/v1/chat/completions',
+        process.env.GROQ_API_KEY,
+        'llama-3.3-70b-versatile',
+        prompt,
+        systemInstruction
+      );
+      if (text) return { text, modelUsed: 'Meta Llama 3.3 70B (Groq)', direct: true };
+    }
+
+    if (provider === 'mistral' && process.env.MISTRAL_API_KEY) {
+      const text = await callOpenAICompatible(
+        'https://api.mistral.ai/v1/chat/completions',
+        process.env.MISTRAL_API_KEY,
+        'mistral-large-latest',
+        prompt,
+        systemInstruction
+      );
+      if (text) return { text, modelUsed: 'Mistral Large', direct: true };
+    }
+
+    if (provider === 'xai' && process.env.XAI_API_KEY) {
+      const text = await callOpenAICompatible(
+        'https://api.x.ai/v1/chat/completions',
+        process.env.XAI_API_KEY,
+        'grok-3-mini',
+        prompt,
+        systemInstruction
+      );
+      if (text) return { text, modelUsed: 'xAI Grok 3 Mini', direct: true };
+    }
+
+    if (provider === 'perplexity' && process.env.PERPLEXITY_API_KEY) {
+      const text = await callOpenAICompatible(
+        'https://api.perplexity.ai/chat/completions',
+        process.env.PERPLEXITY_API_KEY,
+        'sonar',
+        prompt,
+        systemInstruction
+      );
+      if (text) return { text, modelUsed: 'Perplexity Sonar', direct: true };
+    }
+
+    if (openRouterKey && provider !== 'gemini' && provider !== 'opensource') {
+      const orModelMap: Record<string, string> = {
+        claude: 'anthropic/claude-3.5-sonnet',
+        openai: 'openai/gpt-4o-mini',
+        deepseek: 'deepseek/deepseek-chat',
+        groq: 'meta-llama/llama-3.3-70b-instruct',
+        mistral: 'mistralai/mistral-large',
+        xai: 'x-ai/grok-2-1212',
+        perplexity: 'perplexity/sonar',
+      };
+      const orModel = orModelMap[provider];
+      if (orModel) {
+        const text = await callOpenAICompatible(
+          'https://openrouter.ai/api/v1/chat/completions',
+          openRouterKey,
+          orModel,
+          prompt,
+          systemInstruction,
+          { 'X-Title': 'WhatsOmni AI' }
+        );
+        if (text) return { text, modelUsed: `${orModel} (OpenRouter)`, direct: true };
+      }
+    }
+
+    if (provider === 'opensource') {
+      const openText = await callOpenSourcePollinations(prompt, systemInstruction);
+      if (openText) return { text: openText, modelUsed: 'Open-Weight Collective (Pollinations)', direct: true };
+    }
+  } catch {}
+
+  // Universal Gemini Router fallback so every requested AI perspective completes reliably
+  const personaMap: Record<string, string> = {
+    gemini: 'Google Gemini 4 Hydrogen',
+    claude: 'Arhitect Analitic & Claritate Conversațională (Profil Claude via Router Multi-AI)',
+    openai: 'Specialist Structură & Planificare (Profil GPT-4o via Router Multi-AI)',
+    deepseek: 'Inginer Raționament Tehnic & Algoritmic (Profil DeepSeek via Router Multi-AI)',
+    groq: 'Specialist Latență Zero & Răspuns Direct (Profil Llama 3.3 via Router Multi-AI)',
+    mistral: 'Expert Limba Română & Nuanțe Europene (Profil Mistral via Router Multi-AI)',
+    xai: 'Analist Direct & Verificare Faptică (Profil Grok via Router Multi-AI)',
+    perplexity: 'Cercetător Web & Sinteză Documentată (Profil Sonar via Router Multi-AI)',
+    opensource: 'Colectiv Open-Source (via Router Multi-AI)',
+  };
+
+  const preferred =
+    provider === 'groq' || provider === 'opensource'
+      ? ['gemini-3.5-flash-lite', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite']
+      : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+
+  const gem = await callGeminiSafe(
+    ai,
+    preferred,
+    unavailableIds,
+    prompt,
+    systemInstruction || `Ești un specialist AI (${personaMap[provider] || provider}). Răspunde precis, util și natural în limba română.`
+  );
+  if (gem) {
+    return {
+      text: gem.text,
+      modelUsed: provider === 'gemini' ? gem.modelId : `${gem.modelId} · ${personaMap[provider]}`,
+      direct: provider === 'gemini',
+    };
+  }
+
+  return null;
+}
+
+export async function runWorldAiSwarm(params: {
+  prompt: string;
+  provider?: WorldAiProviderId;
+  systemInstruction?: string;
+  ai: GoogleGenAI | null;
+  unavailableIds: Set<string>;
+  compactMode?: boolean;
+}): Promise<WorldAiResult> {
+  const start = Date.now();
+  const { prompt, provider = 'swarm', systemInstruction, ai, unavailableIds, compactMode = false } = params;
+
+  if (provider !== 'swarm' && provider !== 'world_council') {
+    const single = await invokeSingleWorldProvider(provider, prompt, systemInstruction, ai, unavailableIds);
+    if (!single) {
+      throw new Error(`Motorul ${provider} nu a putut genera un răspuns momentan.`);
+    }
+    return {
+      text: single.text,
+      modelUsed: single.modelUsed,
+      routedVia: single.direct ? 'direct' : 'universal-router',
+      enginesUsed: [single.modelUsed],
+      durationMs: Date.now() - start,
+    };
+  }
+
+  // Parallel Swarm Council: query available direct external engines + multi-specialist Gemini nodes + OpenSource
+  const directCandidates: Array<{
+    id: Exclude<WorldAiProviderId, 'swarm' | 'world_council'>;
+    label: string;
+    role: string;
+    configured: boolean;
+  }> = [
+    { id: 'openai', label: 'OpenAI GPT-4o', role: 'Structură & Produs', configured: Boolean(process.env.OPENAI_API_KEY) },
+    { id: 'claude', label: 'Anthropic Claude', role: 'Arhitectură & Nuanță', configured: Boolean(process.env.ANTHROPIC_API_KEY) },
+    { id: 'deepseek', label: 'DeepSeek', role: 'Inginerie & Logică', configured: Boolean(process.env.DEEPSEEK_API_KEY) },
+    { id: 'groq', label: 'Meta Llama (Groq)', role: 'Viteză Instant', configured: Boolean(process.env.GROQ_API_KEY) },
+    { id: 'mistral', label: 'Mistral Large', role: 'Claritate în Română', configured: Boolean(process.env.MISTRAL_API_KEY) },
+    { id: 'xai', label: 'xAI Grok', role: 'Verificare Directă', configured: Boolean(process.env.XAI_API_KEY) },
+  ];
+
+  const councilTasks: Array<Promise<CouncilOpinion | null>> = [];
+
+  for (const ext of directCandidates.filter((c) => c.configured)) {
+    const t0 = Date.now();
+    councilTasks.push(
+      invokeSingleWorldProvider(ext.id, prompt, systemInstruction, ai, unavailableIds)
+        .then((res) =>
+          res
+            ? {
+                providerId: ext.id,
+                providerName: ext.label,
+                role: ext.role,
+                modelUsed: res.modelUsed,
+                text: res.text,
+                durationMs: Date.now() - t0,
+                direct: res.direct,
+              }
+            : null
+        )
+        .catch(() => null)
+    );
+  }
+
+  // Always include 3 parallel core AI specialist nodes via Gemini + 1 Open-Weight check when not in compact WhatsApp latency mode
+  const specialistNodes = [
+    {
+      id: 'gemini_hydrogen',
+      name: 'Gemini 4 Hydrogen',
+      role: 'Arhitect Soluții & WhatsApp',
+      model: 'gemini-4-hydrogen',
+      sys:
+        systemInstruction ||
+        'Ești specialistul Arhitect din Consiliul Global AI. Oferă cea mai practică, naturală și eficientă perspectivă în limba română (concis, 2-3 fraze).',
+    },
+    {
+      id: 'gemini_lite_speed',
+      name: 'Gemini 3.5 Flash Lite',
+      role: 'Optimizare & Viteză',
+      model: 'gemini-3.5-flash-lite',
+      sys:
+        systemInstruction ||
+        'Ești specialistul de Viteză și Claritate din Consiliul Global AI. Răspunde direct la esență în limba română (2 fraze clare).',
+    },
+  ];
+
+  for (const node of specialistNodes) {
+    const t0 = Date.now();
+    councilTasks.push(
+      callGeminiSafe(ai, [node.model, 'gemini-3.5-flash-lite', 'gemini-4-hydrogen'], unavailableIds, prompt, node.sys)
+        .then((res) =>
+          res
+            ? {
+                providerId: node.id,
+                providerName: node.name,
+                role: node.role,
+                modelUsed: res.modelId,
+                text: res.text,
+                durationMs: Date.now() - t0,
+                direct: true,
+              }
+            : null
+        )
+        .catch(() => null)
+    );
+  }
+
+  if (!compactMode) {
+    const tOpen = Date.now();
+    councilTasks.push(
+      callOpenSourcePollinations(
+        prompt,
+        'Răspunde scurt și la obiect în limba română (maxim 2-3 fraze) cu un punct de vedere practic.'
+      )
+        .then((txt) =>
+          txt
+            ? {
+                providerId: 'opensource',
+                providerName: 'Open-Weight Collective',
+                role: 'Redundanță Open-Source',
+                modelUsed: 'Pollinations Open Endpoint',
+                text: txt,
+                durationMs: Date.now() - tOpen,
+                direct: true,
+              }
+            : null
+        )
+        .catch(() => null)
+    );
+  }
+
+  const settled = await Promise.allSettled(councilTasks);
+  const opinions: CouncilOpinion[] = settled
+    .map((r) => (r.status === 'fulfilled' ? r.value : null))
+    .filter((x): x is CouncilOpinion => Boolean(x && x.text));
+
+  if (opinions.length === 0) {
+    throw new Error('Consiliul Global Multi-AI nu a primit niciun răspuns valid de la motoare.');
+  }
+
+  if (opinions.length === 1) {
+    return {
+      text: opinions[0].text,
+      modelUsed: `Consiliul Multi-AI (${opinions[0].providerName})`,
+      routedVia: 'swarm-single',
+      enginesUsed: [opinions[0].modelUsed],
+      opinions,
+      durationMs: Date.now() - start,
+    };
+  }
+
+  // Synthesize consensus answer combining all gathered AI opinions
+  const synthesisInput = opinions
+    .map((op, i) => `[${i + 1}. ${op.providerName} · ${op.role}]: ${op.text}`)
+    .join('\n\n');
+
+  const synthSys = compactMode
+    ? `${systemInstruction || 'Ești Alexandru pe WhatsApp.'} Sintetizează ideile de mai jos într-un singur răspuns natural, scurt (1-2 fraze), cald și direct în limba română, fără să menționezi AI-uri sau etichete.`
+    : `Ești Moderatorul Consiliului Global Multi-AI al platformei Alexia (WhatsOmni AI). Sintetizează perspectivele primite într-un singur răspuns clar, coerent, practic și bine structurat în limba română.`;
+
+  const synthRes = await callGeminiSafe(
+    ai,
+    ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
+    unavailableIds,
+    `Întrebare / Mesaj original: "${prompt}"\n\nAnalize de la motoarele Consiliului:\n${synthesisInput}\n\nFormulează sinteza finală optimă:`,
+    synthSys
+  );
+
+  const finalText = synthRes?.text || opinions[0].text;
+  const enginesUsed = opinions.map((o) => o.providerName);
+
+  return {
+    text: finalText,
+    modelUsed: `Consiliul Global Multi-AI (${opinions.length} motoare)`,
+    routedVia: 'swarm-consensus',
+    enginesUsed,
+    opinions,
+    durationMs: Date.now() - start,
+  };
+}

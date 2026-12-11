@@ -7,19 +7,38 @@ export async function getStoreProducts(limit = 12) {
   return data.products || [];
 }
 
-// Galerie Foto & Imagini HD Gratuite (0 chei)
-export async function getSampleImages(limit = 12) {
-  const res = await fetch(`https://picsum.photos/v2/list?limit=${limit}`);
-  return res.json();
-}
-
-// Proxy Multi-AI (Claude AI, Gemini, GPT-4o, DeepSeek, Groq, Mistral, Open Source)
-export async function askWorldAI(prompt: string, provider: "claude" | "gemini" | "openai" | "deepseek" | "groq" | "mistral" | "swarm" = "claude") {
-  const res = await fetch("/api/ai/generate", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ provider, prompt })
+// Galerie Tematică Proxy intern (imagini convertite 640x640)
+export async function getSampleImages(query = 'minimal luxury obsidian') {
+  const res = await fetch('/api/ai/search-images', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query }),
   });
   const data = await res.json();
-  return data.text;
+  return data.images || [];
 }
+
+// Orchestrator Multi-AI Global (Swarm, Gemini, Claude, GPT-4o, DeepSeek, Groq Llama, Mistral, Grok, Perplexity, Open-Source)
+export async function askWorldAI(
+  prompt: string,
+  provider:
+    | 'swarm'
+    | 'gemini'
+    | 'claude'
+    | 'openai'
+    | 'deepseek'
+    | 'groq'
+    | 'mistral'
+    | 'xai'
+    | 'perplexity'
+    | 'opensource' = 'swarm'
+) {
+  const res = await fetch('/api/ai/generate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ provider, prompt }),
+  });
+  const data = await res.json();
+  return data;
+}
+
