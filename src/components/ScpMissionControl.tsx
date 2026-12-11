@@ -29,11 +29,14 @@ import {
   ScpMission,
   ScpObjectClass,
 } from '../data/scpCatalog.ts';
+import { ScpLiveMapMediaDock } from './ScpLiveMapMediaDock.tsx';
 
 interface ScpMissionControlProps {
   activeAiMode: string;
   onActivateScpAi: () => void;
   onNotify: (notice: { type: 'success' | 'error' | 'info'; text: string }) => void;
+  dailyScpTopic?: string;
+  externalAskSignal?: { query: string; nonce: number } | null;
 }
 
 interface ScpAskMessage {
@@ -41,6 +44,8 @@ interface ScpAskMessage {
   role: 'operator' | 'scipnet';
   text: string;
   modelUsed?: string;
+  enginesUsed?: string[];
+  opinions?: Array<{ providerName: string; role: string; text: string; durationMs: number }>;
   sources?: Array<{ title: string; uri: string }>;
   time: string;
 }
@@ -60,6 +65,8 @@ export const ScpMissionControl: React.FC<ScpMissionControlProps> = ({
   activeAiMode,
   onActivateScpAi,
   onNotify,
+  dailyScpTopic,
+  externalAskSignal,
 }) => {
   const [selectedSite, setSelectedSite] = useState<string>('Site-19');
   const [clearanceLevel, setClearanceLevel] = useState<number>(4);
@@ -115,6 +122,12 @@ export const ScpMissionControl: React.FC<ScpMissionControlProps> = ({
   useEffect(() => {
     fetchMissions();
   }, []);
+
+  useEffect(() => {
+    if (externalAskSignal?.query) {
+      handleAskScipnet(externalAskSignal.query);
+    }
+  }, [externalAskSignal?.nonce]);
 
   const handleCreateMission = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -207,6 +220,8 @@ export const ScpMissionControl: React.FC<ScpMissionControlProps> = ({
             role: 'scipnet',
             text: data.answer,
             modelUsed: data.modelUsed,
+            enginesUsed: Array.isArray(data.enginesUsed) ? data.enginesUsed : [],
+            opinions: Array.isArray(data.opinions) ? data.opinions : [],
             sources: Array.isArray(data.groundingSources) ? data.groundingSources : [],
             time: new Date().toLocaleTimeString('ro-RO', { hour: '2-digit', minute: '2-digit' }),
           },
@@ -589,7 +604,14 @@ export const ScpMissionControl: React.FC<ScpMissionControlProps> = ({
                         ? '#10b981'
                         : '#f59e0b';
                     return (
-                      <g key={d.id} onClick={() => setSelectedDossier(d)} className="cursor-pointer">
+                      <g
+                        key={d.id}
+                        onClick={() => {
+                          setSelectedDossier(d);
+                          setSelectedSite(d.site);
+                        }}
+                        className="cursor-pointer"
+                      >
                         {isFocused && (
                           <circle
                             cx={cx}
@@ -654,16 +676,25 @@ export const ScpMissionControl: React.FC<ScpMissionControlProps> = ({
             </div>
           </section>
 
+          {/* LIVE GOOGLE MAP + PHOTOS + VIDEO RECON DIRECTLY UNDER RADAR */}
+          <ScpLiveMapMediaDock
+            selectedSite={selectedSite}
+            selectedDossier={selectedDossier}
+            onSelectSite={(siteId) => setSelectedSite(siteId)}
+            onSelectDossier={(d) => setSelectedDossier(d)}
+            onNotify={onNotify}
+          />
+
           {/* SCiPNET Live Web Search AI Terminal */}
           <section className="bg-[#0B0E14] border border-white/[0.08] rounded-2xl p-5 space-y-4">
             <div className="flex items-center justify-between gap-2 pb-3 border-b border-white/[0.07]">
               <div className="flex items-center gap-2">
                 <Crosshair className="w-4 h-4 text-amber-400" />
                 <h2 className="font-display text-base font-semibold text-white">
-                  Asistent S.C.P. AI (Web Live)
+                  Asistent S.C.P. AI (Consiliu Toți AI)
                 </h2>
               </div>
-              <span className="text-[11px] font-mono text-emerald-400">● Online</span>
+              <span className="text-[11px] font-mono text-emerald-400">Online · Multi-AI Swarm</span>
             </div>
 
             <div className="divide-y divide-white/[0.06] max-h-[300px] overflow-y-auto pr-1 custom-scrollbar">
@@ -675,7 +706,26 @@ export const ScpMissionControl: React.FC<ScpMissionControlProps> = ({
                     </span>
                     <span className="tabular-nums">{msg.time}</span>
                   </div>
+                  {msg.enginesUsed && msg.enginesUsed.length > 0 && (
+                    <div className="font-mono text-[10px] text-slate-400">
+                      Motoare active: {msg.enginesUsed.join(' · ')}
+                    </div>
+                  )}
                   <div className="whitespace-pre-wrap leading-relaxed text-slate-200">{msg.text}</div>
+                  {msg.opinions && msg.opinions.length > 1 && (
+                    <details className="pt-1">
+                      <summary className="text-[10px] font-mono text-amber-300 cursor-pointer select-none">
+                        Analize individuale Consiliu Multi-AI ({msg.opinions.length})
+                      </summary>
+                      <div className="mt-1.5 divide-y divide-white/[0.06] border-t border-white/[0.06]">
+                        {msg.opinions.map((op, i) => (
+                          <div key={i} className="py-1.5 text-[11px] text-slate-300">
+                            <span className="font-mono text-amber-300">{op.providerName}</span>: {op.text}
+                          </div>
+                        ))}
+                      </div>
+                    </details>
+                  )}
                   {msg.sources && msg.sources.length > 0 && (
                     <div className="pt-1.5 flex flex-wrap gap-3">
                       {msg.sources.map((src, idx) => (
@@ -704,6 +754,7 @@ export const ScpMissionControl: React.FC<ScpMissionControlProps> = ({
 
             <div className="flex flex-wrap gap-1.5 pt-2 border-t border-white/[0.07]">
               {[
+                ...(dailyScpTopic ? [dailyScpTopic] : []),
                 `Proceduri reale pentru ${selectedDossier.code}`,
                 'Cine este SCP-5000 Why?',
                 'Ce unitate MTF intervine la Site-19?',
@@ -714,7 +765,7 @@ export const ScpMissionControl: React.FC<ScpMissionControlProps> = ({
                   type="button"
                   onClick={() => handleAskScipnet(promptText)}
                   disabled={scpAsking}
-                  className="px-2.5 py-1 rounded-lg bg-[#05070B] hover:bg-white/[0.06] border border-white/[0.08] text-[11px] font-mono text-slate-300 cursor-pointer transition-colors"
+                  className="px-2.5 py-1 rounded-lg bg-[#05070B] hover:bg-white/[0.06] border border-white/[0.08] text-[11px] font-mono text-slate-300 cursor-pointer transition-colors text-left"
                 >
                   {promptText}
                 </button>
@@ -800,7 +851,10 @@ export const ScpMissionControl: React.FC<ScpMissionControlProps> = ({
                 <button
                   key={d.id}
                   type="button"
-                  onClick={() => setSelectedDossier(d)}
+                  onClick={() => {
+                    setSelectedDossier(d);
+                    setSelectedSite(d.site);
+                  }}
                   className={`w-full text-left py-2.5 px-2 transition-colors cursor-pointer ${
                     isSelected ? 'bg-amber-500/10' : 'hover:bg-white/[0.03]'
                   }`}

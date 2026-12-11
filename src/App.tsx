@@ -105,6 +105,20 @@ interface WorldAiProviderItem {
   specialty: string;
   isDirectKeyConfigured: boolean;
   executionMode: 'direct-api' | 'gemini-primary' | 'open-gateway' | 'universal-router';
+  lifecycle?: 'classic' | 'active' | 'new';
+  firstSeenAt?: string;
+  lastVerifiedAt?: string;
+  catalogModelId?: string;
+  sourceUrl?: string;
+}
+
+interface RosterSummaryData {
+  totalCount: number;
+  classicCount: number;
+  activeCount: number;
+  newCount: number;
+  newlyAddedNames: string[];
+  lastRosterSyncAt: string;
 }
 
 interface AiEvolutionItem {
@@ -114,6 +128,53 @@ interface AiEvolutionItem {
   enginesParticipated: string[];
   summary: string;
   appliedOptimizations: string[];
+}
+
+type AppPageId = 'connect' | 'avatar' | 'ai' | 'scp' | 'cd' | 'zrok';
+
+interface DailyGlobalSyncData {
+  dateKey: string;
+  lastRunAt: string;
+  nextRunAt: string;
+  trigger: 'startup' | 'daily' | 'manual';
+  totalKnownModelsOnline: number;
+  familiesCount: number;
+  featuredGlobalModels: Array<{
+    id: string;
+    name: string;
+    org: string;
+    contextLength?: number;
+    modality?: string;
+    era?: 'classic' | 'new';
+  }>;
+  providersSnapshot?: WorldAiProviderItem[];
+  rosterSummary?: RosterSummaryData;
+  webSources: Array<{ title: string; uri: string }>;
+  enginesUsed: string[];
+  globalHeadline: string;
+  recommendedAvatarQuery: string;
+  dailyScpTopic: string;
+  pageUpdates: Record<
+    AppPageId,
+    {
+      pageId: AppPageId;
+      title: string;
+      summary: string;
+      recommendation: string;
+      actionLabel: string;
+      payload?: string;
+      updatedAt: string;
+    }
+  >;
+  history: Array<{
+    dateKey: string;
+    ranAt: string;
+    trigger: string;
+    totalKnownModelsOnline: number;
+    familiesCount: number;
+    enginesUsed: string[];
+    globalHeadline: string;
+  }>;
 }
 
 interface CloudSqlStats {
@@ -247,6 +308,12 @@ export default function App() {
     opinions?: Array<{ providerName: string; role: string; text: string; durationMs: number; modelUsed: string }>;
     durationMs: number;
   } | null>(null);
+  const [dailySync, setDailySync] = useState<DailyGlobalSyncData | null>(null);
+  const [dailySyncRunning, setDailySyncRunning] = useState(false);
+  const [rosterSummary, setRosterSummary] = useState<RosterSummaryData | null>(null);
+  const [rosterFilter, setRosterFilter] = useState<'all' | 'new' | 'classic'>('all');
+  const [scpExternalSignal, setScpExternalSignal] = useState<{ query: string; nonce: number } | null>(null);
+  const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
 
   const [status, setStatus] = useState<WhatsAppStatus>({
     isConnected: false,
@@ -794,6 +861,12 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const handleQuotaExceeded = () => setGmpQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', handleQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', handleQuotaExceeded);
+  }, []);
+
+  useEffect(() => {
     if (!user) return;
     const runFastPoll = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
@@ -809,6 +882,7 @@ export default function App() {
     fetchStatus();
     fetchAISettings();
     fetchWorldAiProviders();
+    fetchDailyGlobalSync();
     fetchCloudSqlStats();
     fetchPersistentMessages();
     fetchVipContacts();
@@ -816,6 +890,10 @@ export default function App() {
 
     const fastInterval = setInterval(runFastPoll, 3000);
     const slowInterval = setInterval(runSlowPoll, 8000);
+    const dailyPollInterval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      fetchDailyGlobalSync();
+    }, 60000);
 
     const handleResume = () => {
       if (document.visibilityState === 'visible') {
@@ -831,6 +909,7 @@ export default function App() {
     return () => {
       clearInterval(fastInterval);
       clearInterval(slowInterval);
+      clearInterval(dailyPollInterval);
       document.removeEventListener('visibilitychange', handleResume);
       window.removeEventListener('online', handleResume);
     };
@@ -872,6 +951,82 @@ export default function App() {
     }
   };
 
+  const fetchDailyGlobalSync = async () => {
+    if (inFlightRequestsRef.current.has('daily_sync')) return;
+    inFlightRequestsRef.current.add('daily_sync');
+    try {
+      const result = await fetchJsonSafe<{
+        success: boolean;
+        inFlight?: boolean;
+        sync?: DailyGlobalSyncData | null;
+      }>('/api/app/daily-sync');
+      if (result.ok && result.data?.success && result.data.sync) {
+        setDailySync(result.data.sync);
+        if (result.data.sync.rosterSummary) {
+          setRosterSummary(result.data.sync.rosterSummary);
+        }
+        if (Array.isArray(result.data.sync.providersSnapshot) && result.data.sync.providersSnapshot.length > 0) {
+          setWorldProviders(result.data.sync.providersSnapshot);
+        }
+      }
+    } finally {
+      inFlightRequestsRef.current.delete('daily_sync');
+    }
+  };
+
+  const handleRunDailyGlobalSync = async () => {
+    if (dailySyncRunning) return;
+    setDailySyncRunning(true);
+    setActionNotice({
+      type: 'info',
+      text: 'Se caută pe internet AI-ii vechi și noi și se actualizează toate cele 6 pagini...',
+    });
+    try {
+      const res = await fetch('/api/app/daily-sync/run', { method: 'POST' });
+      const data = await res.json();
+      if (res.ok && data.success && data.sync) {
+        setDailySync(data.sync);
+        if (data.sync.rosterSummary) setRosterSummary(data.sync.rosterSummary);
+        await fetchWorldAiProviders();
+        setActionNotice({
+          type: 'success',
+          text: `Toate cele 6 pagini și lista AI (${data.sync.rosterSummary?.totalCount || worldProviders.length} motoare vechi + noi) au fost actualizate (${data.sync.dateKey}).`,
+        });
+      } else {
+        setActionNotice({ type: 'error', text: data.error || 'Actualizarea zilnică globală a eșuat.' });
+      }
+    } catch {
+      setActionNotice({ type: 'error', text: 'Nu s-a putut executa sincronizarea zilnică cu AI-ii globali.' });
+    } finally {
+      setDailySyncRunning(false);
+    }
+  };
+
+  const handleApplyDailyPageAction = async () => {
+    if (!dailySync) return;
+    if (activeTab === 'connect') {
+      await fetchStatus();
+      setActionNotice({ type: 'info', text: 'Starea sesiunii WhatsApp a fost sincronizată.' });
+    } else if (activeTab === 'avatar') {
+      const theme = dailySync.recommendedAvatarQuery;
+      setActiveThemeQuery(theme);
+      setCustomSearchQuery(theme);
+      await loadPinterestGallery(theme, false);
+      setActionNotice({ type: 'success', text: `Tema zilnică recomandată ("${theme}") a fost încărcată.` });
+    } else if (activeTab === 'ai') {
+      setAiSubTab('council');
+      await fetchWorldAiProviders();
+    } else if (activeTab === 'scp') {
+      if (dailySync.dailyScpTopic) {
+        setScpExternalSignal({ query: dailySync.dailyScpTopic, nonce: Date.now() });
+      }
+    } else if (activeTab === 'cd') {
+      await handleExecuteCdCommand('cd fix');
+    } else if (activeTab === 'zrok') {
+      await handleTestZrok();
+    }
+  };
+
   const fetchWorldAiProviders = async () => {
     if (inFlightRequestsRef.current.has('world_providers')) return;
     inFlightRequestsRef.current.add('world_providers');
@@ -879,11 +1034,13 @@ export default function App() {
       const result = await fetchJsonSafe<{
         success: boolean;
         providers: WorldAiProviderItem[];
+        rosterSummary?: RosterSummaryData;
         lastAutoEvolutionAt?: string | null;
         evolutionHistory?: AiEvolutionItem[];
       }>('/api/ai/providers');
       if (result.ok && result.data?.success) {
         setWorldProviders(result.data.providers || []);
+        if (result.data.rosterSummary) setRosterSummary(result.data.rosterSummary);
         setEvolutionHistory(result.data.evolutionHistory || []);
         setLastEvolutionAt(result.data.lastAutoEvolutionAt || null);
       }
@@ -939,10 +1096,12 @@ export default function App() {
       if (data.success) {
         if (Array.isArray(data.evolutionHistory)) setEvolutionHistory(data.evolutionHistory);
         if (Array.isArray(data.providers)) setWorldProviders(data.providers);
+        if (data.rosterSummary) setRosterSummary(data.rosterSummary);
+        if (data.sync) setDailySync(data.sync);
         if (data.record?.createdAt) setLastEvolutionAt(data.record.createdAt);
         setActionNotice({
           type: 'success',
-          text: `Optimizare finalizată cu ${data.record?.enginesParticipated?.length || 2} motoare AI și salvată în Cloud SQL.`,
+          text: `Lista AI (${data.providers?.length || worldProviders.length} vechi + noi) și toate paginile au fost sincronizate.`,
         });
       } else {
         setActionNotice({ type: 'error', text: data.error || 'Optimizarea nu a reușit.' });
@@ -1594,6 +1753,22 @@ export default function App() {
 
       {/* ==================== RIGHT FLUID WORKSPACE STAGE ==================== */}
       <div className="flex-1 min-w-0 flex flex-col pb-20 lg:pb-10">
+        {gmpQuotaExceeded && (
+          <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+            <span>
+              Google Maps Platform quota reached. If you are the app owner, visit{' '}
+              <a
+                href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline font-semibold text-amber-950 hover:text-amber-800"
+              >
+                maps developer site
+              </a>{' '}
+              for instructions to update your account.
+            </span>
+          </div>
+        )}
         {/* 3-ZONE STICKY TOP BAR */}
         <header className="sticky top-0 z-30 h-12 lg:h-14 bg-[#05070B]/90 backdrop-blur-md border-b border-white/[0.07] px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4">
           {/* Zone 1: Breadcrumb / Page Title */}
@@ -1699,6 +1874,49 @@ export default function App() {
 
         {/* MAIN FLUID WORKSPACE CANVAS */}
         <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+          {/* DAILY GLOBAL AI BRIEFING STRIP (Active Across All 6 App Pages) */}
+          <section className="bg-[#0B0E14] border border-white/[0.08] rounded-2xl px-4 py-3.5 sm:px-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-emerald-400 tabular-nums">
+                <Globe className="w-3.5 h-3.5 shrink-0" />
+                <span className="font-semibold">
+                  {dailySync
+                    ? `Sincronizare Zilnică Toți AI · ${dailySync.dateKey} · ${worldProviders.length || dailySync.rosterSummary?.totalCount || 12} AI în listă (vechi + noi) din ${dailySync.totalKnownModelsOnline} pe net`
+                    : 'Sincronizare Zilnică Toți AI · Se încarcă catalogul global de pe net...'}
+                </span>
+                {dailySync && (
+                  <span className="text-slate-500">
+                    · Actualizat {new Date(dailySync.lastRunAt).toLocaleTimeString('ro-RO', { hour: '2-digit', minute: '2-digit' })}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                {dailySync?.pageUpdates?.[activeTab]?.summary ||
+                  'Consiliul Global AI scanează modelele AI din întreaga lume pentru a actualiza zilnic toate paginile aplicației.'}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {dailySync?.pageUpdates?.[activeTab] && (
+                <button
+                  type="button"
+                  onClick={handleApplyDailyPageAction}
+                  className="h-8 px-3 bg-[#05070B] hover:bg-white/[0.06] border border-white/[0.1] text-slate-200 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap"
+                >
+                  {dailySync.pageUpdates[activeTab].actionLabel}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleRunDailyGlobalSync}
+                disabled={dailySyncRunning}
+                className="h-8 px-3 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-xs rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${dailySyncRunning ? 'animate-spin' : ''}`} />
+                <span>{dailySyncRunning ? 'Scanez Net + AI...' : 'Actualizează Toate Paginile'}</span>
+              </button>
+            </div>
+          </section>
 
           {/* ==================== TAB 1: CONECTARE WHATSAPP ==================== */}
           {activeTab === 'connect' && (
@@ -2534,7 +2752,7 @@ export default function App() {
                     }`}
                   >
                     <Cpu className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Toți AI din Lume ({worldProviders.length || 10})</span>
+                    <span>Toți AI din Lume ({worldProviders.length || 12})</span>
                   </button>
                   <button
                     type="button"
@@ -2778,7 +2996,7 @@ export default function App() {
                         <span>Consiliul Global AI · Toți AI din Lume</span>
                       </h2>
                       <p className="text-xs text-slate-400 mt-1">
-                        Coordonează în paralel toate familiile AI (Gemini, Claude, GPT-4o, DeepSeek, Llama, Mistral, Grok, Perplexity &amp; Open-Source) și optimizează aplicația automat.
+                        Caută zilnic pe internet toate modelele AI globale ({dailySync?.totalKnownModelsOnline || 280}+ modele din {dailySync?.familiesCount || 12}+ organizații: Gemini, Claude, GPT-4o, DeepSeek, Llama, Mistral, Grok, Qwen, Cohere, Perplexity &amp; Open-Source) și actualizează automat toate cele 6 pagini.
                       </p>
                     </div>
 
@@ -2804,50 +3022,120 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* World AI Matrix (10 AI Families — click any to target directly) */}
-                  <div className="space-y-3">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-semibold text-white">Motoare AI Cunoaștere Globală (Apasă pentru selecție directă)</span>
-                      <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                        Selectat: <strong className="text-emerald-400 uppercase">{councilSelectedProvider}</strong>
-                      </span>
-                    </div>
+                  {/* Auto-Updated AI Roster (Preserves Old/Classic AIs + Adds Newly Discovered AIs Online) */}
+                  <div className="space-y-4">
+                    <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                      <div className="space-y-0.5">
+                        <span className="font-semibold text-xs text-white">
+                          Lista Auto-Actualizată Toți AI — Vechi &amp; Noi ({worldProviders.length})
+                        </span>
+                        <p className="text-[11px] text-slate-400">
+                          Păstrează toate modelele vechi/clasice consacrate și adaugă automat modelele noi descoperite zilnic pe internet. Apasă pe orice AI pentru a-l folosi.
+                        </p>
+                      </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-                      {worldProviders.map((p) => {
-                        const selected = councilSelectedProvider === p.id;
-                        const statusLabel =
-                          p.executionMode === 'direct-api'
-                            ? '● API Direct'
-                            : p.executionMode === 'gemini-primary'
-                            ? '● Swarm Activ'
-                            : p.executionMode === 'open-gateway'
-                            ? '● Gateway Deschis'
-                            : '● Router Universal';
-                        return (
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <div className="flex items-center bg-[#05070B] p-1 rounded-xl border border-white/[0.08] gap-1 text-[11px] font-mono tabular-nums">
                           <button
-                            key={p.id}
                             type="button"
-                            onClick={() => setCouncilSelectedProvider(p.id)}
-                            className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer flex flex-col justify-between gap-2 ${
-                              selected
-                                ? 'bg-emerald-500/10 border-emerald-500/60'
-                                : 'bg-[#05070B] border-white/[0.08] hover:border-white/[0.22]'
+                            onClick={() => setRosterFilter('all')}
+                            className={`px-2.5 py-1 rounded-lg cursor-pointer ${
+                              rosterFilter === 'all' ? 'bg-white/[0.1] text-white font-semibold' : 'text-slate-400 hover:text-white'
                             }`}
                           >
-                            <div className="space-y-1">
-                              <div className="flex items-center justify-between gap-1">
-                                <span className="font-display text-xs font-semibold text-white truncate">{p.name}</span>
-                              </div>
-                              <div className="font-mono text-[10px] text-slate-500 truncate">{p.organization}</div>
-                              <p className="text-[11px] text-slate-400 leading-snug line-clamp-2">{p.specialty}</p>
-                            </div>
-                            <div className="pt-2 border-t border-white/[0.06] font-mono text-[10px] text-emerald-400 truncate">
-                              {statusLabel}
-                            </div>
+                            Toți ({worldProviders.length})
                           </button>
-                        );
-                      })}
+                          <button
+                            type="button"
+                            onClick={() => setRosterFilter('new')}
+                            className={`px-2.5 py-1 rounded-lg cursor-pointer ${
+                              rosterFilter === 'new' ? 'bg-emerald-500/20 text-emerald-300 font-semibold' : 'text-slate-400 hover:text-emerald-300'
+                            }`}
+                          >
+                            Noi ({worldProviders.filter((p) => p.lifecycle === 'new').length})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRosterFilter('classic')}
+                            className={`px-2.5 py-1 rounded-lg cursor-pointer ${
+                              rosterFilter === 'classic' ? 'bg-amber-500/20 text-amber-300 font-semibold' : 'text-slate-400 hover:text-amber-300'
+                            }`}
+                          >
+                            Vechi / Clasici ({worldProviders.filter((p) => p.lifecycle !== 'new').length})
+                          </button>
+                        </div>
+
+                        <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                          Activ: <strong className="text-emerald-400 uppercase">{councilSelectedProvider}</strong>
+                        </span>
+                      </div>
+                    </div>
+
+                    {rosterSummary?.newlyAddedNames && rosterSummary.newlyAddedNames.length > 0 && (
+                      <div className="text-[11px] font-mono text-emerald-300 bg-[#05070B] border border-emerald-500/25 rounded-xl px-3.5 py-2">
+                        Adăugate automat în ultima scanare globală: {rosterSummary.newlyAddedNames.join(' · ')}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                      {worldProviders
+                        .filter((p) => {
+                          if (rosterFilter === 'new') return p.lifecycle === 'new';
+                          if (rosterFilter === 'classic') return p.lifecycle !== 'new';
+                          return true;
+                        })
+                        .map((p) => {
+                          const selected = councilSelectedProvider === p.id;
+                          const eraLabel =
+                            p.lifecycle === 'new'
+                              ? 'NOU DESCOPERIT'
+                              : p.lifecycle === 'active'
+                              ? 'NUCLEU ACTIV'
+                              : 'CLASIC / VECHI';
+                          const eraColor =
+                            p.lifecycle === 'new'
+                              ? 'text-cyan-300'
+                              : p.lifecycle === 'active'
+                              ? 'text-emerald-400'
+                              : 'text-amber-300';
+                          const statusLabel =
+                            p.executionMode === 'direct-api'
+                              ? 'API Direct'
+                              : p.executionMode === 'gemini-primary'
+                              ? 'Swarm Activ'
+                              : p.executionMode === 'open-gateway'
+                              ? 'Gateway Deschis'
+                              : 'Router Universal';
+                          return (
+                            <button
+                              key={p.id}
+                              type="button"
+                              onClick={() => setCouncilSelectedProvider(p.id)}
+                              className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer flex flex-col justify-between gap-2 ${
+                                selected
+                                  ? 'bg-emerald-500/10 border-emerald-500/60'
+                                  : 'bg-[#05070B] border-white/[0.08] hover:border-white/[0.22]'
+                              }`}
+                            >
+                              <div className="space-y-1">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-display text-xs font-semibold text-white truncate">{p.name}</span>
+                                  <span className={`font-mono text-[9px] font-semibold shrink-0 ${eraColor}`}>{eraLabel}</span>
+                                </div>
+                                <div className="font-mono text-[10px] text-slate-500 truncate">{p.organization}</div>
+                                <p className="text-[11px] text-slate-400 leading-snug line-clamp-2">{p.specialty}</p>
+                              </div>
+                              <div className="pt-2 border-t border-white/[0.06] flex items-center justify-between gap-2 font-mono text-[10px] tabular-nums">
+                                <span className="text-emerald-400 truncate">● {statusLabel}</span>
+                                {p.lastVerifiedAt && (
+                                  <span className="text-slate-500 shrink-0">
+                                    {new Date(p.lastVerifiedAt).toLocaleDateString('ro-RO')}
+                                  </span>
+                                )}
+                              </div>
+                            </button>
+                          );
+                        })}
                     </div>
                   </div>
 
@@ -2956,6 +3244,95 @@ export default function App() {
                       </div>
                     )}
                   </div>
+
+                  {/* Daily All-Pages Web AI Report & Live Global Catalog Discovered Online */}
+                  {dailySync && (
+                    <div className="pt-6 border-t border-white/[0.07] space-y-6">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div>
+                          <h3 className="font-display text-base font-semibold text-white">
+                            Matrice Actualizare Zilnică — Toate cele 6 Pagini
+                          </h3>
+                          <p className="text-xs text-slate-400 mt-0.5">{dailySync.globalHeadline}</p>
+                        </div>
+                        <div className="font-mono text-[11px] text-emerald-400 tabular-nums shrink-0">
+                          Ziua {dailySync.dateKey} · Următoarea sincronizare {new Date(dailySync.nextRunAt).toLocaleString('ro-RO')}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                        {(['connect', 'avatar', 'ai', 'scp', 'cd', 'zrok'] as AppPageId[]).map((pid) => {
+                          const upd = dailySync.pageUpdates[pid];
+                          if (!upd) return null;
+                          return (
+                            <button
+                              key={pid}
+                              type="button"
+                              onClick={() => setActiveTab(pid)}
+                              className="text-left p-4 rounded-xl bg-[#05070B] border border-white/[0.08] hover:border-emerald-500/40 transition-colors cursor-pointer space-y-1.5 flex flex-col justify-between"
+                            >
+                              <div className="space-y-1.5">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-display text-xs font-semibold text-white">{upd.title}</span>
+                                  <span className="font-mono text-[10px] text-emerald-400 tabular-nums">
+                                    {new Date(upd.updatedAt).toLocaleTimeString('ro-RO', { hour: '2-digit', minute: '2-digit' })}
+                                  </span>
+                                </div>
+                                <p className="text-[11px] text-slate-300 leading-relaxed">{upd.summary}</p>
+                              </div>
+                              <div className="pt-2 border-t border-white/[0.06] font-mono text-[10px] text-amber-300 truncate">
+                                Deschide pagina → {upd.actionLabel}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-white tabular-nums">
+                            Catalog Global Modele Găsite Live pe Net ({dailySync.totalKnownModelsOnline} modele · {dailySync.familiesCount} organizații)
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-400">
+                            Motoare folosite: {dailySync.enginesUsed.join(' + ')}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                          {dailySync.featuredGlobalModels.slice(0, 12).map((m) => (
+                            <div
+                              key={m.id}
+                              className="p-3 rounded-xl bg-[#05070B] border border-white/[0.07] space-y-1"
+                            >
+                              <div className="text-xs font-semibold text-white truncate">{m.name}</div>
+                              <div className="flex items-center justify-between font-mono text-[10px] text-slate-400 tabular-nums">
+                                <span className="text-emerald-400 truncate">{m.org}</span>
+                                {m.contextLength && <span>{Math.round(m.contextLength / 1000)}k ctx</span>}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+
+                        {dailySync.webSources.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-3 pt-1 text-[11px] font-mono text-slate-400">
+                            <span className="text-slate-500">Surse Web Live:</span>
+                            {dailySync.webSources.map((src, idx) => (
+                              <a
+                                key={`${src.uri}_${idx}`}
+                                href={src.uri}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 text-emerald-400 hover:text-emerald-300 underline"
+                              >
+                                <span>{src.title}</span>
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </section>
               )}
 
@@ -3212,6 +3589,8 @@ export default function App() {
                 });
               }}
               onNotify={setActionNotice}
+              dailyScpTopic={dailySync?.dailyScpTopic}
+              externalAskSignal={scpExternalSignal}
             />
           )}
 

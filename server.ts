@@ -43,7 +43,15 @@ import {
   runWorldAiSwarm,
   AiEvolutionRecord,
   WorldAiProviderId,
+  WorldProviderDescriptor,
 } from './src/lib/worldAiOrchestrator.ts';
+import { buildScpCameraFrameJpeg } from './src/lib/scpMediaGenerator.ts';
+import {
+  buildDailyGlobalSyncState,
+  DailyGlobalSyncState,
+  getUtcDateKey,
+  RosterSummary,
+} from './src/lib/globalAiRegistry.ts';
 
 dotenv.config();
 
@@ -290,6 +298,17 @@ let aiSettings: AISettings = {
 
 let aiEvolutionHistory: AiEvolutionRecord[] = [];
 let lastAutoEvolutionAt: string | null = null;
+let dailyGlobalSync: DailyGlobalSyncState | null = null;
+let dailySyncInFlightPromise: Promise<DailyGlobalSyncState> | null = null;
+let dynamicAiRoster: WorldProviderDescriptor[] = getWorldAiProvidersStatus();
+let dynamicRosterSummary: RosterSummary = {
+  totalCount: dynamicAiRoster.length,
+  classicCount: dynamicAiRoster.filter((p) => p.lifecycle === 'classic').length,
+  activeCount: dynamicAiRoster.filter((p) => p.lifecycle === 'active').length,
+  newCount: 0,
+  newlyAddedNames: [],
+  lastRosterSyncAt: new Date().toISOString(),
+};
 
 interface AIReplyResult {
   text: string;
@@ -1997,6 +2016,39 @@ async function initBaileysInternal(forceNew: boolean = false): Promise<void> {
   }
 
   try {
+    const savedRoster = await getSetting('ai_roster_v1');
+    if (savedRoster) {
+      const parsedRoster = JSON.parse(savedRoster);
+      if (Array.isArray(parsedRoster?.roster) && parsedRoster.roster.length > 0) {
+        dynamicAiRoster = parsedRoster.roster;
+        if (parsedRoster.summary) dynamicRosterSummary = parsedRoster.summary;
+        console.log(`Loaded Auto-Updated AI Roster (${dynamicAiRoster.length} old + new models) from Cloud SQL.`);
+      }
+    }
+  } catch (e) {
+    console.warn('Could not load AI roster from Cloud SQL:', e);
+  }
+
+  try {
+    const savedDaily = await getSetting('daily_global_sync_v1');
+    if (savedDaily) {
+      const parsedDaily = JSON.parse(savedDaily);
+      if (parsedDaily && parsedDaily.dateKey && parsedDaily.pageUpdates) {
+        dailyGlobalSync = parsedDaily;
+        if (Array.isArray(parsedDaily.providersSnapshot) && parsedDaily.providersSnapshot.length > dynamicAiRoster.length) {
+          dynamicAiRoster = parsedDaily.providersSnapshot;
+        }
+        if (parsedDaily.rosterSummary) {
+          dynamicRosterSummary = parsedDaily.rosterSummary;
+        }
+        console.log(`Loaded Daily Global AI Sync (${parsedDaily.dateKey}, ${parsedDaily.totalKnownModelsOnline} global models) from Cloud SQL.`);
+      }
+    }
+  } catch (e) {
+    console.warn('Could not load daily global sync from Cloud SQL:', e);
+  }
+
+  try {
     const savedAvatar = await getSetting('current_profile_picture');
     if (savedAvatar && !/picsum\.photos/i.test(savedAvatar)) {
       currentActiveAvatarUrl = savedAvatar;
@@ -2009,6 +2061,15 @@ async function initBaileysInternal(forceNew: boolean = false): Promise<void> {
   } catch (e) {
     console.warn('Could not load profile picture from Cloud SQL:', e);
   }
+
+  // Run daily global web AI full-app sync shortly after boot if today's dateKey is not yet synced
+  setTimeout(() => {
+    if (aiSettings.autoUpdateEnabled && (!dailyGlobalSync || dailyGlobalSync.dateKey !== getUtcDateKey())) {
+      runDailyGlobalAiAppUpdate('startup').catch((err) => {
+        console.warn('Initial daily global AI sync warning:', err?.message || err);
+      });
+    }
+  }, 8000);
 })();
 
 async function runAutonomousAiCouncilEvolution(trigger: 'auto' | 'manual' = 'manual', focusPrompt?: string): Promise<AiEvolutionRecord> {
@@ -2083,12 +2144,88 @@ async function runAutonomousAiCouncilEvolution(trigger: 'auto' | 'manual' = 'man
   return record;
 }
 
+async function runDailyGlobalAiAppUpdate(
+  trigger: 'startup' | 'daily' | 'manual' = 'manual'
+): Promise<DailyGlobalSyncState> {
+  if (dailySyncInFlightPromise) {
+    return dailySyncInFlightPromise;
+  }
+
+  dailySyncInFlightPromise = (async () => {
+    unavailableModelIds.clear();
+    const dbPing = await pingDatabase().catch(() => ({ ok: false, latencyMs: -1 }));
+    const zStatus = await getZrokStatus().catch(() => ({ isRunning: false, publicUrl: null }));
+    let scpMissionsCount = 5;
+    try {
+      const rawScp = await getSetting('scp_missions_v1');
+      if (rawScp) {
+        const parsedScp = JSON.parse(rawScp);
+        if (Array.isArray(parsedScp)) scpMissionsCount = parsedScp.length;
+      }
+    } catch {}
+
+    let persistedMessages = messageLogs.length;
+    try {
+      persistedMessages = await countWaMessages();
+    } catch {}
+
+    const freshState = await buildDailyGlobalSyncState({
+      trigger,
+      ai,
+      unavailableIds: unavailableModelIds,
+      previousRoster: dynamicAiRoster,
+      systemHealth: {
+        whatsappConnected: isConnected,
+        userPhone,
+        vipCount: vipContacts.length,
+        persistedMessages,
+        cloudSqlOk: dbPing.ok,
+        zrokRunning: Boolean(zStatus.isRunning),
+        zrokUrl: (zStatus as any)?.publicUrl || null,
+        scpMissionsCount,
+      },
+      previousHistory: dailyGlobalSync?.history || [],
+    });
+
+    dailyGlobalSync = freshState;
+    dynamicAiRoster = freshState.providersSnapshot;
+    dynamicRosterSummary = freshState.rosterSummary;
+    addLog(
+      'system',
+      'System',
+      `Actualizare zilnică globală (${freshState.dateKey}): ${freshState.rosterSummary.totalCount} AI în listă (${freshState.rosterSummary.newCount} noi + ${freshState.rosterSummary.classicCount + freshState.rosterSummary.activeCount} vechi/activi) din ${freshState.totalKnownModelsOnline} modele pe net.`
+    );
+
+    try {
+      await setSetting('daily_global_sync_v1', JSON.stringify(freshState));
+      await setSetting('ai_roster_v1', JSON.stringify({ roster: dynamicAiRoster, summary: dynamicRosterSummary }));
+    } catch (e) {
+      console.warn('Could not persist daily_global_sync_v1 / ai_roster_v1 to Cloud SQL:', e);
+    }
+
+    return freshState;
+  })();
+
+  try {
+    return await dailySyncInFlightPromise;
+  } finally {
+    dailySyncInFlightPromise = null;
+  }
+}
+
 // Background Global Multi-AI Auto-Update cycle (every 6 hours when enabled)
 setInterval(() => {
   if (aiSettings.autoUpdateEnabled) {
     runAutonomousAiCouncilEvolution('auto').catch(() => {});
   }
 }, 6 * 60 * 60 * 1000);
+
+// True 24h Calendar-Day Global Net AI Update Checker (checks hourly if a new UTC day started)
+setInterval(() => {
+  if (aiSettings.autoUpdateEnabled && (!dailyGlobalSync || dailyGlobalSync.dateKey !== getUtcDateKey())) {
+    runDailyGlobalAiAppUpdate('daily').catch(() => {});
+  }
+}, 60 * 60 * 1000);
 
 // Start Baileys immediately
 initBaileys();
@@ -2707,11 +2844,12 @@ async function startServer() {
     res.json({ success: true, aiSettings });
   });
 
-  // Global Multi-AI Providers & Evolution Status
+  // Global Multi-AI Providers & Auto-Updated Roster (Old + New)
   app.get('/api/ai/providers', (req, res) => {
     res.json({
       success: true,
-      providers: getWorldAiProvidersStatus(),
+      providers: dynamicAiRoster,
+      rosterSummary: dynamicRosterSummary,
       autoUpdateEnabled: aiSettings.autoUpdateEnabled,
       lastAutoEvolutionAt,
       evolutionHistory: aiEvolutionHistory,
@@ -2745,21 +2883,60 @@ async function startServer() {
     }
   });
 
-  // Trigger Autonomous Council Optimization & Evolution Cycle
+  // Trigger Autonomous Council Optimization & Evolution Cycle (also refreshes Old + New AI roster)
   app.post('/api/ai/council-evolve', async (req, res) => {
     const { focusPrompt } = req.body || {};
     try {
-      const record = await runAutonomousAiCouncilEvolution('manual', typeof focusPrompt === 'string' ? focusPrompt : undefined);
+      const [record, sync] = await Promise.all([
+        runAutonomousAiCouncilEvolution('manual', typeof focusPrompt === 'string' ? focusPrompt : undefined),
+        runDailyGlobalAiAppUpdate('manual'),
+      ]);
       res.json({
         success: true,
         record,
+        sync,
         evolutionHistory: aiEvolutionHistory,
-        providers: getWorldAiProvidersStatus(),
+        providers: dynamicAiRoster,
+        rosterSummary: dynamicRosterSummary,
       });
     } catch (err: any) {
       res.status(500).json({
         success: false,
         error: err?.message || 'Eroare la actualizarea autonomă cu Consiliul AI',
+      });
+    }
+  });
+
+  // Daily Global Web AI App-Wide Sync (all known AIs online updating all 6 pages)
+  app.get('/api/app/daily-sync', async (req, res) => {
+    try {
+      if (!dailyGlobalSync && aiSettings.autoUpdateEnabled) {
+        // Trigger background sync without blocking GET response
+        runDailyGlobalAiAppUpdate('startup').catch(() => {});
+      }
+      res.json({
+        success: true,
+        autoUpdateEnabled: aiSettings.autoUpdateEnabled,
+        inFlight: Boolean(dailySyncInFlightPromise),
+        sync: dailyGlobalSync,
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Eroare la citirea sincronizării zilnice.' });
+    }
+  });
+
+  app.post('/api/app/daily-sync/run', async (req, res) => {
+    try {
+      const sync = await runDailyGlobalAiAppUpdate('manual');
+      res.json({
+        success: true,
+        sync,
+        autoUpdateEnabled: aiSettings.autoUpdateEnabled,
+      });
+    } catch (err: any) {
+      res.status(500).json({
+        success: false,
+        error: err?.message || 'Eroare la actualizarea globală zilnică cu toți AI.',
       });
     }
   });
@@ -2983,6 +3160,31 @@ async function startServer() {
     }
   });
 
+  const scpMediaCache = new Map<
+    string,
+    {
+      images: Array<{ slot: number; label: string; url: string }>;
+      analysis: string;
+      narration: string;
+      enginesUsed: string[];
+      opinions: any[];
+      durationMs: number;
+      generatedAt: number;
+    }
+  >();
+
+  const scpVideoCache = new Map<
+    string,
+    {
+      buffer: Buffer;
+      seconds: number;
+      narration: string;
+      enginesUsed: string[];
+      engine: string;
+      generatedAt: number;
+    }
+  >();
+
   app.post('/api/scp/ask', async (req, res) => {
     const { query, clearanceLevel = 4, activeScpId = 'SCP-173', activeSite = 'Site-19' } = req.body || {};
     if (!query || !String(query).trim()) {
@@ -2993,97 +3195,277 @@ async function startServer() {
 Nivel curent de securitate al operatorului: Level ${clearanceLevel} | Facilitatea selectată: ${activeSite} | Dosar activ: ${activeScpId}.
 Reguli de răspuns:
 1. Răspunde în limba română, precis, tactic și fidel canonului real SCP Wiki (clase de obiect Safe, Euclid, Keter, Thaumiel, Apollyon; proceduri speciale de izolare, unități MTF Alpha-1, Epsilon-11, Nu-7, Eta-10, Tau-5, Mu-4; Kant Counter Hume; Protocolul Atzak etc.).
-2. Folosește Google Search Grounding pentru a verifica orice SCP cerut (inclusiv SCP-uri noi sau detalii obscure din wiki-ul oficial) și prezintă faptele reale fără invenții.
+2. Folosește datele web verificate furnizate pentru a confirma faptele reale fără invenții.
 3. Structurează răspunsul clar pentru un terminal PC de misiuni (Clasificare, Procedură de Conținere, Evaluare Tactică MTF).`;
 
-    if (ai) {
-      const scpEngines = [
-        { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (SCiPNET)' },
-        { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (SCiPNET)' },
-        { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite (SCiPNET)' },
-      ].filter((e) => !unavailableModelIds.has(e.id));
-
+    try {
       const trySearchTool = Date.now() >= googleSearchCooldownUntil;
       const webIntel = await fetchScpWebIntel(`${String(query)} ${activeScpId}`);
+
       const enrichedPrompt = `[OPERATOR LEVEL ${clearanceLevel} • ${activeSite} • CONTEXT: ${activeScpId}]
 ${webIntel.contextText ? `Date web verificate:\n${webIntel.contextText}\n\n` : ''}Interogare SCiPNET: ${String(query).trim()}`;
 
-      for (const engine of scpEngines.length > 0 ? scpEngines : [{ id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (SCiPNET)' }]) {
+      // Run Grounded Search snippet fetch + World Multi-AI Swarm in parallel when available
+      const searchLinksPromise = (async () => {
+        if (!ai || !trySearchTool || Date.now() < googleSearchCooldownUntil) return [];
         try {
-          let aiRes;
-          let usedSearchTool = false;
-          if (trySearchTool && Date.now() >= googleSearchCooldownUntil) {
-            try {
-              aiRes = await ai.models.generateContent({
-                model: engine.id,
-                contents: enrichedPrompt,
-                config: {
-                  systemInstruction: scpSystemPrompt,
-                  tools: [{ googleSearch: {} }],
-                },
-              });
-              usedSearchTool = true;
-            } catch (searchErr: any) {
-              const sMsg = searchErr?.message || String(searchErr);
-              if (sMsg.includes('429') || sMsg.includes('RESOURCE_EXHAUSTED')) {
-                googleSearchCooldownUntil = Date.now() + 10 * 60 * 1000;
-              }
-              // Retry same engine cleanly without Google Search tool using live Wikipedia/SCP-Wiki webIntel
-              aiRes = await ai.models.generateContent({
-                model: engine.id,
-                contents: enrichedPrompt,
-                config: {
-                  systemInstruction: scpSystemPrompt,
-                },
-              });
-            }
-          } else {
-            aiRes = await ai.models.generateContent({
-              model: engine.id,
-              contents: enrichedPrompt,
-              config: {
-                systemInstruction: scpSystemPrompt,
-              },
-            });
+          const gRes = await ai.models.generateContent({
+            model: 'gemini-3.5-flash-lite',
+            contents: `Găsește surse oficiale SCP Wiki despre: ${String(query).trim()} ${activeScpId}`,
+            config: { tools: [{ googleSearch: {} }] },
+          });
+          const chunks: any[] = (gRes as any)?.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+          return chunks
+            .map((c) => c?.web)
+            .filter((w) => w && w.uri)
+            .map((w) => ({ title: w.title || w.uri, uri: w.uri }));
+        } catch (searchErr: any) {
+          const sMsg = searchErr?.message || String(searchErr);
+          if (sMsg.includes('429') || sMsg.includes('RESOURCE_EXHAUSTED')) {
+            googleSearchCooldownUntil = Date.now() + 10 * 60 * 1000;
           }
-
-          const text = aiRes?.text?.trim();
-          if (text) {
-            const chunks: any[] = usedSearchTool
-              ? (aiRes as any).candidates?.[0]?.groundingMetadata?.groundingChunks || []
-              : [];
-            const toolSources = chunks
-              .map((c) => c?.web)
-              .filter((w) => w && w.uri)
-              .map((w) => ({
-                title: w.title || w.uri,
-                uri: w.uri,
-              }));
-            const groundingSources = (toolSources.length > 0 ? toolSources : webIntel.sources).slice(0, 6);
-
-            return res.json({
-              success: true,
-              answer: text,
-              modelUsed: usedSearchTool ? `${engine.label} · Google Search` : `${engine.label} · Web Archive`,
-              groundingSources,
-            });
-          }
-        } catch (err: any) {
-          const msg = err?.message || String(err);
-          if (msg.includes('NOT_FOUND') || msg.includes('"code":404') || msg.includes('no longer available')) {
-            unavailableModelIds.add(engine.id);
-          }
-          console.warn(`[SCP_ASK_FALLBACK] ${engine.id} failed (${msg}), trying next...`);
+          return [];
         }
-      }
+      })();
+
+      const [swarmRes, toolSources] = await Promise.all([
+        runWorldAiSwarm({
+          prompt: enrichedPrompt,
+          provider: 'swarm',
+          systemInstruction: scpSystemPrompt,
+          ai,
+          unavailableIds: unavailableModelIds,
+          compactMode: false,
+        }),
+        searchLinksPromise,
+      ]);
+
+      const groundingSources = (toolSources.length > 0 ? toolSources : webIntel.sources).slice(0, 6);
+
+      return res.json({
+        success: true,
+        answer: swarmRes.text,
+        modelUsed: `${swarmRes.modelUsed} · SCiPNET Swarm`,
+        enginesUsed: swarmRes.enginesUsed,
+        opinions: swarmRes.opinions || [],
+        groundingSources,
+        durationMs: swarmRes.durationMs,
+      });
+    } catch (err: any) {
+      console.warn('[SCP_ASK_SWARM_FALLBACK]', err?.message || err);
     }
 
     res.json({
       success: true,
       answer: `[SCiPNET OFFLINE ARCHIVE • LEVEL ${clearanceLevel}]\nInterogare înregistrată pentru ${activeScpId} (${activeSite}): "${String(query).trim()}".\nProcedură standard: Mențineți izolarea conform clasei obiectului (Safe/Euclid/Keter/Thaumiel) și păstrați echipa MTF recomandată în alertă de gradul 2.`,
       modelUsed: 'SCiPNET Local Archive Fallback',
+      enginesUsed: ['Local Archive'],
+      opinions: [],
       groundingSources: [],
     });
+  });
+
+  app.get('/api/scp/photo', async (req, res) => {
+    const scpCode = String(req.query.scp || 'SCP-173').trim().slice(0, 24);
+    const scpTitle = String(req.query.title || 'Anomalie S.C.P.').trim().slice(0, 64);
+    const site = String(req.query.site || 'Site-19').trim().slice(0, 32);
+    const objectClass = String(req.query.objectClass || 'Euclid').trim().slice(0, 20);
+    const hume = String(req.query.hume || '1.00 Hm').trim().slice(0, 20);
+    const slot = Number(req.query.slot) || 0;
+
+    try {
+      const jpegBuf = await buildScpCameraFrameJpeg({
+        scpCode,
+        scpTitle,
+        site,
+        objectClass,
+        hume,
+        slot,
+        width: 720,
+        height: 480,
+      });
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(jpegBuf);
+    } catch (err: any) {
+      res.status(500).send(err?.message || 'Frame error');
+    }
+  });
+
+  app.post('/api/scp/media', async (req, res) => {
+    const {
+      scpCode = 'SCP-173',
+      scpTitle = 'Anomalie S.C.P.',
+      site = 'Site-19',
+      objectClass = 'Euclid',
+      humeReading = '1.04 Hm',
+      summary = '',
+      refresh = false,
+    } = req.body || {};
+
+    const cacheKey = `${scpCode}::${site}`;
+    const cached = scpMediaCache.get(cacheKey);
+    if (!refresh && cached && Date.now() - cached.generatedAt < 10 * 60 * 1000) {
+      return res.json({ success: true, ...cached, fromCache: true });
+    }
+
+    const qBase = `scp=${encodeURIComponent(String(scpCode))}&title=${encodeURIComponent(String(scpTitle))}&site=${encodeURIComponent(String(site))}&objectClass=${encodeURIComponent(String(objectClass))}&hume=${encodeURIComponent(String(humeReading))}&t=${Date.now()}`;
+    const images = [
+      { slot: 0, label: 'CAM-01 · Optic Conținere', url: `/api/scp/photo?${qBase}&slot=0` },
+      { slot: 1, label: 'FLIR-02 · Termal Infraroșu', url: `/api/scp/photo?${qBase}&slot=1` },
+      { slot: 2, label: 'KANT-03 · Osciloscop Hume', url: `/api/scp/photo?${qBase}&slot=2` },
+      { slot: 3, label: 'TAC-04 · Perimetru MTF', url: `/api/scp/photo?${qBase}&slot=3` },
+    ];
+
+    try {
+      const prompt = `Analizează vizual și tactic fluxul live de camere & senzori pentru anomalia ${scpCode} (${scpTitle}, Clasa ${objectClass}) din facilitatea ${site} (Citire Kant Counter: ${humeReading}).
+Descriere dosar: ${summary}
+Scrie în limba română:
+1. Un raport vizual scurt (2-3 fraze) despre ce indică camerele CAM-01 Optic, FLIR-02 Termal și senzorul Kant-03.
+2. Recomandarea imediată pentru echipa MTF din perimetru.`;
+
+      const swarm = await runWorldAiSwarm({
+        prompt,
+        provider: 'swarm',
+        systemInstruction:
+          'Ești Consilierul Multi-AI de Supraveghere Video & Recon al Fundației S.C.P. Scrie extrem de concis, clar și tactic în limba română.',
+        ai,
+        unavailableIds: unavailableModelIds,
+        compactMode: false,
+      });
+
+      const payload = {
+        images,
+        analysis: swarm.text,
+        narration: swarm.text.slice(0, 280),
+        enginesUsed: swarm.enginesUsed,
+        opinions: swarm.opinions || [],
+        durationMs: swarm.durationMs,
+        generatedAt: Date.now(),
+      };
+      scpMediaCache.set(cacheKey, payload);
+      return res.json({ success: true, ...payload });
+    } catch {
+      const fallback = {
+        images,
+        analysis: `Monitorizare activă ${site} pentru ${scpCode} (${objectClass}). Senzorii optici și termali confirmă menținerea perimetrului la ${humeReading}.`,
+        narration: `Raport live ${scpCode} în sectorul ${site}. Toate canalele optice și senzorii Kant raportează izolare activă la ${humeReading}.`,
+        enginesUsed: ['SCiPNET Core Telemetry'],
+        opinions: [],
+        durationMs: 0,
+        generatedAt: Date.now(),
+      };
+      scpMediaCache.set(cacheKey, fallback);
+      return res.json({ success: true, ...fallback });
+    }
+  });
+
+  app.get('/api/scp/video-meta', (req, res) => {
+    const scpCode = String(req.query.scp || 'SCP-173').trim();
+    const site = String(req.query.site || 'Site-19').trim();
+    const cached = scpVideoCache.get(`${scpCode}::${site}`);
+    if (!cached) {
+      return res.json({ success: true, cached: false, enginesUsed: [], narration: '', seconds: 0 });
+    }
+    res.json({
+      success: true,
+      cached: true,
+      enginesUsed: cached.enginesUsed,
+      narration: cached.narration,
+      engine: cached.engine,
+      seconds: cached.seconds,
+      generatedAt: cached.generatedAt,
+    });
+  });
+
+  app.get('/api/scp/video', async (req, res) => {
+    const scpCode = String(req.query.scp || 'SCP-173').trim().slice(0, 24);
+    const scpTitle = String(req.query.title || 'Anomalie Clasificată').trim().slice(0, 64);
+    const site = String(req.query.site || 'Site-19').trim().slice(0, 32);
+    const objectClass = String(req.query.objectClass || 'Euclid').trim().slice(0, 20);
+    const hume = String(req.query.hume || '1.04 Hm').trim().slice(0, 20);
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+
+    const cacheKey = `${scpCode}::${site}`;
+    let entry = scpVideoCache.get(cacheKey);
+
+    if (forceRefresh || !entry || Date.now() - entry.generatedAt > 30 * 60 * 1000) {
+      let narration = `Transmisie video SCiPNET pentru ${scpCode}, clasă ${objectClass}, în sectorul ${site}. Senzorii Kant indică ${hume}. Izolarea rămâne monitorizată continuu de echipele operative.`;
+      let enginesUsed = ['SCiPNET Video Core'];
+
+      try {
+        const scriptSwarm = await runWorldAiSwarm({
+          prompt: `Generează un script audio scurt (maxim 2 fraze, ~35 de cuvinte în limba română, fără simboluri speciale) pentru un clip video de supraveghere tactică S.C.P. despre ${scpCode} (${scpTitle}, clasa ${objectClass}) la ${site}, citire Kant ${hume}.`,
+          provider: 'swarm',
+          systemInstruction:
+            'Scrie strict textul rostit pentru briefingul video tactic S.C.P. în limba română, 2 fraze clare fără marcaje.',
+          ai,
+          unavailableIds: unavailableModelIds,
+          compactMode: true,
+        });
+        if (scriptSwarm.text && scriptSwarm.text.trim()) {
+          narration = scriptSwarm.text.trim();
+          enginesUsed = scriptSwarm.enginesUsed;
+        }
+      } catch {}
+
+      try {
+        const vid = await generateWhatsAppVideoClip({
+          promptText: `${scpCode} ${site}`,
+          replyText: narration,
+          aiClient: ai,
+          fetchImages: async () => ['scp://0', 'scp://1', 'scp://2', 'scp://3'],
+          fetchImageBuffer: async (url) => {
+            const slot = Number(url.replace('scp://', '')) || 0;
+            return await buildScpCameraFrameJpeg({
+              scpCode,
+              scpTitle,
+              site,
+              objectClass,
+              hume,
+              slot,
+              width: 720,
+              height: 720,
+            });
+          },
+        });
+
+        entry = {
+          buffer: vid.buffer,
+          seconds: vid.seconds,
+          narration,
+          enginesUsed,
+          engine: vid.engine,
+          generatedAt: Date.now(),
+        };
+        scpVideoCache.set(cacheKey, entry);
+      } catch (err: any) {
+        return res.status(500).json({ success: false, error: err?.message || 'Eroare la generarea fluxului video MP4' });
+      }
+    }
+
+    const totalSize = entry.buffer.length;
+    const rangeHeader = req.headers.range;
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Cache-Control', 'no-store');
+
+    if (rangeHeader) {
+      const parts = rangeHeader.replace(/bytes=/, '').split('-');
+      const start = Math.max(0, parseInt(parts[0], 10) || 0);
+      const end = parts[1] ? Math.min(totalSize - 1, parseInt(parts[1], 10)) : totalSize - 1;
+      const chunkSize = end - start + 1;
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': chunkSize,
+        'Content-Type': 'video/mp4',
+      });
+      return res.end(entry.buffer.subarray(start, end + 1));
+    }
+
+    res.setHeader('Content-Length', totalSize);
+    res.send(entry.buffer);
   });
 
   // ==================== AUTONOMOUS AI "cd" ENDPOINTS ====================

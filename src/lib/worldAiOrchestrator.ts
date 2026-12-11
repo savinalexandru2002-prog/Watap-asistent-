@@ -11,10 +11,13 @@ export type WorldAiProviderId =
   | 'mistral'
   | 'xai'
   | 'perplexity'
-  | 'opensource';
+  | 'qwen'
+  | 'cohere'
+  | 'opensource'
+  | (string & {});
 
 export interface WorldProviderDescriptor {
-  id: Exclude<WorldAiProviderId, 'world_council'>;
+  id: string;
   name: string;
   organization: string;
   model: string;
@@ -22,6 +25,11 @@ export interface WorldProviderDescriptor {
   secretEnvVar: string | null;
   isDirectKeyConfigured: boolean;
   executionMode: 'direct-api' | 'gemini-primary' | 'open-gateway' | 'universal-router';
+  lifecycle?: 'classic' | 'active' | 'new';
+  firstSeenAt?: string;
+  lastVerifiedAt?: string;
+  catalogModelId?: string;
+  sourceUrl?: string;
 }
 
 export interface CouncilOpinion {
@@ -68,7 +76,10 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
   const hasMistral = Boolean(process.env.MISTRAL_API_KEY);
   const hasXai = Boolean(process.env.XAI_API_KEY);
   const hasPerplexity = Boolean(process.env.PERPLEXITY_API_KEY);
+  const hasQwen = Boolean(process.env.DASHSCOPE_API_KEY);
+  const hasCohere = Boolean(process.env.COHERE_API_KEY);
   const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY);
+  const nowIso = new Date().toISOString();
 
   return [
     {
@@ -76,10 +87,12 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       name: 'World AI Swarm (Consiliu)',
       organization: 'Multi-Agent Orchestrator',
       model: 'Parallel Multi-Specialist Consensus',
-      specialty: 'Combină simultan mai mulți specialiști AI și sintetizează răspunsul optim',
+      specialty: 'Combină simultan mai mulți specialiști AI (vechi și noi) și sintetizează răspunsul optim',
       secretEnvVar: null,
       isDirectKeyConfigured: hasGemini || hasOpenAI || hasAnthropic || hasOpenRouter,
       executionMode: 'gemini-primary',
+      lifecycle: 'active',
+      lastVerifiedAt: nowIso,
     },
     {
       id: 'gemini',
@@ -90,6 +103,8 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       secretEnvVar: 'GEMINI_API_KEY',
       isDirectKeyConfigured: hasGemini,
       executionMode: hasGemini ? 'direct-api' : 'universal-router',
+      lifecycle: 'active',
+      lastVerifiedAt: nowIso,
     },
     {
       id: 'claude',
@@ -100,6 +115,8 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       secretEnvVar: 'ANTHROPIC_API_KEY',
       isDirectKeyConfigured: hasAnthropic || hasOpenRouter,
       executionMode: hasAnthropic ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
+      lifecycle: 'classic',
+      lastVerifiedAt: nowIso,
     },
     {
       id: 'openai',
@@ -110,6 +127,8 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       secretEnvVar: 'OPENAI_API_KEY',
       isDirectKeyConfigured: hasOpenAI || hasOpenRouter,
       executionMode: hasOpenAI ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
+      lifecycle: 'classic',
+      lastVerifiedAt: nowIso,
     },
     {
       id: 'deepseek',
@@ -120,6 +139,8 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       secretEnvVar: 'DEEPSEEK_API_KEY',
       isDirectKeyConfigured: hasDeepSeek || hasOpenRouter,
       executionMode: hasDeepSeek ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
+      lifecycle: 'classic',
+      lastVerifiedAt: nowIso,
     },
     {
       id: 'groq',
@@ -130,6 +151,8 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       secretEnvVar: 'GROQ_API_KEY',
       isDirectKeyConfigured: hasGroq || hasOpenRouter,
       executionMode: hasGroq ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
+      lifecycle: 'classic',
+      lastVerifiedAt: nowIso,
     },
     {
       id: 'mistral',
@@ -140,6 +163,8 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       secretEnvVar: 'MISTRAL_API_KEY',
       isDirectKeyConfigured: hasMistral || hasOpenRouter,
       executionMode: hasMistral ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
+      lifecycle: 'classic',
+      lastVerifiedAt: nowIso,
     },
     {
       id: 'xai',
@@ -150,6 +175,8 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       secretEnvVar: 'XAI_API_KEY',
       isDirectKeyConfigured: hasXai || hasOpenRouter,
       executionMode: hasXai ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
+      lifecycle: 'classic',
+      lastVerifiedAt: nowIso,
     },
     {
       id: 'perplexity',
@@ -160,16 +187,44 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       secretEnvVar: 'PERPLEXITY_API_KEY',
       isDirectKeyConfigured: hasPerplexity || hasOpenRouter,
       executionMode: hasPerplexity ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
+      lifecycle: 'classic',
+      lastVerifiedAt: nowIso,
+    },
+    {
+      id: 'qwen',
+      name: 'Alibaba Qwen 2.5 Max',
+      organization: 'Alibaba Cloud',
+      model: 'qwen-max / qwen-2.5-72b',
+      specialty: 'Multilingv global, cod complex și sinteză matematică avansată',
+      secretEnvVar: 'DASHSCOPE_API_KEY',
+      isDirectKeyConfigured: hasQwen || hasOpenRouter,
+      executionMode: hasQwen ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
+      lifecycle: 'classic',
+      lastVerifiedAt: nowIso,
+    },
+    {
+      id: 'cohere',
+      name: 'Cohere Command A / R+',
+      organization: 'Cohere',
+      model: 'command-a-03-2025 / command-r-plus',
+      specialty: 'RAG enterprise, căutare pe documente și rezumate verificate',
+      secretEnvVar: 'COHERE_API_KEY',
+      isDirectKeyConfigured: hasCohere || hasOpenRouter,
+      executionMode: hasCohere ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
+      lifecycle: 'classic',
+      lastVerifiedAt: nowIso,
     },
     {
       id: 'opensource',
       name: 'Open-Weight Collective',
-      organization: 'Open Source Gateway',
-      model: 'Qwen / Llama / Mistral Open Endpoint',
+      organization: 'HuggingFace / Pollinations Open Gateway',
+      model: 'Qwen / Llama / Mistral / Gemma Open Endpoint',
       specialty: 'Redundanță deschisă fără chei API pentru continuitate și brainstorming',
       secretEnvVar: null,
       isDirectKeyConfigured: true,
       executionMode: 'open-gateway',
+      lifecycle: 'classic',
+      lastVerifiedAt: nowIso,
     },
   ];
 }
@@ -288,15 +343,41 @@ async function callGeminiSafe(
 }
 
 async function invokeSingleWorldProvider(
-  provider: Exclude<WorldAiProviderId, 'swarm' | 'world_council'>,
+  provider: string,
   prompt: string,
   systemInstruction: string | undefined,
   ai: GoogleGenAI | null,
   unavailableIds: Set<string>
 ): Promise<{ text: string; modelUsed: string; direct: boolean } | null> {
   const openRouterKey = process.env.OPENROUTER_API_KEY;
+  const isDynamicDiscovered = provider.startsWith('net:') || provider.includes('/');
+  const dynamicSlug = provider.startsWith('net:') ? provider.slice(4) : provider;
 
   try {
+    if (isDynamicDiscovered) {
+      if (openRouterKey && dynamicSlug.includes('/')) {
+        const text = await callOpenAICompatible(
+          'https://openrouter.ai/api/v1/chat/completions',
+          openRouterKey,
+          dynamicSlug,
+          prompt,
+          systemInstruction,
+          { 'X-Title': 'WhatsOmni AI' }
+        );
+        if (text) return { text, modelUsed: `${dynamicSlug} (OpenRouter Live)`, direct: true };
+      }
+      const gemDyn = await callGeminiSafe(
+        ai,
+        ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
+        unavailableIds,
+        prompt,
+        systemInstruction || `Ești un specialist AI reprezentând modelul global ${dynamicSlug}. Răspunde precis, util și natural în limba română.`
+      );
+      if (gemDyn) {
+        return { text: gemDyn.text, modelUsed: `${gemDyn.modelId} · ${dynamicSlug}`, direct: false };
+      }
+    }
+
     if (provider === 'openai' && process.env.OPENAI_API_KEY) {
       const text = await callOpenAICompatible(
         'https://api.openai.com/v1/chat/completions',
@@ -377,6 +458,8 @@ async function invokeSingleWorldProvider(
         mistral: 'mistralai/mistral-large',
         xai: 'x-ai/grok-2-1212',
         perplexity: 'perplexity/sonar',
+        qwen: 'qwen/qwen-2.5-72b-instruct',
+        cohere: 'cohere/command-r-plus',
       };
       const orModel = orModelMap[provider];
       if (orModel) {
@@ -408,6 +491,8 @@ async function invokeSingleWorldProvider(
     mistral: 'Expert Limba Română & Nuanțe Europene (Profil Mistral via Router Multi-AI)',
     xai: 'Analist Direct & Verificare Faptică (Profil Grok via Router Multi-AI)',
     perplexity: 'Cercetător Web & Sinteză Documentată (Profil Sonar via Router Multi-AI)',
+    qwen: 'Arhitect Multilingv & Inginerie Avansată (Profil Qwen 2.5 via Router Multi-AI)',
+    cohere: 'Specialist RAG & Documentație Enterprise (Profil Command R+ via Router Multi-AI)',
     opensource: 'Colectiv Open-Source (via Router Multi-AI)',
   };
 
@@ -426,7 +511,7 @@ async function invokeSingleWorldProvider(
   if (gem) {
     return {
       text: gem.text,
-      modelUsed: provider === 'gemini' ? gem.modelId : `${gem.modelId} · ${personaMap[provider]}`,
+      modelUsed: provider === 'gemini' ? gem.modelId : `${gem.modelId} · ${personaMap[provider] || provider}`,
       direct: provider === 'gemini',
     };
   }

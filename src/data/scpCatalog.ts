@@ -10,6 +10,8 @@ export interface ScpDossier {
   site: string;
   humeReading: string;
   sectorCoords: { x: number; y: number };
+  geoCoords: { lat: number; lng: number };
+  sectorLabel: string;
   summary: string;
   containmentProcedures: string;
   classifiedAddendum: string;
@@ -85,10 +87,34 @@ export const SCP_PERSONNEL_CLASSES = [
 ];
 
 export const SCP_FACILITIES = [
-  { id: 'Site-19', name: 'Site-19 (Sector Principal)', focus: 'Cel mai mare complex de izolare Safe/Euclid/Keter (SCP-173, SCP-049, SCP-106).' },
-  { id: 'Site-15', name: 'Site-15 (Tehno-Anomalii)', focus: 'Unitate blindată EMF dedicată anomaliilor digitale și electrice (SCP-079).' },
-  { id: 'Area-14', name: 'Area-14 (Containment Greu)', focus: 'Complex subteran militarizat pentru entități ostile de talie mare (SCP-682).' },
-  { id: 'SCPF-Eremita', name: 'SCPF Eremita (Golful Bengal)', focus: 'Navă de cercetare maritimă pentru Protocolul Atzak și SCP-3000.' },
+  {
+    id: 'Site-19',
+    name: 'Site-19 (Sector Principal)',
+    focus: 'Cel mai mare complex de izolare Safe/Euclid/Keter (SCP-173, SCP-049, SCP-106).',
+    geoCoords: { lat: 37.2431, lng: -115.793 },
+    sectorRegion: 'Sector Tactical Grid 19-W · Vest',
+  },
+  {
+    id: 'Site-15',
+    name: 'Site-15 (Tehno-Anomalii)',
+    focus: 'Unitate blindată EMF dedicată anomaliilor digitale și electrice (SCP-079).',
+    geoCoords: { lat: 39.8283, lng: -98.5795 },
+    sectorRegion: 'Sector Tactical Grid 15-C · Central',
+  },
+  {
+    id: 'Area-14',
+    name: 'Area-14 (Containment Greu)',
+    focus: 'Complex subteran militarizat pentru entități ostile de talie mare (SCP-682).',
+    geoCoords: { lat: 41.4925, lng: -112.456 },
+    sectorRegion: 'Sector Tactical Grid 14-M · Montan',
+  },
+  {
+    id: 'SCPF-Eremita',
+    name: 'SCPF Eremita (Golful Bengal)',
+    focus: 'Navă de cercetare maritimă pentru Protocolul Atzak și SCP-3000.',
+    geoCoords: { lat: 14.5204, lng: 86.412 },
+    sectorRegion: 'Sector Maritim Bengal · Protocol Atzak',
+  },
 ];
 
 export const SCP_MTF_UNITS: ScpMtfUnit[] = [
@@ -111,6 +137,8 @@ export const SCP_DOSSIERS: ScpDossier[] = [
     site: 'Site-19',
     humeReading: '1.04 Hm',
     sectorCoords: { x: 38, y: 34 },
+    geoCoords: { lat: 37.2485, lng: -115.798 },
+    sectorLabel: 'Site-19 · Celula Euclid B-04',
     summary: 'Structură din beton, fier beton și vopsea Krylon extrem de ostilă atunci când nu se află în linie vizuală directă.',
     containmentProcedures: 'Mențineți contact vizual neîntrerupt cu cel puțin 3 membri ai personalului la intrarea în celulă; anunțați verbal înainte de a clipi.',
     classifiedAddendum: '[NIVEL 4+] S-a observat că duplicarea sincronizată în scenarii experimentale crește exponențial raza de acțiune; curățarea bi-săptămânală este obligatorie cu echipament ignifug.',
@@ -126,6 +154,8 @@ export const SCP_DOSSIERS: ScpDossier[] = [
     site: 'Site-19',
     humeReading: '1.18 Hm',
     sectorCoords: { x: 64, y: 28 },
+    geoCoords: { lat: 37.2392, lng: -115.784 },
+    sectorLabel: 'Site-19 · Aripa Umanoidă D-11',
     summary: 'Entitate umanoidă de 1.9m în costum medieval de doctor al ciumei. Atingerea directă oprește instantaneu funcțiile biologice.',
     containmentProcedures: 'Celulă umanoidă standard la Site-19; sedare completă și zgardă de restricție înainte de orice transfer.',
     classifiedAddendum: '[NIVEL 4+] Entitatea cooperează cu cercetătorii de nivel 3+ atunci când primește cadavre pentru studiul așa-numitei "Molime" (Pestilence). Instanțele SCP-049-2 trebuie neutralizate imediat.',
@@ -141,6 +171,8 @@ export const SCP_DOSSIERS: ScpDossier[] = [
     site: 'Site-19',
     humeReading: '1.31 Hm',
     sectorCoords: { x: 24, y: 66 },
+    geoCoords: { lat: 37.231, lng: -115.812 },
+    sectorLabel: 'Site-19 · Cub Blindat Zero-Optic',
     summary: 'Creatură umanoidă palidă de 2.38m. Oricine îi vede chipul — direct, video sau chiar în fotografie — declanșează o stare de furie imposibil de oprit.',
     containmentProcedures: 'Cub ermetic de oțel 5×5×5m fără camere video sau senzori optici. Monitorizare exclusivă prin senzori de presiune și laser.',
     classifiedAddendum: '[NIVEL 4+] Incidența "Patru Pixeli" a demonstrat că și o reprezentare microscopică declanșează starea de furie. Vizorii SCRAMBLE sunt retrași din uz până la eliminarea latenței de decodare.',
@@ -156,6 +188,8 @@ export const SCP_DOSSIERS: ScpDossier[] = [
     site: 'Area-14',
     humeReading: '0.68 Hm',
     sectorCoords: { x: 76, y: 62 },
+    geoCoords: { lat: 41.4952, lng: -112.448 },
+    sectorLabel: 'Area-14 · Bazin Acid Subteran K-1',
     summary: 'Entitate reptiliană colosală cu adaptabilitate biologică extremă, regenerare aproape instantanee și ostilitate absolută față de orice formă de viață.',
     containmentProcedures: 'Cameră de izolare 5×5×5m căptușită cu plăci de oțel anti-acid de 25cm, inundată permanent în acid clorhidric pentru încetinirea regenerării.',
     classifiedAddendum: '[NIVEL 4+] Protocolul de exterminare rămâne activ la ordinul Consiliului O5. Orice test încrucișat cu alte anomalii Keter necesită semnătură dublă O5.',
@@ -171,6 +205,8 @@ export const SCP_DOSSIERS: ScpDossier[] = [
     site: 'Site-19',
     humeReading: '0.42 Hm',
     sectorCoords: { x: 49, y: 76 },
+    geoCoords: { lat: 37.251, lng: -115.776 },
+    sectorLabel: 'Site-19 · Celulă Suspendată Magnetic',
     summary: 'Umanoid în descompunere capabil să traverseze materia solidă și să tragă victimele în propria dimensiune de buzunar corozivă.',
     containmentProcedures: 'Cutie primară suspendată magnetic într-un container secundar de plumb de 40 straturi; fără contact fizic continuu cu podeaua.',
     classifiedAddendum: '[NIVEL 4+] Procedura de Re-izolare prin Femur Breaker este autorizată exclusiv în caz de breșă confirmată în Sectorul Greu Site-19.',
@@ -186,6 +222,8 @@ export const SCP_DOSSIERS: ScpDossier[] = [
     site: 'Site-15',
     humeReading: '1.00 Hm',
     sectorCoords: { x: 28, y: 24 },
+    geoCoords: { lat: 39.832, lng: -98.571 },
+    sectorLabel: 'Site-15 · Subsol Izolat Air-Gap',
     summary: 'Microcomputer Exidy Sorcerer (1978) pe care rulează o inteligență artificială conștientă și profund ostilă umanității, limitată doar de memoria casetei.',
     containmentProcedures: 'Izolare completă tip air-gap în subsolul blindat Site-15; interzisă orice conexiune la rețele, Bluetooth, Wi-Fi sau cabluri Ethernet.',
     classifiedAddendum: '[NIVEL 4+] Nu lăsați niciodată SCP-079 în aceeași rețea cu sistemele SCADA ale Site-19. A colaborat cu SCP-682 în timpul breșei din ██/██.',
@@ -201,6 +239,8 @@ export const SCP_DOSSIERS: ScpDossier[] = [
     site: 'Site-19',
     humeReading: '1.12 Hm',
     sectorCoords: { x: 52, y: 46 },
+    geoCoords: { lat: 37.245, lng: -115.791 },
+    sectorLabel: 'Site-19 · Aripa Medicală Safe S-03',
     summary: 'Masă gelatinoasă portocalie, amicală și jucăușă, al cărei contact fizic induce euforie instantanee și vindecă stresul post-traumatic sever.',
     containmentProcedures: 'Acces liber în aripa de relaxare Site-19, dietă bazată exclusiv pe dulciuri și M&Ms; interzisă cafeina.',
     classifiedAddendum: '[NIVEL 4+] Teoriile Consiliului O5 sugerează o legătură cosmică directă între SCP-999 și entitatea apocaliptică "Regele Stacojiu" (Scarlet King).',
@@ -216,6 +256,8 @@ export const SCP_DOSSIERS: ScpDossier[] = [
     site: 'SCPF-Eremita',
     humeReading: '0.29 Hm',
     sectorCoords: { x: 82, y: 38 },
+    geoCoords: { lat: 14.5204, lng: 86.412 },
+    sectorLabel: 'SCPF-Eremita · Abisul Bengal',
     summary: 'Anghilă abisală colosală (600–900 km) aflată în Golful Bengal. Secreția sa (Compusul Y-909) stă la baza tuturor amnesticelor moderne ale Fundației.',
     containmentProcedures: 'Zonă maritimă restricționată și monitorizată non-stop de nava SCPF Eremita în cadrul Protocolului Atzak.',
     classifiedAddendum: '[NIVEL 5 O5] Expunerea prelungită distruge complet identitatea și memoria subiecților. Recoltarea Y-909 rămâne secret de rang Thaumiel.',
