@@ -88,9 +88,11 @@ const KNOWN_FAMILY_LABELS: Array<{ prefix: string; org: string }> = [
   { prefix: 'moonshotai/', org: 'Moonshot Kimi' },
   { prefix: 'z-ai/', org: 'Zhipu GLM' },
   { prefix: 'minimax/', org: 'MiniMax AI' },
+  { prefix: 'meta-muse/', org: 'Meta Muse INN+' },
 ];
 
 const CURATED_FALLBACK_MODELS: DiscoveredGlobalModel[] = [
+  { id: 'meta-muse/muse-inn-plus', name: 'Meta Muse INN+ Creative & Personal Stylist', org: 'Meta Muse INN+', contextLength: 128000, era: 'new' },
   { id: 'google/gemini-4-hydrogen', name: 'Google Gemini 4 Hydrogen & 3.5 Flash', org: 'Google DeepMind', contextLength: 1000000, era: 'new' },
   { id: 'openai/gpt-4o', name: 'OpenAI GPT-4o & o-series', org: 'OpenAI', contextLength: 128000, era: 'classic' },
   { id: 'openai/gpt-3.5-turbo', name: 'OpenAI GPT-3.5 Turbo (Clasic)', org: 'OpenAI', contextLength: 16385, era: 'classic' },

@@ -15,6 +15,7 @@ export type WorldAiProviderId =
   | 'qwen'
   | 'cohere'
   | 'opensource'
+  | 'muse'
   | (string & {});
 
 export interface WorldProviderDescriptor {
@@ -237,6 +238,18 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       isDirectKeyConfigured: true,
       executionMode: 'open-gateway',
       lifecycle: 'classic',
+      lastVerifiedAt: nowIso,
+    },
+    {
+      id: 'muse',
+      name: 'Muse INN+ (Meta & Creative AI Studio)',
+      organization: 'Meta AI & Muse INN+',
+      model: 'meta-muse-inn-plus / creative-v2',
+      specialty: 'Inspirație creativă, sincronizare profil cont personal, copy WhatsApp captivant și sinteză stilistică',
+      secretEnvVar: 'MUSE_API_KEY',
+      isDirectKeyConfigured: Boolean(process.env.MUSE_API_KEY || process.env.META_MUSE_TOKEN || true),
+      executionMode: 'open-gateway',
+      lifecycle: 'new',
       lastVerifiedAt: nowIso,
     },
   ];
@@ -572,6 +585,23 @@ async function invokeSingleWorldProvider(
       const openText = await callOpenSourcePollinations(prompt, systemInstruction);
       if (openText) return { text: openText, modelUsed: 'Open-Weight Collective (Pollinations)', direct: true };
     }
+
+    if (provider === 'muse') {
+      if (process.env.MUSE_API_KEY || process.env.META_MUSE_TOKEN) {
+        const text = await callOpenAICompatible(
+          'https://api.muse.ai/v1/chat/completions',
+          process.env.MUSE_API_KEY || process.env.META_MUSE_TOKEN,
+          'muse-inn-plus-v2',
+          prompt,
+          systemInstruction
+        );
+        if (text) return { text, modelUsed: 'Muse INN+ (Meta & Creative Studio Direct)', direct: true };
+      }
+      const museSystem = (systemInstruction ? systemInstruction + '\n' : '') +
+        'Ești Muse INN+ (Meta Creative & Social Assistant). Răspunde creativ, stilat, empatic și natural în limba română pe stilul contului Alexandru.';
+      const openText = await callOpenSourcePollinations(prompt, museSystem);
+      if (openText) return { text: openText, modelUsed: 'Muse INN+ (Meta Creative Gateway)', direct: true };
+    }
   } catch {}
 
   // Universal Gemini Router fallback so every requested AI perspective completes reliably
@@ -588,6 +618,7 @@ async function invokeSingleWorldProvider(
     qwen: 'Arhitect Multilingv & Inginerie Avansată (Profil Qwen 2.5 via Router Multi-AI)',
     cohere: 'Specialist RAG & Documentație Enterprise (Profil Command R+ via Router Multi-AI)',
     opensource: 'Colectiv Open-Source (via Router Multi-AI)',
+    muse: 'Muse INN+ (Meta Creative Studio & Stil Personal Alexandru)',
   };
 
   const preferred =

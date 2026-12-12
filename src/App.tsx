@@ -130,6 +130,24 @@ interface AiEvolutionItem {
   appliedOptimizations: string[];
 }
 
+export interface SystemVerificationReportData {
+  id: string;
+  runAt: string;
+  nextRunAt: string;
+  cycleIntervalSeconds: number;
+  overallStatus: 'OPTIMAL' | 'DEGRADED' | 'REPAIRED';
+  healthScore: number;
+  checks: {
+    database: { ok: boolean; latencyMs: number | null; messageCount: number; details: string };
+    whatsapp: { status: string; userPhone: string | null; userName: string | null; pairingReady: boolean; qrReady: boolean; details: string };
+    aiCouncilAndMuse: { ok: boolean; testedEngines: string[]; museInnPlusStatus: string; singleCallLatencyMs: number; testSampleReply: string; failoverActive: boolean };
+    imageThemeEngine: { ok: boolean; activeTheme: string; imagesCount: number; pollinationsThematicReady: boolean };
+    selfHealingWatchdog: { ok: boolean; watchdogIntervalSeconds: number; autoHealsCount: number; lastAutoHeal: string };
+  };
+  summaryRomanian: string;
+  actionItems: string[];
+}
+
 type AppPageId = 'connect' | 'avatar' | 'ai' | 'scp' | 'cd' | 'zrok';
 
 interface DailyGlobalSyncData {
@@ -314,6 +332,8 @@ export default function App() {
   const [rosterFilter, setRosterFilter] = useState<'all' | 'new' | 'classic'>('all');
   const [scpExternalSignal, setScpExternalSignal] = useState<{ query: string; nonce: number } | null>(null);
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
+  const [verificationReport, setVerificationReport] = useState<SystemVerificationReportData | null>(null);
+  const [verificationLoading, setVerificationLoading] = useState(false);
 
   const [status, setStatus] = useState<WhatsAppStatus>({
     isConnected: false,
@@ -726,7 +746,11 @@ export default function App() {
   useEffect(() => {
     if (activeTab === 'cd') {
       fetchCdStatus();
-      const interval = setInterval(fetchCdStatus, 4000);
+      fetchVerificationReport();
+      const interval = setInterval(() => {
+        fetchCdStatus();
+        fetchVerificationReport();
+      }, 5000);
       return () => clearInterval(interval);
     }
   }, [activeTab]);
@@ -1184,6 +1208,38 @@ export default function App() {
     }
   };
 
+  const fetchVerificationReport = async () => {
+    try {
+      const res = await fetchJsonSafe<{ success: boolean; report: SystemVerificationReportData }>('/api/system/verify-test');
+      if (res.ok && res.data?.success && res.data.report) {
+        setVerificationReport(res.data.report);
+      }
+    } catch {}
+  };
+
+  const handleTriggerManualVerification = async () => {
+    if (verificationLoading) return;
+    setVerificationLoading(true);
+    setActionNotice({ type: 'info', text: 'Se rulează verificarea totală a sistemului și a tuturor AI-urilor...' });
+    try {
+      const res = await authedFetch('/api/system/verify-test/run', { method: 'POST' });
+      const data = await res.json();
+      if (data?.success && data.report) {
+        setVerificationReport(data.report);
+        setActionNotice({
+          type: 'success',
+          text: `Verificare totală orară completată cu succes! Scor: ${data.report.healthScore}/100 (${data.report.overallStatus}).`,
+        });
+      } else {
+        setActionNotice({ type: 'error', text: data?.error || 'Eroare la rularea verificării de sistem.' });
+      }
+    } catch {
+      setActionNotice({ type: 'error', text: 'Nu s-a putut executa verificarea de sistem.' });
+    } finally {
+      setVerificationLoading(false);
+    }
+  };
+
   const fetchPersistentMessages = async () => {
     if (inFlightRequestsRef.current.has('messages')) return;
     inFlightRequestsRef.current.add('messages');
@@ -1446,7 +1502,7 @@ export default function App() {
       const res = await authedFetch('/api/whatsapp/request-pairing-code', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phoneNumber: targetPhone }),
+        body: JSON.stringify({ phone: targetPhone, phoneNumber: targetPhone }),
         signal: controller.signal,
       });
       const contentType = res.headers.get('content-type') || '';
@@ -3786,6 +3842,68 @@ export default function App() {
                         <span className="text-emerald-400 font-semibold">ACTIVE</span>
                       </div>
                     </div>
+                  </div>
+
+                  {/* Verificare Totală și Testare (Ciclu orar 1h-1h) */}
+                  <div className="space-y-3 pt-1 pb-5 border-b border-white/[0.07]">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <span className="text-base">🛡️</span>
+                        <div>
+                          <div className="text-xs font-semibold text-white">Verificare Totală (1h - 1h)</div>
+                          <div className="text-[10px] text-slate-400">Ciclu orar automat activ</div>
+                        </div>
+                      </div>
+                      <span className={`font-mono text-[10px] font-semibold px-2 py-0.5 rounded ${
+                        (verificationReport?.healthScore ?? 100) >= 90
+                          ? 'text-emerald-400 bg-emerald-500/10'
+                          : 'text-amber-400 bg-amber-500/10'
+                      }`}>
+                        {verificationReport?.healthScore ?? 100}/100 {verificationReport?.overallStatus || 'OPTIMAL'}
+                      </span>
+                    </div>
+
+                    {verificationReport && (
+                      <div className="space-y-1.5 text-[11px] bg-[#05070B] p-2.5 rounded-lg border border-white/[0.06] font-mono">
+                        <div className="flex justify-between text-slate-300">
+                          <span>🗄️ Cloud SQL:</span>
+                          <span className={verificationReport.checks.database.ok ? 'text-emerald-400' : 'text-rose-400'}>
+                            {verificationReport.checks.database.ok ? `OK (${verificationReport.checks.database.latencyMs}ms)` : 'Eroare'}
+                          </span>
+                        </div>
+                        <div className="flex justify-between text-slate-300">
+                          <span>💬 WhatsApp:</span>
+                          <span className="text-emerald-400">
+                            {verificationReport.checks.whatsapp.status}
+                          </span>
+                        </div>
+                        <div className="flex justify-between text-slate-300">
+                          <span>🧠 AI & Muse INN+:</span>
+                          <span className="text-emerald-400 truncate max-w-[150px]">
+                            {verificationReport.checks.aiCouncilAndMuse.museInnPlusStatus.slice(0, 24)}...
+                          </span>
+                        </div>
+                        <div className="flex justify-between text-slate-300">
+                          <span>🖼️ Temă Galerie 10:</span>
+                          <span className="text-slate-200 truncate max-w-[150px]">
+                            {verificationReport.checks.imageThemeEngine.activeTheme}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-400 pt-1 border-t border-white/[0.05]">
+                          Următoarea verificare automată: <span className="text-emerald-300 tabular-nums">{new Date(verificationReport.nextRunAt).toLocaleTimeString('ro-RO')}</span>
+                        </div>
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={handleTriggerManualVerification}
+                      disabled={verificationLoading}
+                      className="w-full h-8 px-3 bg-[#05070B] hover:bg-white/[0.06] border border-white/[0.1] text-slate-200 text-xs rounded-lg flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <span>{verificationLoading ? '⏳' : '⚡'}</span>
+                      <span>{verificationLoading ? 'Se testează sistemul...' : 'Rulează Verificarea Totală Acum'}</span>
+                    </button>
                   </div>
 
                   {/* Keep-Alive Heartbeat Setting */}
