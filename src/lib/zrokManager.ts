@@ -853,7 +853,11 @@ async function startZrokTunnelInternal(
 
     if (!localEnv) {
       if (!savedToken) {
-        throw new Error('Zrok nu este activat încă. Introdu mai întâi tokenul tău Zrok.');
+        pushZrokLog('Niciun ZROK_TOKEN configurat în AI Studio Env — se pornește automat tunelul public Cloudflare...');
+        return await startCloudflareFallbackTunnel(
+          port,
+          'Tunel public activat automat prin Cloudflare Quick Tunnel (fără token Zrok necesar).'
+        );
       }
       await enableZrok(savedToken);
     } else if (savedToken && localEnv.zrokToken !== savedToken) {
@@ -864,10 +868,14 @@ async function startZrokTunnelInternal(
         await execZrok(['overview', '--json'], 8000);
       } catch (authErr: any) {
         if (savedToken) {
-          pushZrokLog(`Token local invalid (${authErr?.message || '401'}); se re-activează cu tokenul salvat...`);
+          pushZrokLog(`Token local invalid (${authErr?.message || '401'}); se re-activează cu tokenul din env...`);
           await enableZrok(savedToken);
         } else {
-          throw new Error('Tokenul Zrok local este expirat sau invalid (401). Introdu noul token Zrok.');
+          pushZrokLog('Sesiunea Zrok locală nu mai este validă — se comută automat pe tunelul Cloudflare...');
+          return await startCloudflareFallbackTunnel(
+            port,
+            'Tunel public comutat automat pe Cloudflare Quick Tunnel.'
+          );
         }
       }
     }
@@ -1325,16 +1333,16 @@ export async function runZrokDiagnostics(port: number = 3000): Promise<ZrokDiagn
   } catch {}
   const isEnabled = await checkZrokEnabled();
   let envValid = false;
-  let envDetails = 'Tokenul Zrok nu a fost activat încă. Introdu tokenul de pe api-v2.zrok.io pentru pornire.';
+  let envDetails = 'ZROK_TOKEN nu este setat în AI Studio Env — tunelul folosește automat Cloudflare Quick Tunnel fără configurare.';
   if (isEnabled) {
     const overview = await getOverviewJson();
     const localEnv = readLocalZrokEnv();
     if (overview) {
       envValid = true;
       const whatsOmniEnvs = overview.environments.filter((e) => e.description === ZROK_ENV_DESC);
-      envDetails = `Token Zrok valid și sincronizat (${localEnv?.envZId || 'activ'}, medii server: ${whatsOmniEnvs.length}).`;
+      envDetails = `Token Zrok valid și sincronizat din server (${localEnv?.envZId || 'activ'}, medii server: ${whatsOmniEnvs.length}).`;
     } else {
-      envDetails = 'Tokenul Zrok local este respins (401/expirat). Introdu tokenul actualizat și apasă Activează Token.';
+      envDetails = 'Tokenul Zrok local este expirat; sistemul folosește automat failover Cloudflare.';
     }
   }
   checks.push({

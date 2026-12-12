@@ -337,14 +337,20 @@ export const ScpLiveMapMediaDock: React.FC<ScpLiveMapMediaDockProps> = ({
             </GoogleMap>
           </APIProvider>
         ) : (
-          <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-2">
-            <MapPin className="w-6 h-6 text-amber-400" />
-            <div className="text-xs font-semibold text-white">
-              Cheia Google Maps necesită activare din panoul de configurare
+          <div className="w-full h-full relative bg-[#05070B]">
+            <iframe
+              title={`Hartă live ${selectedSite} — ${selectedDossier.code}`}
+              src={`https://www.openstreetmap.org/export/embed.html?bbox=${(activeTargetCoords.lng - 0.15).toFixed(4)}%2C${(
+                activeTargetCoords.lat - 0.1
+              ).toFixed(4)}%2C${(activeTargetCoords.lng + 0.15).toFixed(4)}%2C${(activeTargetCoords.lat + 0.1).toFixed(
+                4
+              )}&layer=mapnik&marker=${activeTargetCoords.lat.toFixed(5)}%2C${activeTargetCoords.lng.toFixed(5)}`}
+              className="w-full h-full border-0 opacity-90"
+              loading="lazy"
+            />
+            <div className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-[#05070B]/90 border border-white/[0.12] text-[10px] font-mono text-emerald-300 pointer-events-none">
+              📍 {selectedSite} · {selectedDossier.code} ({activeTargetCoords.lat.toFixed(3)}, {activeTargetCoords.lng.toFixed(3)})
             </div>
-            <p className="text-[11px] text-slate-400 max-w-sm">
-              Setează variabila VITE_GOOGLE_MAPS_API_KEY pentru randarea hărții satelitare live.
-            </p>
           </div>
         )}
       </div>
@@ -416,12 +422,12 @@ export const ScpLiveMapMediaDock: React.FC<ScpLiveMapMediaDockProps> = ({
                     className="w-full h-full object-cover"
                   />
                 ) : (
-                  <div className="w-full h-full flex flex-col items-center justify-center p-2 bg-gradient-to-br from-slate-900 to-slate-950 text-center">
+                  <div className="w-full h-full flex flex-col items-center justify-center p-2 bg-[#0B0E14] text-center">
                     <Camera className="w-4 h-4 text-slate-500 mb-1" />
                     <span className="font-mono text-[10px] text-slate-400">{photo.label}</span>
                   </div>
                 )}
-                <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-2 py-1.5 flex items-center justify-between gap-1">
+                <div className="absolute inset-x-0 bottom-0 bg-black/80 px-2 py-1.5 flex items-center justify-between gap-1">
                   <span className="font-mono text-[9px] text-slate-200 truncate">
                     {photo.label}
                   </span>

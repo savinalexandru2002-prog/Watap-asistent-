@@ -777,19 +777,30 @@ export const ScpMissionControl: React.FC<ScpMissionControlProps> = ({
                 e.preventDefault();
                 handleAskScipnet();
               }}
-              className="flex gap-2"
+              className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-end"
             >
-              <input
-                type="text"
-                value={scpQuery}
-                onChange={(e) => setScpQuery(e.target.value)}
-                placeholder="Întreabă orice despre SCP Wiki, anomalii sau protocoale..."
-                className="flex-1 h-10 px-3.5 bg-[#05070B] border border-white/[0.1] rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-500/60"
-              />
+              <div className="flex-1 space-y-1">
+                <textarea
+                  value={scpQuery}
+                  onChange={(e) => setScpQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      handleAskScipnet();
+                    }
+                  }}
+                  rows={2}
+                  placeholder="Scrie orice fără limite despre SCP Wiki, anomalii sau protocoale (Shift+Enter pentru rând nou)..."
+                  className="w-full min-h-[44px] max-h-[220px] p-3 bg-[#05070B] border border-white/[0.1] rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-500/60 resize-y"
+                />
+                <div className="text-[10px] font-mono text-slate-500 px-1">
+                  ∞ Fără limite · {scpQuery.length} caractere
+                </div>
+              </div>
               <button
                 type="submit"
                 disabled={scpAsking || !scpQuery.trim()}
-                className="h-10 px-4 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-semibold text-xs rounded-xl flex items-center gap-1.5 cursor-pointer shrink-0"
+                className="h-11 px-4 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-semibold text-xs rounded-xl flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
               >
                 <Send className="w-3.5 h-3.5" />
                 <span>Întreabă</span>

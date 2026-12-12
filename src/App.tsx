@@ -315,15 +315,22 @@ export default function App() {
   const [evolutionHistory, setEvolutionHistory] = useState<AiEvolutionItem[]>([]);
   const [lastEvolutionAt, setLastEvolutionAt] = useState<string | null>(null);
   const [councilSelectedProvider, setCouncilSelectedProvider] = useState<string>('swarm');
+  const [councilMediaType, setCouncilMediaType] = useState<'text' | 'image' | 'audio' | 'video'>('text');
   const [councilPrompt, setCouncilPrompt] = useState('Analizează aplicația Alexia și propune 3 optimizări rapide pentru WhatsApp și S.C.P. Mission PC.');
   const [councilRunning, setCouncilRunning] = useState(false);
   const [evolvingNow, setEvolvingNow] = useState(false);
   const [councilResult, setCouncilResult] = useState<{
+    type?: 'text' | 'image' | 'audio' | 'video';
     text: string;
     modelUsed: string;
     routedVia: string;
     enginesUsed: string[];
     opinions?: Array<{ providerName: string; role: string; text: string; durationMs: number; modelUsed: string }>;
+    images?: Array<{ slot: number; label: string; prompt: string; url: string }>;
+    base64?: string;
+    mimetype?: string;
+    seconds?: number;
+    scenePrompts?: string[];
     durationMs: number;
   } | null>(null);
   const [dailySync, setDailySync] = useState<DailyGlobalSyncData | null>(null);
@@ -334,6 +341,27 @@ export default function App() {
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
   const [verificationReport, setVerificationReport] = useState<SystemVerificationReportData | null>(null);
   const [verificationLoading, setVerificationLoading] = useState(false);
+  const [aiStudioStatus, setAiStudioStatus] = useState<{
+    aiStudioConnected: boolean;
+    totalRosterEngines: number;
+    totalGlobalCatalogModels: number;
+    engines: Array<{ id: string; name: string; organization: string; model: string; ready: boolean }>;
+  } | null>(null);
+  const [problemInput, setProblemInput] = useState('');
+  const [solvingProblem, setSolvingProblem] = useState(false);
+  const [solvedProblemsHistory, setSolvedProblemsHistory] = useState<
+    Array<{
+      id: string;
+      problem: string;
+      diagnosis: string;
+      actionsExecuted: string[];
+      enginesUsed: string[];
+      opinions?: Array<{ providerName: string; role: string; modelUsed: string; text: string; durationMs: number }>;
+      healthScoreAfter: number;
+      overallStatusAfter: string;
+      createdAt: string;
+    }>
+  >([]);
 
   const [status, setStatus] = useState<WhatsAppStatus>({
     isConnected: false,
@@ -758,9 +786,9 @@ export default function App() {
   const zrokPrefilledRef = useRef(false);
   const fetchZrokStatus = async () => {
     try {
-      const res = await fetchJsonSafe('/api/zrok/status');
+      const res = await fetchJsonSafe<any>('/api/zrok/status');
       if (res.ok && res.data?.success) {
-        const zData = res.data as ZrokStatus;
+        const zData = (res.data.status || res.data) as ZrokStatus;
         setZrokStatus(zData);
         if (!zrokPrefilledRef.current) {
           zrokPrefilledRef.current = true;
@@ -780,26 +808,22 @@ export default function App() {
   }, [activeTab]);
 
   const handleEnableZrok = async () => {
-    if (!zrokTokenInput.trim()) {
-      setActionNotice({ type: 'error', text: 'Introdu tokenul tău Zrok (obținut din contul zrok.io).' });
-      return;
-    }
     setZrokActionLoading(true);
     try {
       const res = await authedFetch('/api/zrok/enable', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: zrokTokenInput.trim() }),
+        body: JSON.stringify({ token: zrokTokenInput.trim() || undefined }),
       });
       const data = await res.json();
       if (!res.ok || !data.success) {
         throw new Error(data.error || 'Activarea Zrok a eșuat.');
       }
-      setZrokStatus(data);
+      setZrokStatus((data.status || data) as ZrokStatus);
       setZrokTokenInput('');
-      setActionNotice({ type: 'success', text: 'Zrok activat cu succes! Acum poți porni site-ul public pe Zrok.' });
+      setActionNotice({ type: 'success', text: 'Tunel public pregătit automat.' });
     } catch (err: any) {
-      setActionNotice({ type: 'error', text: `Zrok: ${err.message}` });
+      setActionNotice({ type: 'error', text: `Tunel: ${err.message}` });
     } finally {
       setZrokActionLoading(false);
     }
@@ -807,13 +831,12 @@ export default function App() {
 
   const handleStartZrok = async () => {
     setZrokActionLoading(true);
-    setActionNotice({ type: 'info', text: 'Se pornește tunelul public Zrok pentru întregul site...' });
+    setActionNotice({ type: 'info', text: 'Se pornește tunelul public automat (Zrok / Cloudflare)...' });
     try {
       const res = await authedFetch('/api/zrok/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          token: zrokTokenInput.trim() || undefined,
           customName: zrokCustomNameInput.trim(),
           basicAuth: zrokBasicAuthInput.trim(),
           autoStart: zrokAutoStartInput,
@@ -821,16 +844,18 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Nu s-a putut porni tunelul Zrok.');
+        throw new Error(data.error || 'Nu s-a putut porni tunelul public.');
       }
-      setZrokStatus(data);
-      if (zrokTokenInput.trim()) setZrokTokenInput('');
+      const nextStatus = (data.status || data) as ZrokStatus;
+      setZrokStatus(nextStatus);
       setActionNotice({
         type: 'success',
-        text: data.publicUrl ? `Site-ul este LIVE pe Zrok: ${data.publicUrl}` : 'Tunelul Zrok a pornit! Aștept alocarea adresei publice...',
+        text: nextStatus.publicUrl
+          ? `Site-ul este LIVE: ${nextStatus.publicUrl}`
+          : 'Tunelul a pornit! Aștept alocarea adresei publice...',
       });
     } catch (err: any) {
-      setActionNotice({ type: 'error', text: `Zrok: ${err.message}` });
+      setActionNotice({ type: 'error', text: `Tunel: ${err.message}` });
       await fetchZrokStatus();
     } finally {
       setZrokActionLoading(false);
@@ -842,10 +867,10 @@ export default function App() {
     try {
       const res = await authedFetch('/api/zrok/stop', { method: 'POST' });
       const data = await res.json();
-      setZrokStatus(data);
-      setActionNotice({ type: 'info', text: 'Tunelul Zrok a fost oprit.' });
+      setZrokStatus((data.status || data) as ZrokStatus);
+      setActionNotice({ type: 'info', text: 'Tunelul public a fost oprit.' });
     } catch (err: any) {
-      setActionNotice({ type: 'error', text: `Zrok: ${err.message}` });
+      setActionNotice({ type: 'error', text: `Tunel: ${err.message}` });
     } finally {
       setZrokActionLoading(false);
     }
@@ -856,13 +881,13 @@ export default function App() {
     try {
       const res = await authedFetch('/api/zrok/disable', { method: 'POST' });
       const data = await res.json();
-      setZrokStatus(data);
+      setZrokStatus((data.status || data) as ZrokStatus);
       setZrokCustomNameInput('');
       setZrokBasicAuthInput('');
       setZrokAutoStartInput(false);
-      setActionNotice({ type: 'info', text: 'Mediul Zrok a fost dezactivat și tokenul șters.' });
+      setActionNotice({ type: 'info', text: 'Mediul tunel a fost resetat.' });
     } catch (err: any) {
-      setActionNotice({ type: 'error', text: `Zrok: ${err.message}` });
+      setActionNotice({ type: 'error', text: `Tunel: ${err.message}` });
     } finally {
       setZrokActionLoading(false);
     }
@@ -879,19 +904,20 @@ export default function App() {
     try {
       const res = await authedFetch('/api/zrok/test', { method: 'POST' });
       const data = await res.json();
-      setZrokTestReport(data);
+      const reportData = data.report || data;
+      setZrokTestReport(reportData);
       await fetchZrokStatus();
       setActionNotice({
-        type: data.overallStatus === 'ISSUE' ? 'error' : 'success',
+        type: reportData.overallStatus === 'ISSUE' ? 'error' : 'success',
         text:
-          data.overallStatus === 'LIVE'
-            ? 'Test Zrok complet: Site-ul răspunde LIVE prin tunelul public Zrok.'
-            : data.overallStatus === 'ISSUE'
-            ? 'Test Zrok a detectat o problemă. Verifică diagnosticul.'
-            : 'Test Zrok finalizat: binarul, conexiunea cloud și proxy-ul funcționează corect.',
+          reportData.overallStatus === 'LIVE'
+            ? 'Test Tunel complet: Site-ul răspunde LIVE.'
+            : reportData.overallStatus === 'ISSUE'
+            ? 'Test Tunel a detectat o atenționare. Verifică diagnosticul.'
+            : 'Test Tunel finalizat: configurația este pregătită.',
       });
     } catch (err: any) {
-      setActionNotice({ type: 'error', text: `Eroare test Zrok: ${err?.message || 'necunoscută'}` });
+      setActionNotice({ type: 'error', text: `Eroare test tunel: ${err?.message || 'necunoscută'}` });
     } finally {
       setZrokTestLoading(false);
     }
@@ -959,6 +985,8 @@ export default function App() {
     fetchPersistentMessages();
     fetchVipContacts();
     fetchZrokStatus();
+    fetchAiStudioStatus();
+    fetchSolvedProblemsHistory();
 
     const fastInterval = setInterval(runFastPoll, 3000);
     const slowInterval = setInterval(runSlowPoll, 8000);
@@ -1142,16 +1170,23 @@ export default function App() {
         body: JSON.stringify({
           prompt: councilPrompt.trim(),
           provider: councilSelectedProvider,
+          type: councilMediaType,
         }),
       });
       const data = await res.json();
-      if (data.success && data.text) {
+      if (data.success) {
         setCouncilResult({
-          text: data.text,
-          modelUsed: data.modelUsed,
-          routedVia: data.routedVia,
+          type: data.type || councilMediaType,
+          text: data.text || data.result || '',
+          modelUsed: data.modelUsed || 'Consiliul Global AI',
+          routedVia: data.routedVia || councilMediaType,
           enginesUsed: data.enginesUsed || [],
           opinions: data.opinions || [],
+          images: data.images || undefined,
+          base64: data.base64 || undefined,
+          mimetype: data.mimetype || undefined,
+          seconds: data.seconds || undefined,
+          scenePrompts: data.scenePrompts || undefined,
           durationMs: data.durationMs || 0,
         });
       } else {
@@ -1205,6 +1240,76 @@ export default function App() {
       }
     } finally {
       inFlightRequestsRef.current.delete('cloudsql');
+    }
+  };
+
+  const fetchAiStudioStatus = async () => {
+    try {
+      const res = await fetchJsonSafe<any>('/api/aistudio/status');
+      if (res.ok && res.data?.success) {
+        setAiStudioStatus(res.data);
+      }
+    } catch {}
+  };
+
+  const fetchSolvedProblemsHistory = async () => {
+    try {
+      const res = await fetchJsonSafe<any>('/api/system/solve-problem/history');
+      if (res.ok && res.data?.success && Array.isArray(res.data.history)) {
+        setSolvedProblemsHistory(res.data.history);
+      }
+    } catch {}
+  };
+
+  const handleSolveProblem = async (e?: React.FormEvent, overrideProblem?: string) => {
+    if (e) e.preventDefault();
+    const targetText = (overrideProblem ?? problemInput).trim();
+    if (!targetText || solvingProblem) return;
+    setSolvingProblem(true);
+    setActionNotice({
+      type: 'info',
+      text: '🤖 Toți AI-ii globali analizează problema și execută reparațiile automat...',
+    });
+    try {
+      const res = await authedFetch('/api/system/solve-problem', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ problem: targetText, autoRepair: true }),
+      });
+      const data = await res.json();
+      if (res.ok && data.success && data.record) {
+        if (Array.isArray(data.history)) {
+          setSolvedProblemsHistory(data.history);
+        } else {
+          setSolvedProblemsHistory((prev) => [data.record, ...prev]);
+        }
+        if (data.verificationReport) {
+          setVerificationReport(data.verificationReport);
+        }
+        if (!overrideProblem) setProblemInput('');
+        setCdTerminalLogs((prev) => [
+          ...prev,
+          { id: `${Date.now()}_u`, text: `🛠️ PROBLEMĂ: ${targetText}`, sender: 'user', time: new Date().toLocaleTimeString() },
+          {
+            id: `${Date.now()}_r`,
+            text: `✅ REZOLVAT AUTONOM (${data.record.enginesUsed.join(' + ')})\n\nAcțiuni executate:\n${data.record.actionsExecuted.join('\n')}\n\nExplicație:\n${data.record.diagnosis}`,
+            sender: 'cd',
+            time: new Date().toLocaleTimeString(),
+          },
+        ]);
+        setActionNotice({
+          type: 'success',
+          text: `✅ Problema a fost rezolvată autonom cu ${data.record.enginesUsed.length} motoare AI (Scor ${data.record.healthScoreAfter}/100).`,
+        });
+        fetchCdStatus();
+        fetchStatus();
+      } else {
+        setActionNotice({ type: 'error', text: data.error || 'Nu s-a putut procesa problema.' });
+      }
+    } catch {
+      setActionNotice({ type: 'error', text: 'Eroare de conexiune cu motorul autonom de rezolvare.' });
+    } finally {
+      setSolvingProblem(false);
     }
   };
 
@@ -1993,38 +2098,42 @@ export default function App() {
 
         {/* MAIN FLUID WORKSPACE CANVAS */}
         <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
-          {/* DAILY GLOBAL AI BRIEFING STRIP (Active Across All 6 App Pages) */}
+          {/* AI STUDIO DIRECT HUB & DAILY GLOBAL AI SYNC STRIP */}
           <section className="bg-[#0B0E14] border border-white/[0.08] rounded-2xl px-4 py-3.5 sm:px-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
             <div className="min-w-0 space-y-1">
               <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-emerald-400 tabular-nums">
-                <Globe className="w-3.5 h-3.5 shrink-0" />
+                <span>🟢 AI Studio Conectat Direct</span>
+                <span className="text-white/20">·</span>
+                <span>🔐 Secrete Automate (0 Prompts)</span>
+                <span className="text-white/20">·</span>
                 <span className="font-semibold">
-                  {dailySync
-                    ? `Sincronizare Zilnică Toți AI · ${dailySync.dateKey} · ${worldProviders.length || dailySync.rosterSummary?.totalCount || 12} AI în listă (vechi + noi) din ${dailySync.totalKnownModelsOnline} pe net`
-                    : 'Sincronizare Zilnică Toți AI · Se încarcă catalogul global de pe net...'}
+                  🤖 {aiStudioStatus?.totalRosterEngines || worldProviders.length || 14} Motoare Global AI Active ({aiStudioStatus?.totalGlobalCatalogModels || dailySync?.totalKnownModelsOnline || 280}+ modele)
                 </span>
-                {dailySync && (
-                  <span className="text-slate-500">
-                    · Actualizat {new Date(dailySync.lastRunAt).toLocaleTimeString('ro-RO', { hour: '2-digit', minute: '2-digit' })}
-                  </span>
-                )}
               </div>
               <p className="text-xs text-slate-300 leading-relaxed">
                 {dailySync?.pageUpdates?.[activeTab]?.summary ||
-                  'Consiliul Global AI scanează modelele AI din întreaga lume pentru a actualiza zilnic toate paginile aplicației.'}
+                  'Toată aplicația este conectată direct din AI Studio la toți AI-ii globali (Text, Poze, Audio, Video & Auto-Reparare fără limite).'}
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {dailySync?.pageUpdates?.[activeTab] && (
-                <button
-                  type="button"
-                  onClick={handleApplyDailyPageAction}
-                  className="h-8 px-3 bg-[#05070B] hover:bg-white/[0.06] border border-white/[0.1] text-slate-200 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap"
-                >
-                  {dailySync.pageUpdates[activeTab].actionLabel}
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => setActiveTab('cd')}
+                className="h-8 px-3 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap"
+              >
+                🛠️ Rezolvă Problemă (Fără Limite)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('ai');
+                  setAiSubTab('council');
+                }}
+                className="h-8 px-3 bg-[#05070B] hover:bg-white/[0.06] border border-white/[0.1] text-slate-200 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap"
+              >
+                🎬 Studio Poze/Audio/Video AI
+              </button>
               <button
                 type="button"
                 onClick={handleRunDailyGlobalSync}
@@ -2032,7 +2141,7 @@ export default function App() {
                 className="h-8 px-3 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-xs rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${dailySyncRunning ? 'animate-spin' : ''}`} />
-                <span>{dailySyncRunning ? 'Scanez Net + AI...' : 'Actualizează Toate Paginile'}</span>
+                <span>{dailySyncRunning ? 'Scanez Net + AI...' : 'Actualizează Toți AI'}</span>
               </button>
             </div>
           </section>
@@ -3074,18 +3183,29 @@ export default function App() {
                         </button>
                       </div>
 
-                      <form onSubmit={handleTestAiReply} className="flex gap-2">
-                        <input
-                          type="text"
-                          value={testMsgInput}
-                          onChange={(e) => setTestMsgInput(e.target.value)}
-                          placeholder="Scrie un mesaj de test..."
-                          className="flex-1 h-10 px-3.5 bg-[#05070B] border border-white/[0.08] rounded-xl text-xs text-white focus:outline-none focus:border-emerald-500/60"
-                        />
+                      <form onSubmit={handleTestAiReply} className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-end">
+                        <div className="flex-1 space-y-1">
+                          <textarea
+                            value={testMsgInput}
+                            onChange={(e) => setTestMsgInput(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !e.shiftKey) {
+                                e.preventDefault();
+                                handleTestAiReply(e as any);
+                              }
+                            }}
+                            rows={2}
+                            placeholder="Scrie un mesaj de test oricât de lung (Shift+Enter pentru rând nou)..."
+                            className="w-full min-h-[44px] max-h-[240px] p-3 bg-[#05070B] border border-white/[0.08] rounded-xl text-xs text-white focus:outline-none focus:border-emerald-500/60 resize-y"
+                          />
+                          <div className="text-[10px] font-mono text-slate-500 px-1">
+                            ∞ Fără limite · {testMsgInput.length} caractere
+                          </div>
+                        </div>
                         <button
                           type="submit"
                           disabled={testMsgLoading || !testMsgInput.trim()}
-                          className="h-10 px-4 bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.1] disabled:opacity-50 text-white font-semibold rounded-xl text-xs cursor-pointer shrink-0"
+                          className="h-11 px-4 bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.1] disabled:opacity-50 text-white font-semibold rounded-xl text-xs cursor-pointer shrink-0"
                         >
                           {testMsgLoading ? 'Generez...' : 'Testează'}
                         </button>
@@ -3258,13 +3378,15 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Parallel Council Prompt Sandbox */}
+                  {/* Parallel Council Prompt & Multi-AI Media Generator Sandbox (Text, Poze, Audio, Video) */}
                   <div className="pt-6 border-t border-white/[0.07] space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
-                        <h3 className="font-display text-base font-semibold text-white">Consultă Consiliul Multi-AI în Paralel</h3>
+                        <h3 className="font-display text-base font-semibold text-white">
+                          🤖 Studio Multi-AI Global — Text, Poze, Audio &amp; Video (Fără Limite)
+                        </h3>
                         <p className="text-xs text-slate-400">
-                          Trimite o sarcină către toți AI-ii simultan (Swarm) sau către un model individual și compară perspectivele.
+                          Orice text, poză, audio sau video este orchestrat colaborativ de toți AI-ii globali simultan (Gemini, Muse INN+, Claude, GPT-4o, DeepSeek, Llama, Mistral &amp; Open-Source).
                         </p>
                       </div>
                       <button
@@ -3276,36 +3398,150 @@ export default function App() {
                             : 'bg-[#05070B] text-slate-300 border-white/[0.1]'
                         }`}
                       >
-                        Mod Toți AI (Swarm)
+                        🌐 Mod Toți AI (Swarm)
                       </button>
                     </div>
 
-                    <form onSubmit={handleRunWorldCouncil} className="flex flex-col sm:flex-row gap-2.5">
-                      <input
-                        type="text"
+                    {/* Media Generation Mode Selector */}
+                    <div className="flex flex-wrap items-center gap-2">
+                      {(
+                        [
+                          { id: 'text', label: '📝 Text & Analiză (Toți AI)' },
+                          { id: 'image', label: '🖼️ Generează Poze (Toți AI)' },
+                          { id: 'audio', label: '🎙️ Generează Audio (Toți AI)' },
+                          { id: 'video', label: '🎬 Generează Video MP4 (Toți AI)' },
+                        ] as const
+                      ).map((tab) => (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => setCouncilMediaType(tab.id)}
+                          className={`h-9 px-3.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                            councilMediaType === tab.id
+                              ? 'bg-emerald-500 text-slate-950 border-emerald-400'
+                              : 'bg-[#05070B] text-slate-300 border-white/[0.1] hover:border-white/[0.25]'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <form onSubmit={handleRunWorldCouncil} className="space-y-2.5">
+                      <textarea
                         value={councilPrompt}
                         onChange={(e) => setCouncilPrompt(e.target.value)}
-                        placeholder="Scrie o cerință pentru toți AI-ii din lume..."
-                        className="flex-1 h-10 px-3.5 bg-[#05070B] border border-white/[0.1] rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500/60"
+                        onKeyDown={(e) => {
+                          if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                            e.preventDefault();
+                            handleRunWorldCouncil();
+                          }
+                        }}
+                        rows={4}
+                        placeholder="Scrie fără limite cerința ta pentru text, poze, audio sau video (Ctrl+Enter pentru execuție rapidă)..."
+                        className="w-full min-h-[96px] p-3.5 bg-[#05070B] border border-white/[0.1] rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500/60 resize-y leading-relaxed"
                       />
-                      <button
-                        type="submit"
-                        disabled={councilRunning || !councilPrompt.trim()}
-                        className="h-10 px-5 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-xs rounded-xl flex items-center justify-center gap-2 cursor-pointer shrink-0"
-                      >
-                        {councilRunning ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-                        <span>{councilRunning ? 'Se consultă...' : 'Execută cu AI'}</span>
-                      </button>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] font-mono text-slate-500">
+                          ∞ Fără limită de caractere · {councilPrompt.length} caractere · {councilPrompt.trim() ? councilPrompt.trim().split(/\s+/).length : 0} cuvinte
+                        </span>
+                        <button
+                          type="submit"
+                          disabled={councilRunning || !councilPrompt.trim()}
+                          className="h-10 px-5 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-xs rounded-xl flex items-center justify-center gap-2 cursor-pointer shrink-0"
+                        >
+                          {councilRunning ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                          <span>
+                            {councilRunning
+                              ? 'Toți AI generează...'
+                              : councilMediaType === 'image'
+                              ? '🖼️ Generează Poze cu Toți AI'
+                              : councilMediaType === 'audio'
+                              ? '🎙️ Generează Audio cu Toți AI'
+                              : councilMediaType === 'video'
+                              ? '🎬 Generează Video cu Toți AI'
+                              : '🚀 Execută cu Toți AI'}
+                          </span>
+                        </button>
+                      </div>
                     </form>
 
                     {councilResult && (
                       <div className="space-y-4 pt-2 animate-fadeIn">
-                        <div className="p-4 bg-[#05070B] rounded-xl border border-emerald-500/35 space-y-2">
+                        <div className="p-4 bg-[#05070B] rounded-xl border border-emerald-500/35 space-y-3">
                           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-emerald-400 tabular-nums">
-                            <span>Sinteză Finală · {councilResult.modelUsed}</span>
+                            <span>✅ {councilResult.modelUsed}</span>
                             <span>{councilResult.durationMs}ms · {councilResult.enginesUsed.join(' + ')}</span>
                           </div>
-                          <p className="text-xs text-slate-100 leading-relaxed whitespace-pre-wrap">{councilResult.text}</p>
+
+                          {councilResult.text && (
+                            <p className="text-xs text-slate-100 leading-relaxed whitespace-pre-wrap">{councilResult.text}</p>
+                          )}
+
+                          {/* Generated Multi-AI Images Grid */}
+                          {councilResult.images && councilResult.images.length > 0 && (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-2">
+                              {councilResult.images.map((img) => (
+                                <div key={img.slot} className="bg-[#0B0E14] border border-white/[0.08] rounded-xl overflow-hidden flex flex-col">
+                                  <img
+                                    src={img.url}
+                                    alt={img.label}
+                                    referrerPolicy="no-referrer"
+                                    className="w-full aspect-square object-cover bg-[#05070B]"
+                                  />
+                                  <div className="p-2.5 space-y-1.5 flex-1 flex flex-col justify-between">
+                                    <div className="text-[11px] font-mono text-emerald-300">{img.label}</div>
+                                    <p className="text-[10px] text-slate-400 line-clamp-2">{img.prompt}</p>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setCurrentAvatarUrl(img.url);
+                                        setActiveTab('avatar');
+                                        setActionNotice({ type: 'success', text: 'Poza generată a fost încărcată în Studio Avatar WhatsApp!' });
+                                      }}
+                                      className="w-full h-7 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-[10px] font-semibold text-emerald-300 cursor-pointer"
+                                    >
+                                      📲 Folosește ca Poză WhatsApp
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {/* Generated Multi-AI Audio Player */}
+                          {councilResult.type === 'audio' && councilResult.base64 && (
+                            <div className="p-3 bg-[#0B0E14] rounded-xl border border-white/[0.08] space-y-2">
+                              <div className="text-[11px] font-mono text-amber-300">
+                                🎙️ Audio generat ({councilResult.seconds || 0}s · {councilResult.mimetype})
+                              </div>
+                              <audio
+                                controls
+                                className="w-full"
+                                src={`data:${councilResult.mimetype || 'audio/ogg'};base64,${councilResult.base64}`}
+                              />
+                            </div>
+                          )}
+
+                          {/* Generated Multi-AI Video Player */}
+                          {councilResult.type === 'video' && councilResult.base64 && (
+                            <div className="p-3 bg-[#0B0E14] rounded-xl border border-white/[0.08] space-y-2">
+                              <div className="text-[11px] font-mono text-amber-300">
+                                🎬 Video MP4 regizat de Toți AI ({councilResult.seconds || 0}s · H.264/AAC)
+                              </div>
+                              <video
+                                controls
+                                playsInline
+                                className="w-full max-w-xl rounded-xl border border-white/[0.1] bg-black"
+                                src={`data:${councilResult.mimetype || 'video/mp4'};base64,${councilResult.base64}`}
+                              />
+                              {councilResult.scenePrompts && councilResult.scenePrompts.length > 0 && (
+                                <div className="text-[10px] font-mono text-slate-400 pt-1">
+                                  Scene AI: {councilResult.scenePrompts.join(' · ')}
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
 
                         {councilResult.opinions && councilResult.opinions.length > 1 && (
@@ -3800,26 +4036,125 @@ export default function App() {
                       e.preventDefault();
                       handleExecuteCdCommand();
                     }}
-                    className="flex gap-2 pt-3 border-t border-white/[0.07]"
+                    className="space-y-2 pt-3 border-t border-white/[0.07]"
                   >
-                    <div className="relative flex-1">
-                      <span className="absolute left-3.5 top-2.5 text-emerald-400 font-bold">$</span>
-                      <input
-                        type="text"
+                    <div className="relative">
+                      <span className="absolute left-3.5 top-3 text-emerald-400 font-bold">$</span>
+                      <textarea
                         value={cdCommand}
                         onChange={(e) => setCdCommand(e.target.value)}
-                        placeholder="Tastează comandă sau întrebare pentru AI 'cd'..."
-                        className="w-full h-10 pl-8 pr-3 bg-[#0B0E14] border border-white/[0.1] rounded-xl text-xs text-emerald-200 placeholder-slate-500 focus:outline-none focus:border-emerald-500/60"
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.shiftKey) {
+                            e.preventDefault();
+                            handleExecuteCdCommand();
+                          }
+                        }}
+                        rows={3}
+                        placeholder="Scrie oricât de mult fără limite pentru AI 'cd' (Shift+Enter pentru rând nou)..."
+                        className="w-full min-h-[68px] pl-8 pr-3 py-2.5 bg-[#0B0E14] border border-white/[0.1] rounded-xl text-xs text-emerald-200 placeholder-slate-500 focus:outline-none focus:border-emerald-500/60 resize-y"
                       />
                     </div>
-                    <button
-                      type="submit"
-                      disabled={cdExecuting || !cdCommand.trim()}
-                      className="h-10 px-4 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-xs rounded-xl cursor-pointer shrink-0"
-                    >
-                      Execută
-                    </button>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-mono text-slate-500">
+                        ∞ Scrie fără limite · {cdCommand.length} caractere
+                      </span>
+                      <button
+                        type="submit"
+                        disabled={cdExecuting || !cdCommand.trim()}
+                        className="h-9 px-4 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-xs rounded-xl cursor-pointer shrink-0"
+                      >
+                        🚀 Execută
+                      </button>
+                    </div>
                   </form>
+
+                  {/* AUTONOMOUS IN-APP PROBLEM SOLVER (NO LIMITS · ALL GLOBAL AIs) */}
+                  <div className="pt-5 border-t border-white/[0.08] space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="font-display text-sm font-semibold text-white">
+                          🛠️ Rezolvă Orice Problemă Singur — Scrie Fără Limite (Toți AI Global)
+                        </h3>
+                        <p className="text-[11px] text-slate-400 mt-0.5">
+                          Descrie problema (oricât de detaliat, fără limită de cuvinte). Aplicația verifică și repară automat serverul, WhatsApp, baza de date, pozele și tunelul folosind toți AI-ii din lume.
+                        </p>
+                      </div>
+                      <span className="text-[10px] font-mono text-emerald-400">∞ Fără limite</span>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5 text-[11px]">
+                      {[
+                        'WhatsApp nu se conectează sau nu trimite codul',
+                        'Avatarele / pozele nu se reînnoiesc corect',
+                        'Verifică baza de date Cloud SQL și cotele AI 429',
+                        'Pornește și verifică tunelul public pentru telefon',
+                      ].map((sample) => (
+                        <button
+                          key={sample}
+                          type="button"
+                          onClick={() => setProblemInput(sample)}
+                          className="px-2.5 py-1 rounded-lg bg-[#0B0E14] hover:bg-white/[0.06] border border-white/[0.08] text-slate-300 cursor-pointer text-left"
+                        >
+                          ⚡ {sample}
+                        </button>
+                      ))}
+                    </div>
+
+                    <form onSubmit={(e) => handleSolveProblem(e)} className="space-y-2.5">
+                      <textarea
+                        value={problemInput}
+                        onChange={(e) => setProblemInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                            e.preventDefault();
+                            handleSolveProblem();
+                          }
+                        }}
+                        rows={5}
+                        placeholder="Scrie aici problema ta completă, erorile văzute sau ce vrei să repare aplicația singură (fără nicio limită de text, Ctrl+Enter pentru rezolvare automată)..."
+                        className="w-full min-h-[120px] p-3.5 bg-[#0B0E14] border border-white/[0.12] rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500/60 resize-y leading-relaxed"
+                      />
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] font-mono text-slate-500">
+                          ∞ Text nelimitat · {problemInput.length} caractere · {problemInput.trim() ? problemInput.trim().split(/\s+/).length : 0} cuvinte
+                        </span>
+                        <button
+                          type="submit"
+                          disabled={solvingProblem || !problemInput.trim()}
+                          className="h-10 px-5 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-xs rounded-xl cursor-pointer shrink-0"
+                        >
+                          {solvingProblem ? '⏳ Toți AI repară acum...' : '🤖 Rezolvă Singur cu Toți AI'}
+                        </button>
+                      </div>
+                    </form>
+
+                    {solvedProblemsHistory.length > 0 && (
+                      <div className="space-y-3 max-h-[380px] overflow-y-auto pr-1 custom-scrollbar">
+                        {solvedProblemsHistory.slice(0, 5).map((item) => (
+                          <div key={item.id} className="p-3.5 bg-[#0B0E14] border border-emerald-500/30 rounded-xl space-y-2 text-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-emerald-400">
+                              <span>✅ Rezolvat · Scor {item.healthScoreAfter}/100 ({item.overallStatusAfter})</span>
+                              <span>{new Date(item.createdAt).toLocaleString('ro-RO')}</span>
+                            </div>
+                            <div className="text-[11px] text-amber-300 font-semibold whitespace-pre-wrap">
+                              📝 Problemă: {item.problem}
+                            </div>
+                            {item.actionsExecuted.length > 0 && (
+                              <div className="p-2.5 bg-[#05070B] rounded-lg border border-white/[0.06] space-y-1 text-[11px] text-emerald-300">
+                                {item.actionsExecuted.map((act, idx) => (
+                                  <div key={idx}>{act}</div>
+                                ))}
+                              </div>
+                            )}
+                            <div className="text-xs text-slate-200 leading-relaxed whitespace-pre-wrap">{item.diagnosis}</div>
+                            <div className="text-[10px] font-mono text-slate-400">
+                              🤖 Motoare AI implicate ({item.enginesUsed.length}): {item.enginesUsed.join(' · ')}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
 
                 {/* Right Diagnostics */}
@@ -4023,14 +4358,12 @@ export default function App() {
                       <p className="text-xs text-slate-400">Expune interfața și API-ul printr-o adresă HTTPS publică.</p>
                     </div>
                   </div>
-                  <span className={`font-mono text-xs font-semibold ${zrokStatus?.isRunning ? 'text-emerald-400' : 'text-amber-400'}`}>
+                  <span className={`font-mono text-xs font-semibold ${zrokStatus?.isRunning ? 'text-emerald-400' : 'text-emerald-300'}`}>
                     {zrokStatus?.isRunning && zrokStatus?.publicUrl
                       ? zrokStatus.tunnelProvider === 'cloudflare'
-                        ? '● LIVE (CLOUDFLARE BACKUP)'
+                        ? '● LIVE (CLOUDFLARE AUTO)'
                         : '● LIVE PE ZROK'
-                      : zrokStatus?.isEnabled
-                      ? '○ ACTIVAT (OPRIT)'
-                      : '○ NECESITĂ TOKEN'}
+                      : '⚡ PREGĂTIT (AUTO AI STUDIO)'}
                   </span>
                 </div>
 
@@ -4065,32 +4398,26 @@ export default function App() {
                   <div className="space-y-3">
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-semibold text-white flex items-center gap-1.5">
-                        <KeyRound className="w-4 h-4 text-emerald-400" />
-                        <span>1. Token Zrok {zrokStatus?.isEnabled ? '(Salvat)' : ''}</span>
+                        <span>🔐</span>
+                        <span>1. Secrete &amp; Tunel Gestionate Automat</span>
                       </span>
-                      {zrokStatus?.maskedToken && <span className="font-mono text-slate-400">{zrokStatus.maskedToken}</span>}
+                      <span className="font-mono text-emerald-400">
+                        {zrokStatus?.hasToken ? 'Token .env Activ' : 'Cloudflare Auto-Ready'}
+                      </span>
                     </div>
-                    <div className="flex gap-2">
-                      <input
-                        type="password"
-                        value={zrokTokenInput}
-                        onChange={(e) => setZrokTokenInput(e.target.value)}
-                        placeholder={zrokStatus?.isEnabled ? 'Schimbă tokenul (opțional)...' : 'Lipește tokenul zrok.io...'}
-                        className="flex-1 h-10 px-3.5 bg-[#05070B] border border-white/[0.1] rounded-xl text-xs text-white"
-                      />
-                      <button
-                        onClick={handleEnableZrok}
-                        disabled={zrokActionLoading || !zrokTokenInput.trim()}
-                        className="h-10 px-4 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 rounded-xl text-xs font-semibold cursor-pointer shrink-0"
-                      >
-                        Activează
-                      </button>
+                    <div className="p-3.5 bg-[#05070B] border border-white/[0.08] rounded-xl text-xs text-slate-300 space-y-1.5">
+                      <div>
+                        ✅ Aplicația folosește direct configurația din server fără să îți mai ceară chei sau tokenuri manuale.
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        Dacă <code className="text-emerald-300">ZROK_TOKEN</code> este prezent în mediu, pornește Zrok; altfel pornește automat tunelul Cloudflare Quick fără autentificare manuală.
+                      </div>
                     </div>
                     {zrokStatus?.isEnabled && (
                       <div className="flex items-center justify-between text-[11px] pt-1">
-                        <span className="text-emerald-400">Mediu zrok2 activat</span>
+                        <span className="text-emerald-400">Mediu zrok2 activat automat</span>
                         <button onClick={handleDisableZrok} disabled={zrokActionLoading} className="text-red-400 hover:underline cursor-pointer">
-                          Dezactivează
+                          Resetează
                         </button>
                       </div>
                     )}
@@ -4113,7 +4440,7 @@ export default function App() {
                         type="text"
                         value={zrokBasicAuthInput}
                         onChange={(e) => setZrokBasicAuthInput(e.target.value)}
-                        placeholder="Basic Auth user:pass"
+                        placeholder="Protecție acces (opțional)"
                         className="h-10 px-3.5 bg-[#05070B] border border-white/[0.1] rounded-xl text-xs text-white"
                       />
                     </div>
@@ -4139,7 +4466,7 @@ export default function App() {
                     <div className="flex flex-wrap gap-2">
                       <button
                         onClick={handleStartZrok}
-                        disabled={zrokActionLoading || (!zrokStatus?.isEnabled && !zrokStatus?.hasToken && !zrokTokenInput.trim())}
+                        disabled={zrokActionLoading}
                         className="flex-1 h-10 px-4 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 rounded-xl text-xs font-semibold cursor-pointer"
                       >
                         {zrokStatus?.isRunning ? 'Repornește Tunel' : 'Pornește Tunel'}

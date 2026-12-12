@@ -115,7 +115,7 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       model: 'gpt-4o / DeepSeek-R1 / Llama 3.3 (GitHub API)',
       specialty: 'Failover automat când cotele Gemini sunt depășite, diagnosticare și auto-reparare autonomă',
       secretEnvVar: 'GITHUB_TOKEN',
-      isDirectKeyConfigured: Boolean(process.env.GITHUB_TOKEN || process.env.GH_TOKEN),
+      isDirectKeyConfigured: Boolean(process.env.GITHUB_TOKEN || process.env.GH_TOKEN || process.env.GITHUB_PAT),
       executionMode: 'open-gateway',
       lifecycle: 'new',
       lastVerifiedAt: nowIso,
@@ -669,20 +669,25 @@ export async function runWorldAiSwarm(params: {
     };
   }
 
-  // Parallel Swarm Council: query available direct external engines + multi-specialist Gemini nodes + OpenSource
+  // Parallel Swarm Council: query available direct external engines + multi-specialist Gemini nodes + Muse INN+ + OpenSource
+  const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY);
   const directCandidates: Array<{
     id: Exclude<WorldAiProviderId, 'swarm' | 'world_council'>;
     label: string;
     role: string;
     configured: boolean;
   }> = [
-    { id: 'github', label: 'GitHub Models AI', role: 'Failover Quota & Diagnoză', configured: Boolean(process.env.GITHUB_TOKEN || process.env.GH_TOKEN) },
-    { id: 'openai', label: 'OpenAI GPT-4o', role: 'Structură & Produs', configured: Boolean(process.env.OPENAI_API_KEY) },
-    { id: 'claude', label: 'Anthropic Claude', role: 'Arhitectură & Nuanță', configured: Boolean(process.env.ANTHROPIC_API_KEY) },
-    { id: 'deepseek', label: 'DeepSeek', role: 'Inginerie & Logică', configured: Boolean(process.env.DEEPSEEK_API_KEY) },
-    { id: 'groq', label: 'Meta Llama (Groq)', role: 'Viteză Instant', configured: Boolean(process.env.GROQ_API_KEY) },
-    { id: 'mistral', label: 'Mistral Large', role: 'Claritate în Română', configured: Boolean(process.env.MISTRAL_API_KEY) },
-    { id: 'xai', label: 'xAI Grok', role: 'Verificare Directă', configured: Boolean(process.env.XAI_API_KEY) },
+    { id: 'github', label: 'GitHub Models AI', role: 'Failover Quota & Diagnoză', configured: Boolean(process.env.GITHUB_TOKEN || process.env.GH_TOKEN || process.env.GITHUB_PAT) },
+    { id: 'openai', label: 'OpenAI GPT-4o', role: 'Structură & Produs', configured: Boolean(process.env.OPENAI_API_KEY || hasOpenRouter) },
+    { id: 'claude', label: 'Anthropic Claude', role: 'Arhitectură & Nuanță', configured: Boolean(process.env.ANTHROPIC_API_KEY || hasOpenRouter) },
+    { id: 'deepseek', label: 'DeepSeek R1/Chat', role: 'Inginerie & Logică', configured: Boolean(process.env.DEEPSEEK_API_KEY || hasOpenRouter) },
+    { id: 'groq', label: 'Meta Llama 3.3 (Groq)', role: 'Viteză Instant', configured: Boolean(process.env.GROQ_API_KEY || hasOpenRouter) },
+    { id: 'mistral', label: 'Mistral Large', role: 'Claritate în Română', configured: Boolean(process.env.MISTRAL_API_KEY || hasOpenRouter) },
+    { id: 'xai', label: 'xAI Grok', role: 'Verificare Directă', configured: Boolean(process.env.XAI_API_KEY || hasOpenRouter) },
+    { id: 'perplexity', label: 'Perplexity Sonar', role: 'Cercetare Web Live', configured: Boolean(process.env.PERPLEXITY_API_KEY || hasOpenRouter) },
+    { id: 'qwen', label: 'Alibaba Qwen 2.5', role: 'Inginerie Multilingvă', configured: Boolean(process.env.DASHSCOPE_API_KEY || hasOpenRouter) },
+    { id: 'cohere', label: 'Cohere Command A', role: 'Sinteză RAG', configured: Boolean(process.env.COHERE_API_KEY || hasOpenRouter) },
+    { id: 'muse', label: 'Muse INN+ (Meta Creative)', role: 'Stil Personal & Creativitate', configured: !compactMode },
   ];
 
   const councilTasks: Array<Promise<CouncilOpinion | null>> = [];

@@ -41,7 +41,7 @@ function cleanTextForSpeech(rawText: string): string {
     .replace(/https?:\/\/\S+/gi, '')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 480);
+    .slice(0, 4000);
 }
 
 function splitSpeechChunks(text: string, maxLen: number = 175): string[] {
@@ -220,15 +220,26 @@ export async function generateWhatsAppVideoClip(options: {
   aiClient: GoogleGenAI | null;
   fetchImages: (query: string) => Promise<string[]>;
   fetchImageBuffer: (url: string, allowFallback?: boolean) => Promise<Buffer>;
+  scenePrompts?: string[];
 }): Promise<GeneratedVideoResult> {
-  const { promptText, replyText, aiClient, fetchImages, fetchImageBuffer } = options;
+  const { promptText, replyText, aiClient, fetchImages, fetchImageBuffer, scenePrompts } = options;
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa_video_'));
   const cleanSpeech = cleanTextForSpeech(replyText) || 'Salut! Iată mesajul tău video de la Alexandru.';
   const topic = extractVideoTopic(promptText);
 
   try {
+    const aiSceneUrls = Array.isArray(scenePrompts)
+      ? scenePrompts
+          .filter((p) => typeof p === 'string' && p.trim().length > 0)
+          .slice(0, 4)
+          .map(
+            (sp, idx) =>
+              `https://image.pollinations.ai/prompt/${encodeURIComponent(sp.trim())}?width=1024&height=1024&nologo=true&seed=${Date.now() + idx * 37}`
+          )
+      : [];
+
     // Run TTS + Image discovery in parallel
-    const [speechResult, candidateUrls] = await Promise.all([
+    const [speechResult, fetchedUrls] = await Promise.all([
       generateRawSpeechFile(cleanSpeech, tempDir, aiClient).catch(async () => {
         // Guaranteed silent AAC fallback audio if network TTS fails
         const silentWav = path.join(tempDir, 'silent.wav');
@@ -238,12 +249,13 @@ export async function generateWhatsAppVideoClip(options: {
       fetchImages(topic).catch(() => [] as string[]),
     ]);
 
-    const audioDuration = Math.max(4, Math.min(20, await probeDurationSeconds(speechResult.filePath, 5)));
+    const candidateUrls = [...aiSceneUrls, ...fetchedUrls];
+    const audioDuration = Math.max(4, Math.min(45, await probeDurationSeconds(speechResult.filePath, 5)));
 
-    // Download and normalize up to 3 visual frames (720x720 JPEG)
+    // Download and normalize up to 4 visual frames (720x720 JPEG)
     const framePaths: string[] = [];
-    for (const url of candidateUrls.slice(0, 5)) {
-      if (framePaths.length >= 3) break;
+    for (const url of candidateUrls.slice(0, 8)) {
+      if (framePaths.length >= 4) break;
       try {
         const rawBuf = await fetchImageBuffer(url, false);
         const frameBuf = await sharp(rawBuf, { animated: false, limitInputPixels: false })
@@ -258,20 +270,14 @@ export async function generateWhatsAppVideoClip(options: {
       } catch {}
     }
 
-    // Ensure at least 1 crisp visual frame exists
+    // Ensure at least 1 crisp flat dark visual frame exists (no gradients)
     if (framePaths.length === 0) {
       const fallbackSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="720" height="720">
-        <defs>
-          <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stop-color="#0f172a"/>
-            <stop offset="50%" stop-color="#065f46"/>
-            <stop offset="100%" stop-color="#0284c7"/>
-          </linearGradient>
-        </defs>
-        <rect width="720" height="720" fill="url(#g)"/>
-        <circle cx="360" cy="330" r="130" fill="#ffffff" fill-opacity="0.08"/>
-        <text x="360" y="345" font-family="sans-serif" font-size="44" font-weight="bold" fill="#ffffff" text-anchor="middle">WhatsOmni AI</text>
-        <text x="360" y="405" font-family="sans-serif" font-size="24" fill="#a7f3d0" text-anchor="middle">Mesaj Video WhatsApp</text>
+        <rect width="720" height="720" fill="#05070B"/>
+        <rect x="36" y="36" width="648" height="648" rx="28" fill="#0B0E14" stroke="#10b981" stroke-width="4" stroke-opacity="0.6"/>
+        <circle cx="360" cy="320" r="120" fill="#10b981" fill-opacity="0.12"/>
+        <text x="360" y="335" font-family="sans-serif" font-size="44" font-weight="bold" fill="#ffffff" text-anchor="middle">Alexia Multi-AI</text>
+        <text x="360" y="395" font-family="sans-serif" font-size="24" fill="#34d399" text-anchor="middle">Video Generat cu Toți AI</text>
       </svg>`;
       const fallbackBuf = await sharp(Buffer.from(fallbackSvg)).jpeg({ quality: 88 }).toBuffer();
       const framePath = path.join(tempDir, 'frame_0.jpg');

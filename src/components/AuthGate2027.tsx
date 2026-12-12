@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Crown, Database, KeyRound, LogIn, MessageCircle, RefreshCw, ShieldAlert } from 'lucide-react';
+import React from 'react';
+import { Crown, Database, LogIn, MessageCircle, RefreshCw, ShieldAlert } from 'lucide-react';
 import authHeroObsidian from '../assets/images/auth_hero_obsidian_1797006934012.jpg';
 
 interface AuthGate2027Props {
@@ -15,7 +15,6 @@ export const AuthGate2027: React.FC<AuthGate2027Props> = ({
   onGoogleLogin,
   onDirectAdminLogin,
 }) => {
-  const [adminToken, setAdminToken] = useState('');
   return (
     <div className="min-h-screen bg-[#05070B] text-slate-100 grid grid-cols-1 lg:grid-cols-12">
       {/* Left Architectural Showcase (Desktop Split Canvas) */}
@@ -25,7 +24,7 @@ export const AuthGate2027: React.FC<AuthGate2027Props> = ({
           alt=""
           className="absolute inset-0 w-full h-full object-cover opacity-55 pointer-events-none select-none"
         />
-        <div className="absolute inset-0 bg-gradient-to-t from-[#05070B] via-[#05070B]/40 to-[#05070B]/70 pointer-events-none" />
+        <div className="absolute inset-0 bg-[#05070B]/70 pointer-events-none" />
 
         <div className="relative z-10 flex items-center justify-between">
           <div className="flex items-center gap-3">
@@ -127,24 +126,9 @@ export const AuthGate2027: React.FC<AuthGate2027Props> = ({
           </div>
 
           <div className="space-y-3">
-            <label className="block">
-              <span className="flex items-center gap-1.5 text-[11px] font-medium text-slate-400 mb-1.5">
-                <KeyRound className="w-3.5 h-3.5" />
-                Token admin (din .env, ADMIN_API_TOKEN) — necesar pentru acțiuni, la intrarea directă
-              </span>
-              <input
-                type="password"
-                value={adminToken}
-                onChange={(e) => setAdminToken(e.target.value)}
-                placeholder="Se salvează doar în acest browser"
-                autoComplete="off"
-                className="w-full h-11 px-3.5 rounded-xl bg-[#0B0E14] border border-white/[0.12] text-sm text-white placeholder:text-slate-500 outline-none focus:border-emerald-500/60"
-              />
-            </label>
-
             <button
               type="button"
-              onClick={() => onDirectAdminLogin(adminToken.trim() || undefined)}
+              onClick={() => onDirectAdminLogin()}
               className="w-full h-12 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold rounded-xl transition-colors flex items-center justify-center gap-2 cursor-pointer text-sm"
             >
               <Crown className="w-4 h-4" />
