@@ -4,6 +4,7 @@ import os from 'os';
 import path from 'path';
 import sharp from 'sharp';
 import type { GoogleGenAI } from '@google/genai';
+import { createCustomFallbackImageJpeg } from './webImageEngine.ts';
 
 export interface GeneratedAudioResult {
   buffer: Buffer;
@@ -228,33 +229,27 @@ export async function generateWhatsAppVideoClip(options: {
   const topic = extractVideoTopic(promptText);
 
   try {
-    const aiSceneUrls = Array.isArray(scenePrompts)
-      ? scenePrompts
-          .filter((p) => typeof p === 'string' && p.trim().length > 0)
-          .slice(0, 4)
-          .map(
-            (sp, idx) =>
-              `https://image.pollinations.ai/prompt/${encodeURIComponent(sp.trim())}?width=1024&height=1024&nologo=true&seed=${Date.now() + idx * 37}`
-          )
-      : [];
+    const searchTopic =
+      Array.isArray(scenePrompts) && scenePrompts.length > 0 && scenePrompts[0]?.trim()
+        ? scenePrompts[0].trim()
+        : topic;
 
-    // Run TTS + Image discovery in parallel
+    // Run TTS + Multi-Source Web Image discovery in parallel
     const [speechResult, fetchedUrls] = await Promise.all([
       generateRawSpeechFile(cleanSpeech, tempDir, aiClient).catch(async () => {
-        // Guaranteed silent AAC fallback audio if network TTS fails
         const silentWav = path.join(tempDir, 'silent.wav');
         await execBinary('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=mono', '-t', '4', silentWav]);
         return { filePath: silentWav, engine: 'Fallback Silent' };
       }),
-      fetchImages(topic).catch(() => [] as string[]),
+      fetchImages(searchTopic).catch(() => [] as string[]),
     ]);
 
-    const candidateUrls = [...aiSceneUrls, ...fetchedUrls];
+    const candidateUrls = fetchedUrls.filter((u) => !String(u).toLowerCase().includes('pollinations.ai'));
     const audioDuration = Math.max(4, Math.min(45, await probeDurationSeconds(speechResult.filePath, 5)));
 
     // Download and normalize up to 4 visual frames (720x720 JPEG)
     const framePaths: string[] = [];
-    for (const url of candidateUrls.slice(0, 8)) {
+    for (const url of candidateUrls.slice(0, 10)) {
       if (framePaths.length >= 4) break;
       try {
         const rawBuf = await fetchImageBuffer(url, false);
@@ -270,19 +265,21 @@ export async function generateWhatsAppVideoClip(options: {
       } catch {}
     }
 
-    // Ensure at least 1 crisp flat dark visual frame exists (no gradients)
+    // Fallback creation: if no web photo succeeded, create custom thematic JPEG frames locally
     if (framePaths.length === 0) {
-      const fallbackSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="720" height="720">
-        <rect width="720" height="720" fill="#05070B"/>
-        <rect x="36" y="36" width="648" height="648" rx="28" fill="#0B0E14" stroke="#10b981" stroke-width="4" stroke-opacity="0.6"/>
-        <circle cx="360" cy="320" r="120" fill="#10b981" fill-opacity="0.12"/>
-        <text x="360" y="335" font-family="sans-serif" font-size="44" font-weight="bold" fill="#ffffff" text-anchor="middle">Alexia Multi-AI</text>
-        <text x="360" y="395" font-family="sans-serif" font-size="24" fill="#34d399" text-anchor="middle">Video Generat cu Toți AI</text>
-      </svg>`;
-      const fallbackBuf = await sharp(Buffer.from(fallbackSvg)).jpeg({ quality: 88 }).toBuffer();
-      const framePath = path.join(tempDir, 'frame_0.jpg');
-      fs.writeFileSync(framePath, fallbackBuf);
-      framePaths.push(framePath);
+      for (let i = 0; i < 3; i++) {
+        const themeForFrame = scenePrompts?.[i] || topic;
+        const createdBuf = await createCustomFallbackImageJpeg({
+          theme: themeForFrame,
+          variant: i,
+          width: 720,
+          height: 720,
+          aiClient,
+        });
+        const framePath = path.join(tempDir, `frame_${i}.jpg`);
+        fs.writeFileSync(framePath, createdBuf);
+        framePaths.push(framePath);
+      }
     }
 
     // Build 320x320 JPEG thumbnail for WhatsApp preview

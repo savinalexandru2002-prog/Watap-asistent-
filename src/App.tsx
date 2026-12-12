@@ -397,6 +397,8 @@ export default function App() {
   // Profile Picture state
   const [currentAvatarUrl, setCurrentAvatarUrl] = useState<string>(adminAvatar2027);
   const [searchResults, setSearchResults] = useState<string[]>([]);
+  const [imageDetailsMap, setImageDetailsMap] = useState<Record<string, { sourceLabel: string; theme: string; isGenerated?: boolean }>>({});
+  const [multiThemeMode, setMultiThemeMode] = useState(true);
   const [generatingAvatar, setGeneratingAvatar] = useState(false);
   const [updatingAvatar, setUpdatingAvatar] = useState(false);
   const [selectedThemeCategory, setSelectedThemeCategory] = useState('Peisaje');
@@ -411,32 +413,32 @@ export default function App() {
   const avatarInitializedRef = useRef(false);
 
   const ALL_THEMES = [
-    { id: 'Peisaje', label: 'Peisaje & Natură', query: 'peisaj natura landscape munte apus', group: 'popular' },
-    { id: 'Mașini', label: 'Supercars & Viteză', query: 'supercar masini ferrari porsche lamborghini', group: 'popular' },
-    { id: 'Cyberpunk', label: 'Cyberpunk 2077', query: 'cyberpunk neon robot viitor', group: 'popular' },
-    { id: 'ZeroTwo', label: 'Zero Two (Anime)', query: 'zero two darling in the franxx anime pink hair waifu', group: 'popular' },
-    { id: 'Animale', label: 'Animale & Feline', query: 'animale lup leu tigru pantera wildlife', group: 'popular' },
-    { id: 'Spațiu', label: 'Spațiu & Galaxii', query: 'spatiu galaxie cosmos james webb univers', group: 'popular' },
-    { id: 'Anime', label: 'Anime & Shonen', query: 'anime gaming manga shonen', group: 'popular' },
-    { id: 'Oraș', label: 'Metropole Nocturne', query: 'oras tokyo skyline new york noapte', group: 'popular' },
-    { id: 'Matrix', label: 'Hacking & Matrix', query: 'hack matrix cod cyberwar terminal', group: 'scifi' },
-    { id: 'Nave', label: 'Nave & Stații Orbitale', query: 'nave spatiale statie orbitala starship', group: 'scifi' },
-    { id: 'Solarpunk', label: 'Solarpunk & Megastructuri', query: 'solarpunk sfere dyson orase plutitoare', group: 'scifi' },
-    { id: 'Dragoni', label: 'Dragoni & Bestii Mitice', query: 'dragon dragoni balaur fenix phoenix', group: 'fantasy' },
-    { id: 'DarkFantasy', label: 'Dark Fantasy & Souls', query: 'dark fantasy elden souls gotic cavaler armura', group: 'fantasy' },
-    { id: 'Magie', label: 'Magie & Runice Arcane', query: 'magie vrajitor arcane wizard rune portal', group: 'fantasy' },
-    { id: 'Zei', label: 'Zei Mitologici', query: 'zeu zeus thor odin anubis olimp asgard', group: 'fantasy' },
-    { id: 'Vampiri', label: 'Castele & Vampiri', query: 'vampir castel gotic noapte transilvania', group: 'fantasy' },
-    { id: 'SCP', label: 'SCP Foundation (Keter)', query: 'scp keter euclid containment dosar secret', group: 'anomalies' },
-    { id: 'Portale', label: 'Găuri de Vierme & Portale', query: 'gaura de vierme wormhole portal interdimensional', group: 'anomalies' },
-    { id: 'Cthulhu', label: 'Cosmic Horror & Cthulhu', query: 'cthulhu lovecraft eldritch monstru marin', group: 'anomalies' },
-    { id: 'Abis', label: 'Abis Subacvatic & Fosa', query: 'abis ocean adanc fosa marianelor kraken', group: 'anomalies' },
-    { id: 'Backrooms', label: 'Glitch Art & Backrooms', query: 'glitch vaporwave backrooms liminal vhs', group: 'anomalies' },
-    { id: 'Lava', label: 'Planete de Lavă & Vulcan', query: 'apocalips lava vulcan planeta extraterestra foc', group: 'anomalies' },
-    { id: 'Samurai', label: 'Samurai & Katana', query: 'samurai katana ninja ronin bushido', group: 'style' },
-    { id: 'Sport', label: 'Sport & Fitness', query: 'sport fotbal box mma gym sala motivatie', group: 'style' },
-    { id: 'Muzica', label: 'Rock, Rap & DJ Neon', query: 'muzica rock dj chitara concert beat', group: 'style' },
-    { id: 'Minimalist', label: 'Dark Luxury & Obsidian', query: 'minimal luxury aur obsidian black aesthetic ceas', group: 'style' },
+    { id: 'Peisaje', label: 'Peisaje & Natură', query: 'mountain sunset nature landscape', group: 'popular' },
+    { id: 'Mașini', label: 'Supercars & Viteză', query: 'supercar ferrari', group: 'popular' },
+    { id: 'Cyberpunk', label: 'Cyberpunk 2077', query: 'cyberpunk neon city', group: 'popular' },
+    { id: 'ZeroTwo', label: 'Zero Two (Anime)', query: 'Zero Two Darling in the Franxx', group: 'popular' },
+    { id: 'Animale', label: 'Animale & Feline', query: 'wolf tiger lion wildlife', group: 'popular' },
+    { id: 'Spațiu', label: 'Spațiu & Galaxii', query: 'nebula galaxy deep space', group: 'popular' },
+    { id: 'Anime', label: 'Anime & Shonen', query: 'anime character wallpaper', group: 'popular' },
+    { id: 'Oraș', label: 'Metropole Nocturne', query: 'tokyo night skyline city', group: 'popular' },
+    { id: 'Matrix', label: 'Hacking & Matrix', query: 'matrix digital hacker code', group: 'scifi' },
+    { id: 'Nave', label: 'Nave & Stații Orbitale', query: 'spaceship sci-fi orbital station', group: 'scifi' },
+    { id: 'Solarpunk', label: 'Solarpunk & Megastructuri', query: 'solarpunk futuristic city', group: 'scifi' },
+    { id: 'Dragoni', label: 'Dragoni & Bestii Mitice', query: 'dragon fantasy epic', group: 'fantasy' },
+    { id: 'DarkFantasy', label: 'Dark Fantasy & Souls', query: 'dark fantasy knight', group: 'fantasy' },
+    { id: 'Magie', label: 'Magie & Runice Arcane', query: 'magic wizard arcane runes', group: 'fantasy' },
+    { id: 'Zei', label: 'Zei Mitologici', query: 'mythology god zeus odin', group: 'fantasy' },
+    { id: 'Vampiri', label: 'Castele & Vampiri', query: 'vampire gothic dark castle', group: 'fantasy' },
+    { id: 'SCP', label: 'SCP Foundation (Keter)', query: 'SCP Foundation containment anomaly', group: 'anomalies' },
+    { id: 'Portale', label: 'Găuri de Vierme & Portale', query: 'wormhole cosmic portal', group: 'anomalies' },
+    { id: 'Cthulhu', label: 'Cosmic Horror & Cthulhu', query: 'cthulhu lovecraft horror', group: 'anomalies' },
+    { id: 'Abis', label: 'Abis Subacvatic & Fosa', query: 'deep ocean underwater abyss', group: 'anomalies' },
+    { id: 'Backrooms', label: 'Glitch Art & Backrooms', query: 'backrooms liminal glitch art', group: 'anomalies' },
+    { id: 'Lava', label: 'Planete de Lavă & Vulcan', query: 'volcano lava eruption', group: 'anomalies' },
+    { id: 'Samurai', label: 'Samurai & Katana', query: 'samurai katana warrior', group: 'style' },
+    { id: 'Sport', label: 'Sport & Fitness', query: 'boxing fitness gym', group: 'style' },
+    { id: 'Muzica', label: 'Rock, Rap & DJ Neon', query: 'electric guitar concert dj neon', group: 'style' },
+    { id: 'Minimalist', label: 'Dark Luxury & Obsidian', query: 'minimalist dark obsidian luxury', group: 'style' },
   ];
 
   // Multi-AI Settings state
@@ -702,12 +704,26 @@ export default function App() {
           query: queryToUse,
           offset: nextOffset,
           excludeUrls: excludeList,
+          multiTheme: multiThemeMode,
           syncTheme: true,
         }),
       });
       const data = res.ok ? await res.json().catch(() => null) : null;
       if (data && Array.isArray(data.images) && data.images.length > 0) {
         const images10: string[] = data.images.slice(0, 10);
+        if (Array.isArray(data.imageDetails)) {
+          const nextMap: Record<string, { sourceLabel: string; theme: string; isGenerated?: boolean }> = {};
+          for (const d of data.imageDetails) {
+            if (d?.url) {
+              nextMap[d.url] = {
+                sourceLabel: d.sourceLabel || '🌐 Web',
+                theme: d.theme || queryToUse,
+                isGenerated: Boolean(d.isGenerated),
+              };
+            }
+          }
+          setImageDetailsMap((prev) => ({ ...prev, ...nextMap }));
+        }
         setSearchResults(images10);
         setAppliedInBatch([]);
         setSeenGalleryUrls((prev) => (isNextPage ? [...prev, ...images10].slice(-200) : images10));
@@ -719,37 +735,22 @@ export default function App() {
         return;
       }
     } catch {
-      // Gracefully fall through to autonomous client-side self-healing
+      // Fall through to local custom generated fallback (never Pollinations)
     }
 
-    // AUTONOMOUS SELF-HEALING FALLBACK:
-    // "Fa să se repare singur" & "Și când se repară singur să folosească toți aii din lume" & "Și repararea să facă el automat fara sa întrebe"
     try {
-      const fallbackPool = [
-        '1506744038136-46273834b3fb', '1511556532299-8f662fc26c06', '1470071459604-3b5ec3a7fe05',
-        '1441974231531-c6227db76b6e', '1501785888041-af3ef285b470', '1518791841217-8f162f1e1131',
-        '1497436072909-60f360e1d4b1', '1507525428034-b723cf961d3e', '1472214103451-9374bd1c798e',
-        '1469474968028-56623f02e42e', '1534528741775-53994a69daeb', '1507003211169-0a1dd7228f2d',
-      ];
-      const startIdx = (nextOffset * 10) % fallbackPool.length;
-      const selfHealed10: string[] = [];
-
-      // 1st image: Thematic AI generated artwork depicting exactly what is written in the theme
-      selfHealed10.push(
-        `https://image.pollinations.ai/prompt/${encodeURIComponent(queryToUse + ' award winning wallpaper')}?width=1024&height=1024&nologo=true&seed=${Date.now()}`
+      const selfHealed10: string[] = Array.from({ length: 10 }, (_, i) =>
+        `/api/images/generated?theme=${encodeURIComponent(queryToUse)}&variant=${nextOffset * 10 + i}&seed=${Date.now() + i}`
       );
-
-      for (let i = 1; i < 10; i++) {
-        const id = fallbackPool[(startIdx + i) % fallbackPool.length];
-        selfHealed10.push(`https://images.unsplash.com/photo-${id}?w=1080&auto=format&fit=crop&q=85`);
-      }
-
+      const fallbackMap: Record<string, { sourceLabel: string; theme: string; isGenerated?: boolean }> = {};
+      selfHealed10.forEach((u) => {
+        fallbackMap[u] = { sourceLabel: '🎨 Creat Local AI', theme: queryToUse, isGenerated: true };
+      });
+      setImageDetailsMap((prev) => ({ ...prev, ...fallbackMap }));
       setSearchResults(selfHealed10);
       setAppliedInBatch([]);
       setSeenGalleryUrls((prev) => (isNextPage ? [...prev, ...selfHealed10].slice(-200) : selfHealed10));
       setCurrentAvatarUrl(selfHealed10[0]);
-
-      // Silently invoke backend autonomous self-repair
       authedFetch('/api/cd/auto-heal', { method: 'POST' }).catch(() => {});
     } finally {
       setGeneratingAvatar(false);
@@ -762,7 +763,7 @@ export default function App() {
     setActiveThemeQuery(randomTheme.query);
     setCustomSearchQuery('');
     loadPinterestGallery(randomTheme.query, false);
-    setActionNotice({ type: 'info', text: `Temă aleatorie activată: "${randomTheme.label}". S-au descărcat 5 imagini noi.` });
+    setActionNotice({ type: 'info', text: `Temă aleatorie activată: "${randomTheme.label}". S-au descărcat 10 imagini noi de pe net și Pinterest 📌.` });
   };
 
   useEffect(() => {
@@ -1761,17 +1762,17 @@ export default function App() {
           setAppliedInBatch(nextApplied);
 
           if (data.nextBatchDownloaded && Array.isArray(data.batchImages) && data.batchImages.length > 0) {
-            const new5 = data.batchImages.slice(0, 5);
-            setSearchResults(new5);
+            const new10 = data.batchImages.slice(0, 10);
+            setSearchResults(new10);
             setAppliedInBatch([]);
             setGalleryPageOffset((prev) => (data.batchNumber ? Math.max(0, data.batchNumber - 1) : prev + 1));
-            setSeenGalleryUrls((prev) => [...prev, ...new5].slice(-150));
+            setSeenGalleryUrls((prev) => [...prev, ...new10].slice(-200));
             setActionNotice({ type: 'success', text: data.message });
-          } else if (autoNextBatchAfter5 && isInCurrentRow && nextApplied.length >= Math.min(5, searchResults.length)) {
-            setActionNotice({ type: 'success', text: 'Lot complet 5/5 aplicat. Se descarcă următoarele 5 imagini...' });
+          } else if (autoNextBatchAfter5 && isInCurrentRow && nextApplied.length >= Math.min(10, searchResults.length)) {
+            setActionNotice({ type: 'success', text: 'Lot complet 10/10 aplicat. Se caută următoarele 10 imagini noi de pe net...' });
             await loadPinterestGallery(activeThemeQuery, true);
           } else {
-            setActionNotice({ type: 'success', text: 'Imaginea de profil a fost actualizată pe WhatsApp.' });
+            setActionNotice({ type: 'success', text: data.message || 'Imaginea de profil a fost actualizată pe WhatsApp.' });
           }
         }
         await fetchStatus();
@@ -2777,33 +2778,45 @@ export default function App() {
                       </button>
                     </form>
 
-                    {/* 5-image grid with 1-click hover select */}
+                    {/* 10-image multi-source web gallery with 1-click hover select */}
                     <div className="space-y-3 pt-1">
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                         <span className="font-mono text-slate-300 tabular-nums">
-                          Lot #{galleryPageOffset + 1} · {appliedInBatch.length}/5 aplicate
+                          Lot #{galleryPageOffset + 1} · {appliedInBatch.length}/{Math.min(10, searchResults.length) || 10} aplicate · 📌 Pinterest &amp; Web
                         </span>
-                        <label className="flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={autoNextBatchAfter5}
-                            onChange={(e) => setAutoNextBatchAfter5(e.target.checked)}
-                            className="accent-emerald-500"
-                          />
-                          <span>Descarcă lot nou automat după 5/5</span>
-                        </label>
+                        <div className="flex flex-wrap items-center gap-3">
+                          <label className="flex items-center gap-1.5 text-[11px] text-emerald-300 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={multiThemeMode}
+                              onChange={(e) => setMultiThemeMode(e.target.checked)}
+                              className="accent-emerald-500"
+                            />
+                            <span>🌐 Mai multe teme (Pin 📌 + Google + Net)</span>
+                          </label>
+                          <label className="flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={autoNextBatchAfter5}
+                              onChange={(e) => setAutoNextBatchAfter5(e.target.checked)}
+                              className="accent-emerald-500"
+                            />
+                            <span>Lot nou automat</span>
+                          </label>
+                        </div>
                       </div>
 
                       {generatingAvatar ? (
                         <div className="py-12 flex flex-col items-center justify-center text-slate-400 text-xs gap-2.5">
                           <RefreshCw className="w-6 h-6 animate-spin text-emerald-400" />
-                          <span>Se descarcă 5 imagini noi...</span>
+                          <span>🔍 Caut 10 poze reale pe Pinterest 📌, Google, DuckDuckGo &amp; toate site-urile...</span>
                         </div>
                       ) : (
                         <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-                          {searchResults.slice(0, 5).map((url, i) => {
+                          {searchResults.slice(0, 10).map((url, i) => {
                             const isAppliedOnWa = appliedInBatch.includes(url);
                             const isSelected = currentAvatarUrl === url;
+                            const detail = imageDetailsMap[url];
                             return (
                               <div
                                 key={`${galleryPageOffset}_${i}`}
@@ -2821,7 +2834,10 @@ export default function App() {
                                     const imgEl = e.target as HTMLImageElement;
                                     if (!imgEl.dataset.proxied && url.startsWith('http')) {
                                       imgEl.dataset.proxied = '1';
-                                      imgEl.src = `/api/images/proxy?url=${encodeURIComponent(url)}`;
+                                      imgEl.src = `/api/images/proxy?url=${encodeURIComponent(url)}&theme=${encodeURIComponent(activeThemeQuery)}`;
+                                    } else if (!imgEl.dataset.createdFallback) {
+                                      imgEl.dataset.createdFallback = '1';
+                                      imgEl.src = `/api/images/generated?theme=${encodeURIComponent(activeThemeQuery)}&variant=${i}`;
                                     } else {
                                       imgEl.src = adminAvatar2027 || LOCAL_FALLBACK_AVATAR_SVG;
                                     }
@@ -2830,9 +2846,14 @@ export default function App() {
                                 <div className="absolute top-1.5 left-1.5 bg-[#05070B]/85 px-1.5 py-0.5 rounded text-[10px] font-mono text-slate-200 tabular-nums">
                                   #{i + 1}
                                 </div>
+                                {detail?.sourceLabel && (
+                                  <div className="absolute bottom-1.5 left-1.5 max-w-[90%] truncate bg-[#05070B]/85 px-1.5 py-0.5 rounded text-[9px] font-mono text-emerald-300">
+                                    {detail.sourceLabel}
+                                  </div>
+                                )}
                                 {isAppliedOnWa && (
-                                  <div className="absolute bottom-1.5 left-1.5 right-1.5 bg-emerald-500 px-1 py-0.5 rounded text-[10px] font-bold text-slate-950 text-center">
-                                    Aplicată
+                                  <div className="absolute top-1.5 right-1.5 bg-emerald-500 px-1.5 py-0.5 rounded text-[9px] font-bold text-slate-950">
+                                    ✓ Aplicată
                                   </div>
                                 )}
                                 {isSelected && (
@@ -2855,7 +2876,7 @@ export default function App() {
                           className="h-9 px-3.5 bg-[#05070B] hover:bg-white/[0.05] text-emerald-400 border border-white/[0.1] text-xs font-semibold rounded-xl flex items-center gap-1.5 cursor-pointer"
                         >
                           <RefreshCw className={`w-3.5 h-3.5 ${generatingAvatar ? 'animate-spin' : ''}`} />
-                          <span>Încarcă Alte 10 Poze Tematice</span>
+                          <span>🔍 Încarcă Alte 10 Poze Noi de pe Net</span>
                         </button>
                       </div>
                     </div>
@@ -4084,8 +4105,8 @@ export default function App() {
 
                     <div className="flex flex-wrap gap-1.5 text-[11px]">
                       {[
+                        'Imaginile de fundal WhatsApp arată o albină și limită gratuită — testează și repară',
                         'WhatsApp nu se conectează sau nu trimite codul',
-                        'Avatarele / pozele nu se reînnoiesc corect',
                         'Verifică baza de date Cloud SQL și cotele AI 429',
                         'Pornește și verifică tunelul public pentru telefon',
                       ].map((sample) => (
@@ -4111,7 +4132,7 @@ export default function App() {
                           }
                         }}
                         rows={5}
-                        placeholder="Scrie aici problema ta completă, erorile văzute sau ce vrei să repare aplicația singură (fără nicio limită de text, Ctrl+Enter pentru rezolvare automată)..."
+                        placeholder="Scrie aici problema ta completă, erorile văzute sau ce vrei să testeze și să repare aplicația singură (fără nicio limită de text, Ctrl+Enter pentru testare & reparare)..."
                         className="w-full min-h-[120px] p-3.5 bg-[#0B0E14] border border-white/[0.12] rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500/60 resize-y leading-relaxed"
                       />
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -4123,7 +4144,7 @@ export default function App() {
                           disabled={solvingProblem || !problemInput.trim()}
                           className="h-10 px-5 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-xs rounded-xl cursor-pointer shrink-0"
                         >
-                          {solvingProblem ? '⏳ Toți AI repară acum...' : '🤖 Rezolvă Singur cu Toți AI'}
+                          {solvingProblem ? '🧪 Se testează & se repară acum...' : '🤖 Testează & Repară Singur cu Toți AI'}
                         </button>
                       </div>
                     </form>

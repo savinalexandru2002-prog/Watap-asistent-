@@ -345,6 +345,10 @@ export async function callGitHubModelsApi(
   preferredModel: string = 'gpt-4o'
 ): Promise<string | null> {
   const ghToken = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || process.env.GITHUB_PAT || '';
+  if (!ghToken) {
+    // No GITHUB_TOKEN configured: skip 12 guaranteed-401 endpoints and go straight to Open-Weight failover
+    return await callOpenSourcePollinations(prompt, systemInstruction);
+  }
   const endpoints = [
     'https://models.inference.ai.azure.com/chat/completions',
     'https://models.github.ai/inference/chat/completions',
@@ -356,11 +360,11 @@ export async function callGitHubModelsApi(
       try {
         const text = await callOpenAICompatible(
           endpoint,
-          ghToken || undefined,
+          ghToken,
           m,
           prompt,
           systemInstruction,
-          ghToken ? { Authorization: `Bearer ${ghToken}` } : undefined
+          { Authorization: `Bearer ${ghToken}` }
         );
         if (text) return text;
       } catch {
@@ -870,7 +874,7 @@ export async function runSingleAiReply(params: {
     const res = await Promise.race([
       callGeminiSafe(
         params.ai,
-        ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-1.5-flash'],
+        ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-1.5-flash', 'gemini-3.5-flash-lite'],
         params.unavailableIds,
         params.prompt,
         params.systemInstruction
