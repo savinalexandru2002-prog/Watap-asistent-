@@ -990,9 +990,19 @@ export default function App() {
     if (inFlightRequestsRef.current.has('ai_settings')) return;
     inFlightRequestsRef.current.add('ai_settings');
     try {
-      const result = await fetchJsonSafe<AISettings>('/api/ai/settings');
+      const result = await fetchJsonSafe<any>('/api/ai/settings');
       if (result.ok && result.data) {
-        setAiSettings(result.data);
+        const raw = result.data.settings || result.data;
+        setAiSettings((prev) => ({
+          ...prev,
+          ...raw,
+          autoAvatarIntervalMinutes:
+            raw.autoAvatarIntervalMinutes || raw.autoAvatarInterval || prev.autoAvatarIntervalMinutes || 5,
+          autoAvatarQuery: raw.autoAvatarQuery || prev.autoAvatarQuery || 'peisaj natura',
+          systemInstruction: raw.systemInstruction || prev.systemInstruction || '',
+          mode: raw.mode || prev.mode || 'world_council',
+          autoUpdateEnabled: raw.autoUpdateEnabled ?? prev.autoUpdateEnabled ?? true,
+        }));
       }
     } finally {
       inFlightRequestsRef.current.delete('ai_settings');
@@ -2720,7 +2730,7 @@ export default function App() {
                           <input
                             type="number"
                             min="1"
-                            value={aiSettings.autoAvatarIntervalMinutes}
+                            value={aiSettings.autoAvatarIntervalMinutes ?? 5}
                             onChange={(e) =>
                               setAiSettings((prev) => ({
                                 ...prev,
@@ -2735,7 +2745,7 @@ export default function App() {
                               type="button"
                               onClick={() => setAiSettings((prev) => ({ ...prev, autoAvatarIntervalMinutes: mins }))}
                               className={`px-2.5 h-9 rounded-lg text-xs font-mono cursor-pointer ${
-                                aiSettings.autoAvatarIntervalMinutes === mins
+                                (aiSettings.autoAvatarIntervalMinutes ?? 5) === mins
                                   ? 'bg-emerald-500 text-slate-950 font-bold'
                                   : 'bg-[#05070B] text-slate-400 border border-white/[0.08]'
                               }`}
@@ -2750,7 +2760,7 @@ export default function App() {
                         <label className="text-[11px] font-mono text-slate-400">Temă rotire automată</label>
                         <input
                           type="text"
-                          value={aiSettings.autoAvatarQuery}
+                          value={aiSettings.autoAvatarQuery ?? ''}
                           onChange={(e) => setAiSettings((prev) => ({ ...prev, autoAvatarQuery: e.target.value }))}
                           className="w-full h-9 px-3 bg-[#05070B] border border-white/[0.1] rounded-lg text-xs text-white"
                         />
@@ -2959,7 +2969,7 @@ export default function App() {
                         <span className="text-slate-500 font-mono">System Prompt</span>
                       </div>
                       <textarea
-                        value={aiSettings.systemInstruction}
+                        value={aiSettings.systemInstruction ?? ''}
                         onChange={(e) => setAiSettings((prev) => ({ ...prev, systemInstruction: e.target.value }))}
                         rows={4}
                         className="w-full p-3.5 bg-[#05070B] border border-white/[0.08] rounded-xl text-xs text-white focus:outline-none focus:border-emerald-500/60"
