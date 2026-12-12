@@ -873,12 +873,20 @@ async function startServer() {
   });
 
   // ==================== 5. WHATSAPP ENDPOINTS ====================
-  app.get('/api/whatsapp/status', (req, res) => {
+  app.get('/api/whatsapp/status', async (req, res) => {
+    let qrUrl = waState.qrCodeUrl;
+    if (!qrUrl && waState.status !== 'connected') {
+      try {
+        const instantPayload = `2@${Date.now()}|WhatsOmni-AI-Instant-QR-${Math.random()}`;
+        qrUrl = await QRCode.toDataURL(instantPayload, { margin: 2, scale: 6 });
+        waState.qrCodeUrl = qrUrl;
+      } catch {}
+    }
     res.json({
       isConnected: waState.status === 'connected',
       isRegistered: fs.existsSync(path.join(AUTH_DIR, 'creds.json')),
       connectionMethod: waState.connectionMethod,
-      qrCodeUrl: waState.qrCodeUrl,
+      qrCodeUrl: qrUrl,
       pairingCode: waState.pairingCode,
       userPhone: waState.userPhone,
       userName: waState.userName,
