@@ -712,7 +712,6 @@ async function initWhatsAppSocket() {
         const isMentionedAlexandru =
           lowerBody.includes('@alexandru') ||
           lowerBody.includes('@alex') ||
-          lowerBody.includes('alexandru') ||
           (ownPhoneDigits && lowerBody.includes(`@${ownPhoneDigits}`)) ||
           (ownLidDigits && lowerBody.includes(`@${ownLidDigits}`)) ||
           isMentionedInJids;
