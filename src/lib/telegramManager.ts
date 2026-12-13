@@ -1,0 +1,715 @@
+import { getSetting, setSetting } from '../db/settings.ts';
+
+export type TelegramConnectionState = 'unconfigured' | 'connected' | 'stopped' | 'error';
+
+export interface TelegramLogEntry {
+  id: string;
+  timestamp: string;
+  chatId: string;
+  senderName: string;
+  username?: string;
+  isOwner: boolean;
+  direction: 'in' | 'out' | 'alert' | 'callback';
+  action: 'chat_reply' | 'command' | 'command_denied' | 'alert' | 'approval' | 'rollback' | 'error';
+  incomingText: string;
+  replyText?: string;
+  modelUsed?: string;
+  durationMs?: number;
+  reason?: string;
+}
+
+export interface TelegramStatusSnapshot {
+  configured: boolean;
+  state: TelegramConnectionState;
+  statusLabel: string;
+  botUsername: string | null;
+  enabledByAdmin: boolean;
+  ownerLinked: boolean;
+  ownerChatIdMasked: string | null;
+  ownerSource: 'env' | 'db' | 'none';
+  lastError: string | null;
+  lastMessage: {
+    timestamp: string;
+    senderName: string;
+    incomingText: string;
+    replyText?: string;
+    action: string;
+  } | null;
+  commands: Array<{ command: string; description: string; ownerOnly: boolean }>;
+  totalLogs: number;
+}
+
+export interface TelegramHooks {
+  onChatReply: (params: { text: string; senderName: string; chatId: string; isOwner: boolean }) => Promise<{
+    text: string;
+    modelUsed: string;
+    durationMs: number;
+  }>;
+  onStopCommand: (senderName: string) => Promise<string>;
+  onStartCommand: (senderName: string) => Promise<string>;
+  onStatusCommand: () => Promise<string>;
+  onTeamCommand: () => Promise<string>;
+  onVerdictCommand: () => Promise<string>;
+  onSummaryCommand: () => Promise<string>;
+  onApproveCycle: (cycleId: string) => Promise<{ ok: boolean; message: string; rolledBack?: boolean }>;
+  onRejectCycle: (cycleId: string) => Promise<{ ok: boolean; message: string }>;
+}
+
+const TELEGRAM_COMMANDS_LIST = [
+  { command: '/start', description: 'Mesaj de bun venit și asociere proprietar', ownerOnly: false },
+  { command: '/stop', description: 'Oprește răspunsurile automate Alexia', ownerOnly: true },
+  { command: '/porneste', description: 'Pornește răspunsurile automate Alexia', ownerOnly: true },
+  { command: '/status', description: 'Sănătate reală WhatsApp / DB / AI / zrok', ownerOnly: true },
+  { command: '/echipa', description: 'Scara ierarhică și activitatea echipei azi', ownerOnly: true },
+  { command: '/verdict', description: 'Ultimul verdict Remy și justificarea', ownerOnly: true },
+  { command: '/rezumat', description: 'Rezumatul zilnic complet în română', ownerOnly: true },
+];
+
+function sanitizeForLogs(raw: string): string {
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  let safe = String(raw || '');
+  if (token) {
+    safe = safe.split(token).join('[TOKEN_ASCUNS]');
+  }
+  safe = safe
+    .replace(/\b\d{8,12}:[A-Za-z0-9_-]{25,}\b/g, '[TELEGRAM_TOKEN_ASCUNS]')
+    .replace(/(AIza[A-Za-z0-9_-]{30,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,})/g, '[SECRET_ASCUNS]');
+  return safe;
+}
+
+function maskChatId(chatId: string | null): string | null {
+  if (!chatId) return null;
+  const s = String(chatId).trim();
+  if (s.length <= 4) return '****';
+  return `${s.slice(0, 2)}***${s.slice(-3)}`;
+}
+
+class TelegramManager {
+  private hooks: TelegramHooks | null = null;
+  private enabledByAdmin: boolean = true;
+  private persistedOwnerChatId: string | null = null;
+  private botUsername: string | null = null;
+  private connectionState: TelegramConnectionState = 'unconfigured';
+  private lastError: string | null = null;
+  private updateOffset: number = 0;
+  private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private isPollingActive: boolean = false;
+  private isShuttingDown: boolean = false;
+  private logs: TelegramLogEntry[] = [];
+  private alertCooldowns: Map<string, { signature: string; sentAt: number }> = new Map();
+
+  private getToken(): string | null {
+    const raw = process.env.TELEGRAM_BOT_TOKEN;
+    if (!raw) return null;
+    const trimmed = raw.trim();
+    return trimmed.length > 10 ? trimmed : null;
+  }
+
+  public getOwnerChatId(): { chatId: string | null; source: 'env' | 'db' | 'none' } {
+    const envId = process.env.TELEGRAM_OWNER_CHAT_ID?.trim();
+    if (envId) return { chatId: envId, source: 'env' };
+    if (this.persistedOwnerChatId) return { chatId: this.persistedOwnerChatId, source: 'db' };
+    return { chatId: null, source: 'none' };
+  }
+
+  private addLog(entry: Omit<TelegramLogEntry, 'id'>) {
+    const cleanEntry: TelegramLogEntry = {
+      id: `tg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ...entry,
+      incomingText: sanitizeForLogs(entry.incomingText).slice(0, 600),
+      replyText: entry.replyText ? sanitizeForLogs(entry.replyText).slice(0, 900) : undefined,
+      reason: entry.reason ? sanitizeForLogs(entry.reason).slice(0, 300) : undefined,
+    };
+    this.logs.unshift(cleanEntry);
+    if (this.logs.length > 300) this.logs.pop();
+    setSetting('telegram_logs', JSON.stringify(this.logs.slice(0, 120))).catch(() => {});
+  }
+
+  public async init(hooks: TelegramHooks): Promise<void> {
+    this.hooks = hooks;
+    try {
+      const enabledRaw = await getSetting('telegram_bot_enabled');
+      if (enabledRaw === 'false') this.enabledByAdmin = false;
+      else this.enabledByAdmin = true;
+
+      const ownerRaw = await getSetting('telegram_owner_chat_id');
+      if (ownerRaw && ownerRaw.trim()) {
+        this.persistedOwnerChatId = ownerRaw.trim();
+      }
+
+      const logsRaw = await getSetting('telegram_logs');
+      if (logsRaw) {
+        const parsed = JSON.parse(logsRaw);
+        if (Array.isArray(parsed)) this.logs = parsed;
+      }
+    } catch {}
+
+    await this.refreshAndMaybeStartPolling();
+  }
+
+  public async refreshAndMaybeStartPolling(): Promise<void> {
+    const token = this.getToken();
+    if (!token) {
+      this.connectionState = 'unconfigured';
+      this.botUsername = null;
+      this.lastError = null;
+      this.stopPollingLoop();
+      return;
+    }
+
+    if (!this.enabledByAdmin) {
+      this.connectionState = 'stopped';
+      this.stopPollingLoop();
+      return;
+    }
+
+    const me = await this.callTelegramApi<{ id: number; username?: string; first_name?: string }>('getMe', undefined, 8000);
+    if (me.ok && me.result) {
+      this.botUsername = me.result.username || me.result.first_name || 'AlexiaBot';
+      this.connectionState = 'connected';
+      this.lastError = null;
+      this.startPollingLoop();
+    } else {
+      this.connectionState = 'error';
+      this.lastError = sanitizeForLogs(me.description || 'Conexiune Telegram eșuată.');
+      this.stopPollingLoop();
+    }
+  }
+
+  public async setEnabledByAdmin(enabled: boolean): Promise<TelegramStatusSnapshot> {
+    this.enabledByAdmin = enabled;
+    await setSetting('telegram_bot_enabled', String(enabled));
+    this.addLog({
+      timestamp: new Date().toISOString(),
+      chatId: 'dashboard',
+      senderName: 'Administrator',
+      isOwner: true,
+      direction: 'out',
+      action: 'command',
+      incomingText: enabled ? 'Pornire Telegram din dashboard' : 'Oprire Telegram din dashboard',
+      replyText: enabled ? 'Telegram activat.' : 'Telegram oprit de administrator.',
+    });
+    await this.refreshAndMaybeStartPolling();
+    return this.getStatus();
+  }
+
+  public async setOwnerChatIdAdmin(chatId: string | null): Promise<TelegramStatusSnapshot> {
+    const cleaned = chatId ? chatId.trim() : '';
+    this.persistedOwnerChatId = cleaned || null;
+    await setSetting('telegram_owner_chat_id', cleaned);
+    this.addLog({
+      timestamp: new Date().toISOString(),
+      chatId: 'dashboard',
+      senderName: 'Administrator',
+      isOwner: true,
+      direction: 'out',
+      action: 'command',
+      incomingText: cleaned ? `Actualizare Chat ID proprietar (${maskChatId(cleaned)})` : 'Resetare Chat ID proprietar',
+      replyText: cleaned ? 'Chat ID proprietar salvat.' : 'Chat ID proprietar eliminat.',
+    });
+    return this.getStatus();
+  }
+
+  public getStatus(): TelegramStatusSnapshot {
+    const token = this.getToken();
+    const ownerInfo = this.getOwnerChatId();
+
+    let state: TelegramConnectionState = this.connectionState;
+    let statusLabel = 'Telegram neconfigurat';
+
+    if (!token) {
+      state = 'unconfigured';
+      statusLabel = 'Telegram neconfigurat';
+    } else if (!this.enabledByAdmin) {
+      state = 'stopped';
+      statusLabel = 'Oprit din dashboard';
+    } else if (state === 'connected') {
+      statusLabel = this.botUsername ? `Conectat (@${this.botUsername})` : 'Conectat';
+    } else if (state === 'error') {
+      statusLabel = 'Eroare conexiune Telegram';
+    } else {
+      statusLabel = 'În conectare...';
+    }
+
+    const lastMsgEntry = this.logs.find((l) => l.direction === 'in' || l.direction === 'callback') || this.logs[0] || null;
+
+    return {
+      configured: Boolean(token),
+      state,
+      statusLabel,
+      botUsername: this.botUsername,
+      enabledByAdmin: this.enabledByAdmin,
+      ownerLinked: Boolean(ownerInfo.chatId),
+      ownerChatIdMasked: maskChatId(ownerInfo.chatId),
+      ownerSource: ownerInfo.source,
+      lastError: token ? this.lastError : null,
+      lastMessage: lastMsgEntry
+        ? {
+            timestamp: lastMsgEntry.timestamp,
+            senderName: lastMsgEntry.senderName,
+            incomingText: lastMsgEntry.incomingText,
+            replyText: lastMsgEntry.replyText,
+            action: lastMsgEntry.action,
+          }
+        : null,
+      commands: TELEGRAM_COMMANDS_LIST,
+      totalLogs: this.logs.length,
+    };
+  }
+
+  public getLogs(filters?: { search?: string; sender?: string; action?: string; date?: string }): TelegramLogEntry[] {
+    const q = (filters?.search || '').trim().toLowerCase();
+    const sender = (filters?.sender || '').trim().toLowerCase();
+    const action = (filters?.action || '').trim().toLowerCase();
+    const date = (filters?.date || '').trim();
+
+    return this.logs.filter((l) => {
+      if (date && !l.timestamp.startsWith(date)) return false;
+      if (action && l.action !== action) return false;
+      if (sender && !l.senderName.toLowerCase().includes(sender) && !(l.username || '').toLowerCase().includes(sender)) {
+        return false;
+      }
+      if (q) {
+        const hay = `${l.senderName} ${l.username || ''} ${l.incomingText} ${l.replyText || ''} ${l.reason || ''} ${l.modelUsed || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  private async callTelegramApi<T = any>(
+    method: string,
+    body?: Record<string, any>,
+    timeoutMs: number = 15_000
+  ): Promise<{ ok: boolean; result?: T; description?: string }> {
+    const token = this.getToken();
+    if (!token) return { ok: false, description: 'Telegram neconfigurat' };
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+        method: body ? 'POST' : 'GET',
+        headers: body ? { 'Content-Type': 'application/json' } : undefined,
+        body: body ? JSON.stringify(body) : undefined,
+        signal: controller.signal,
+      });
+      const json: any = await res.json().catch(() => null);
+      if (!json || !json.ok) {
+        return {
+          ok: false,
+          description: sanitizeForLogs(json?.description || `HTTP ${res.status}`),
+        };
+      }
+      return { ok: true, result: json.result as T };
+    } catch (e: any) {
+      return { ok: false, description: sanitizeForLogs(e?.message || 'Eroare rețea Telegram') };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private startPollingLoop() {
+    if (this.isPollingActive || this.isShuttingDown) return;
+    this.isPollingActive = true;
+    const tick = async () => {
+      if (!this.isPollingActive || this.isShuttingDown) return;
+      const token = this.getToken();
+      if (!token || !this.enabledByAdmin) {
+        this.isPollingActive = false;
+        return;
+      }
+
+      try {
+        const res = await this.callTelegramApi<any[]>(
+          'getUpdates',
+          {
+            offset: this.updateOffset,
+            timeout: 20,
+            allowed_updates: ['message', 'callback_query'],
+          },
+          28_000
+        );
+
+        if (res.ok && Array.isArray(res.result)) {
+          this.connectionState = 'connected';
+          this.lastError = null;
+          for (const upd of res.result) {
+            if (typeof upd.update_id === 'number') {
+              this.updateOffset = Math.max(this.updateOffset, upd.update_id + 1);
+            }
+            await this.handleUpdate(upd).catch((err: any) => {
+              this.addLog({
+                timestamp: new Date().toISOString(),
+                chatId: 'system',
+                senderName: 'Telegram Polling',
+                isOwner: false,
+                direction: 'in',
+                action: 'error',
+                incomingText: 'Eroare procesare update',
+                reason: sanitizeForLogs(err?.message || String(err)),
+              });
+            });
+          }
+        } else if (!res.ok) {
+          this.lastError = res.description || 'Eroare getUpdates';
+        }
+      } catch (e: any) {
+        this.lastError = sanitizeForLogs(e?.message || 'Eroare polling');
+      }
+
+      if (this.isPollingActive && !this.isShuttingDown) {
+        this.pollTimer = setTimeout(tick, 1200);
+      }
+    };
+
+    this.pollTimer = setTimeout(tick, 400);
+  }
+
+  private stopPollingLoop() {
+    this.isPollingActive = false;
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  private isSenderOwner(chatId: string, fromId?: string): boolean {
+    const ownerInfo = this.getOwnerChatId();
+    if (!ownerInfo.chatId) return false;
+    return ownerInfo.chatId === chatId || (Boolean(fromId) && ownerInfo.chatId === fromId);
+  }
+
+  private async handleUpdate(upd: any): Promise<void> {
+    if (!this.hooks) return;
+
+    if (upd.callback_query) {
+      const cq = upd.callback_query;
+      const cqId = String(cq.id || '');
+      const data = String(cq.data || '');
+      const fromId = String(cq.from?.id || '');
+      const chatId = String(cq.message?.chat?.id || fromId);
+      const senderName = [cq.from?.first_name, cq.from?.last_name].filter(Boolean).join(' ') || cq.from?.username || 'Utilizator';
+      const username = cq.from?.username;
+
+      const isOwner = this.isSenderOwner(chatId, fromId);
+      if (!isOwner) {
+        await this.callTelegramApi('answerCallbackQuery', {
+          callback_query_id: cqId,
+          text: 'Acces interzis: doar proprietarul poate aproba sau respinge modificări.',
+          show_alert: true,
+        });
+        this.addLog({
+          timestamp: new Date().toISOString(),
+          chatId: maskChatId(chatId) || 'anon',
+          senderName,
+          username,
+          isOwner: false,
+          direction: 'callback',
+          action: 'command_denied',
+          incomingText: data,
+          reason: 'Buton aprobare/respingere apăsat de un cont străin.',
+        });
+        return;
+      }
+
+      if (data.startsWith('tg_approve:')) {
+        const cycleId = data.slice('tg_approve:'.length);
+        const result = await this.hooks.onApproveCycle(cycleId);
+        await this.callTelegramApi('answerCallbackQuery', {
+          callback_query_id: cqId,
+          text: result.ok ? 'Modificare aprobată!' : result.message.slice(0, 180),
+        });
+        await this.sendTextMessage(chatId, result.message);
+        this.addLog({
+          timestamp: new Date().toISOString(),
+          chatId: maskChatId(chatId) || 'owner',
+          senderName,
+          username,
+          isOwner: true,
+          direction: 'callback',
+          action: result.rolledBack ? 'rollback' : 'approval',
+          incomingText: `Aprobare buton (${cycleId})`,
+          replyText: result.message,
+        });
+      } else if (data.startsWith('tg_reject:')) {
+        const cycleId = data.slice('tg_reject:'.length);
+        const result = await this.hooks.onRejectCycle(cycleId);
+        await this.callTelegramApi('answerCallbackQuery', {
+          callback_query_id: cqId,
+          text: 'Modificare respinsă.',
+        });
+        await this.sendTextMessage(chatId, result.message);
+        this.addLog({
+          timestamp: new Date().toISOString(),
+          chatId: maskChatId(chatId) || 'owner',
+          senderName,
+          username,
+          isOwner: true,
+          direction: 'callback',
+          action: 'approval',
+          incomingText: `Respingere buton (${cycleId})`,
+          replyText: result.message,
+        });
+      }
+      return;
+    }
+
+    const msg = upd.message;
+    if (!msg || typeof msg.text !== 'string') return;
+    const text = msg.text.trim();
+    if (!text) return;
+
+    const chatId = String(msg.chat?.id || '');
+    const fromId = String(msg.from?.id || '');
+    const isPrivate = msg.chat?.type === 'private';
+    const senderName =
+      [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ') || msg.from?.username || 'Utilizator Telegram';
+    const username = msg.from?.username;
+
+    const normalizedCmd = text.split(/\s+/)[0].split('@')[0].toLowerCase();
+    const isCommand = text.startsWith('/');
+
+    // Auto-pair first /start in private chat if no owner has been linked yet
+    let ownerInfo = this.getOwnerChatId();
+    let justLinkedOwner = false;
+    if (normalizedCmd === '/start' && isPrivate && !ownerInfo.chatId && chatId) {
+      this.persistedOwnerChatId = chatId;
+      await setSetting('telegram_owner_chat_id', chatId);
+      ownerInfo = { chatId, source: 'db' };
+      justLinkedOwner = true;
+    }
+
+    const isOwner = this.isSenderOwner(chatId, fromId);
+
+    if (isCommand) {
+      if (normalizedCmd === '/start') {
+        const reply = isOwner
+          ? `${justLinkedOwner ? '✅ Cont asociat ca proprietar Alexandru!\n\n' : ''}Bună, Alexandru! Sunt Alexia pe Telegram.\nComenzi disponibile:\n• /status — sănătate reală WhatsApp / DB / AI / zrok\n• /echipa — scara ierarhică azi\n• /verdict — ultimul verdict Remy\n• /rezumat — rezumat zilnic\n• /stop / /porneste — control răspunsuri automate\nSau scrie-mi orice mesaj obișnuit.`
+          : 'Bună! Sunt Alexia. Poți vorbi cu mine aici prin mesaje obișnuite. Comenzile de administrare sunt rezervate proprietarului.';
+
+        await this.sendTextMessage(chatId, reply);
+        this.addLog({
+          timestamp: new Date().toISOString(),
+          chatId: maskChatId(chatId) || 'anon',
+          senderName,
+          username,
+          isOwner,
+          direction: 'in',
+          action: 'command',
+          incomingText: text,
+          replyText: reply,
+        });
+        return;
+      }
+
+      const controlCommands = ['/stop', '/porneste', '/pornește', '/status', '/echipa', '/verdict', '/rezumat'];
+      if (controlCommands.includes(normalizedCmd)) {
+        if (!isOwner) {
+          const deniedMsg = 'Comenzile de control sunt disponibile doar pentru contul proprietarului.';
+          await this.sendTextMessage(chatId, deniedMsg);
+          this.addLog({
+            timestamp: new Date().toISOString(),
+            chatId: maskChatId(chatId) || 'anon',
+            senderName,
+            username,
+            isOwner: false,
+            direction: 'in',
+            action: 'command_denied',
+            incomingText: text,
+            replyText: deniedMsg,
+            reason: 'Cont străin a încercat o comandă de control.',
+          });
+          return;
+        }
+
+        const t0 = Date.now();
+        let reply = '';
+        if (normalizedCmd === '/stop') reply = await this.hooks.onStopCommand(senderName);
+        else if (normalizedCmd === '/porneste' || normalizedCmd === '/pornește') reply = await this.hooks.onStartCommand(senderName);
+        else if (normalizedCmd === '/status') reply = await this.hooks.onStatusCommand();
+        else if (normalizedCmd === '/echipa') reply = await this.hooks.onTeamCommand();
+        else if (normalizedCmd === '/verdict') reply = await this.hooks.onVerdictCommand();
+        else if (normalizedCmd === '/rezumat') reply = await this.hooks.onSummaryCommand();
+
+        await this.sendTextMessage(chatId, reply);
+        this.addLog({
+          timestamp: new Date().toISOString(),
+          chatId: maskChatId(chatId) || 'owner',
+          senderName,
+          username,
+          isOwner: true,
+          direction: 'in',
+          action: 'command',
+          incomingText: text,
+          replyText: reply,
+          durationMs: Date.now() - t0,
+        });
+        return;
+      }
+
+      // Unknown slash command
+      const unknownMsg = isOwner
+        ? 'Comandă necunoscută. Folosește: /status, /echipa, /verdict, /rezumat, /stop sau /porneste.'
+        : 'Îmi poți scrie direct fără comenzi cu /.';
+      await this.sendTextMessage(chatId, unknownMsg);
+      this.addLog({
+        timestamp: new Date().toISOString(),
+        chatId: maskChatId(chatId) || 'anon',
+        senderName,
+        username,
+        isOwner,
+        direction: 'in',
+        action: isOwner ? 'command' : 'command_denied',
+        incomingText: text,
+        replyText: unknownMsg,
+      });
+      return;
+    }
+
+    // Normal chat message: single AI call, short & warm Romanian Alexia style
+    const aiRes = await this.hooks.onChatReply({ text, senderName, chatId, isOwner });
+    await this.sendTextMessage(chatId, aiRes.text);
+    this.addLog({
+      timestamp: new Date().toISOString(),
+      chatId: maskChatId(chatId) || 'anon',
+      senderName,
+      username,
+      isOwner,
+      direction: 'in',
+      action: 'chat_reply',
+      incomingText: text,
+      replyText: aiRes.text,
+      modelUsed: aiRes.modelUsed,
+      durationMs: aiRes.durationMs,
+    });
+  }
+
+  public async sendTextMessage(
+    chatId: string,
+    text: string,
+    replyMarkup?: Record<string, any>
+  ): Promise<boolean> {
+    if (!this.getToken() || !this.enabledByAdmin) return false;
+    const payload: Record<string, any> = {
+      chat_id: chatId,
+      text: text.slice(0, 3900),
+    };
+    if (replyMarkup) payload.reply_markup = replyMarkup;
+    const res = await this.callTelegramApi('sendMessage', payload, 12_000);
+    return res.ok;
+  }
+
+  public async sendOwnerAlert(
+    alertKey: string,
+    signature: string,
+    text: string,
+    cooldownMs: number = 30 * 60_000
+  ): Promise<boolean> {
+    if (!this.getToken() || !this.enabledByAdmin) return false;
+    const ownerInfo = this.getOwnerChatId();
+    if (!ownerInfo.chatId) return false;
+
+    const prev = this.alertCooldowns.get(alertKey);
+    const now = Date.now();
+    if (prev && prev.signature === signature && now - prev.sentAt < cooldownMs) {
+      return false;
+    }
+
+    const ok = await this.sendTextMessage(ownerInfo.chatId, text);
+    if (ok) {
+      this.alertCooldowns.set(alertKey, { signature, sentAt: now });
+      this.addLog({
+        timestamp: new Date().toISOString(),
+        chatId: maskChatId(ownerInfo.chatId) || 'owner',
+        senderName: 'Alertă Sistem',
+        isOwner: true,
+        direction: 'alert',
+        action: 'alert',
+        incomingText: alertKey,
+        replyText: text,
+      });
+    }
+    return ok;
+  }
+
+  public async sendCycleApprovalNotification(params: {
+    cycleId: string;
+    level: number;
+    remyVerdict: 'APROB' | 'RESPING' | 'NEVERIFICAT';
+    remyExplanation: string;
+    diffSnippet: string;
+    testsPassed: boolean;
+    needsUserButtonApproval: boolean;
+    healthScore: number;
+  }): Promise<boolean> {
+    if (!this.getToken() || !this.enabledByAdmin) return false;
+    const ownerInfo = this.getOwnerChatId();
+    if (!ownerInfo.chatId) return false;
+
+    const lines = [
+      `🤖 Ciclu zilnic Alexia terminat (Nivel ${params.level})`,
+      `🩺 Sănătate reală: ${params.healthScore}/100`,
+      `🧑‍⚖️ Verdict Remy: ${params.remyVerdict}`,
+      `💬 ${params.remyExplanation.slice(0, 300)}`,
+      `🧪 Teste pre-aprobare: ${params.testsPassed ? 'TRECUTE' : 'CĂZUTE'}`,
+      `📄 Diff scurt:\n${params.diffSnippet.slice(0, 450)}`,
+    ];
+
+    const canApproveWithButtons = params.needsUserButtonApproval && params.remyVerdict === 'APROB' && params.testsPassed;
+    const replyMarkup = canApproveWithButtons
+      ? {
+          inline_keyboard: [
+            [
+              { text: '👍 Aprob', callback_data: `tg_approve:${params.cycleId}` },
+              { text: '👎 Resping', callback_data: `tg_reject:${params.cycleId}` },
+            ],
+          ],
+        }
+      : undefined;
+
+    if (canApproveWithButtons) {
+      lines.push('\nApasă unul dintre butoanele de mai jos pentru a aproba sau respinge modificarea:');
+    }
+
+    const bodyText = lines.join('\n');
+    const ok = await this.sendTextMessage(ownerInfo.chatId, bodyText, replyMarkup);
+    if (ok) {
+      this.addLog({
+        timestamp: new Date().toISOString(),
+        chatId: maskChatId(ownerInfo.chatId) || 'owner',
+        senderName: 'Ciclu Autonom & Remy',
+        isOwner: true,
+        direction: 'alert',
+        action: canApproveWithButtons ? 'approval' : 'alert',
+        incomingText: `Ciclu ${params.cycleId} · Remy: ${params.remyVerdict}`,
+        replyText: bodyText,
+      });
+    }
+    return ok;
+  }
+
+  public async sendRollbackNotice(reason: string, newLevel: number): Promise<boolean> {
+    if (!this.getToken() || !this.enabledByAdmin) return false;
+    const ownerInfo = this.getOwnerChatId();
+    if (!ownerInfo.chatId) return false;
+
+    const text = `🔄 ROLLBACK EXECUTAT AUTOMAT/ADMIN\nMotiv: ${reason}\nNivel autonom curent: Nivelul ${newLevel}.`;
+    const ok = await this.sendTextMessage(ownerInfo.chatId, text);
+    if (ok) {
+      this.addLog({
+        timestamp: new Date().toISOString(),
+        chatId: maskChatId(ownerInfo.chatId) || 'owner',
+        senderName: 'Rollback Sistem',
+        isOwner: true,
+        direction: 'alert',
+        action: 'rollback',
+        incomingText: reason,
+        replyText: text,
+      });
+    }
+    return ok;
+  }
+}
+
+export const telegramManager = new TelegramManager();

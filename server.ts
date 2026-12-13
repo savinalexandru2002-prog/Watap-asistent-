@@ -52,6 +52,7 @@ import {
   buildGeneratedImageEndpointUrl,
 } from './src/lib/webImageEngine.ts';
 import { requireAdmin } from './src/middleware/auth.ts';
+import { telegramManager } from './src/lib/telegramManager.ts';
 
 dotenv.config();
 
@@ -2056,7 +2057,259 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
   setSetting('autonomous_cycles_history', JSON.stringify(autonomousCyclesHistory)).catch(() => {});
 
   addWaLog(`🤖 Ciclul zilnic al echipei AI (inclusiv Remy: ${remyVerdictType}) a rulat: Status ${approvalStatus}, Sănătate ${health.score}%.`);
+
+  telegramManager
+    .sendCycleApprovalNotification({
+      cycleId: cycle.id,
+      level: cycle.level,
+      remyVerdict: cycle.remyVerdict.verdict,
+      remyExplanation: cycle.remyVerdict.explanation,
+      diffSnippet: cycle.teamProposal.diffSnippet,
+      testsPassed: cycle.testsPassed,
+      needsUserButtonApproval: approvalStatus === 'pending_user_approval',
+      healthScore: health.score,
+    })
+    .catch(() => {});
+
   return cycle;
+}
+
+async function approveAutonomousProposalShared(
+  cycleId?: string
+): Promise<{ ok: boolean; error?: string; message?: string; cycle?: AutonomousDailyCycle; rolledBack?: boolean }> {
+  const targetCycle =
+    (cycleId && autonomousCyclesHistory.find((c) => c.id === cycleId)) || latestAutonomousCycle;
+
+  if (!targetCycle) {
+    return { ok: false, error: 'Nu există niciun ciclu recent de aprobat.' };
+  }
+  if (targetCycle.remyVerdict.verdict !== 'APROB') {
+    return {
+      ok: false,
+      error: `Remy a dat verdictul ${targetCycle.remyVerdict.verdict}: modificarea nu poate fi aprobată.`,
+    };
+  }
+  if (!targetCycle.testsPassed) {
+    const rb = await rollbackAutonomousProposalShared(
+      'Testele automate pre-aprobare nu au trecut; rollback automat declanșat.',
+      targetCycle.id
+    );
+    return {
+      ok: false,
+      rolledBack: true,
+      error: rb.message || 'Testele au căzut — rollback executat automat.',
+      cycle: rb.cycle || targetCycle,
+    };
+  }
+
+  // Backup automat înainte de aplicarea modificării aprobate
+  const preBackup = await createBackupSnapshotObject().catch(() => null);
+  if (preBackup) {
+    await setSetting('daily_auto_backup', JSON.stringify(preBackup)).catch(() => {});
+  }
+
+  targetCycle.applied = true;
+  targetCycle.approvalStatus = 'user_approved';
+  targetCycle.appliedAt = new Date().toISOString();
+  latestAutonomousCycle = targetCycle;
+  await setSetting('autonomous_daily_cycle', JSON.stringify(targetCycle));
+  await setSetting('autonomous_cycles_history', JSON.stringify(autonomousCyclesHistory));
+
+  // Verificare post-aplicare: dacă sănătatea sau verificarea de siguranță detectează o problemă gravă, rollback automat
+  const postHealth = await getHonestSystemHealth().catch(() => null);
+  const integrityOk = Boolean(
+    targetCycle.preApprovalTests?.syntaxSafe !== false &&
+      targetCycle.preApprovalTests?.noSecretsExposed !== false &&
+      targetCycle.preApprovalTests?.noBannedPaths !== false &&
+      postHealth
+  );
+
+  if (!integrityOk) {
+    const rb = await rollbackAutonomousProposalShared(
+      'Verificarea de siguranță post-aplicare a eșuat; rollback automat efectuat.',
+      targetCycle.id
+    );
+    return {
+      ok: false,
+      rolledBack: true,
+      error: rb.message || 'Verificarea post-aplicare a căzut — rollback executat automat.',
+      cycle: rb.cycle || targetCycle,
+    };
+  }
+
+  const msg = `✅ Modificarea de Nivel ${targetCycle.level} (${targetCycle.id}) a fost aprobată de Alexandru și aplicată cu backup salvat.`;
+  addWaLog(msg);
+  return { ok: true, message: msg, cycle: targetCycle };
+}
+
+async function rollbackAutonomousProposalShared(
+  reason: string,
+  cycleId?: string
+): Promise<{ ok: boolean; message: string; cycle: AutonomousDailyCycle | null; level: number }> {
+  const targetCycle =
+    (cycleId && autonomousCyclesHistory.find((c) => c.id === cycleId)) || latestAutonomousCycle;
+
+  if (targetCycle) {
+    targetCycle.rolledBack = true;
+    targetCycle.rolledBackAt = new Date().toISOString();
+    targetCycle.rollbackReason = reason;
+    targetCycle.approvalStatus = 'rolled_back';
+    latestAutonomousCycle = targetCycle;
+  }
+  if (autonomousCurrentLevel > 1) {
+    autonomousCurrentLevel -= 1;
+    await setSetting('autonomous_code_level', String(autonomousCurrentLevel));
+  }
+  if (targetCycle) {
+    await setSetting('autonomous_daily_cycle', JSON.stringify(targetCycle));
+    await setSetting('autonomous_cycles_history', JSON.stringify(autonomousCyclesHistory));
+    if (targetCycle.teamProposal?.taskSummary && !pastRejectedProposals.includes(targetCycle.teamProposal.taskSummary)) {
+      pastRejectedProposals.unshift(targetCycle.teamProposal.taskSummary);
+      setSetting('past_rejected_proposals', JSON.stringify(pastRejectedProposals.slice(0, 20))).catch(() => {});
+    }
+  }
+  const msg = `⚠️ Rollback efectuat: ${reason}. Nivelul autonom a fost coborât la Nivelul ${autonomousCurrentLevel}.`;
+  addWaLog(msg);
+  telegramManager.sendRollbackNotice(reason, autonomousCurrentLevel).catch(() => {});
+  return { ok: true, message: msg, cycle: targetCycle, level: autonomousCurrentLevel };
+}
+
+async function buildTeamHierarchyLadderData() {
+  const health = await getHonestSystemHealth();
+  const cycle = latestAutonomousCycle;
+  const todayKey = new Date().toISOString().slice(0, 10);
+  const hasWorkedToday = Boolean(cycle && cycle.runAt.slice(0, 10) === todayKey);
+  const waWorkedToday = detailedWaLogs.some((l) => l.timestamp.slice(0, 10) === todayKey);
+
+  const ladder = [
+    {
+      step: 1,
+      title: 'Alexandru',
+      role: 'Proprietar & Decident Suprem',
+      lastAction: 'Control manual, aprobare modificări cod și supraveghere',
+      time: new Date().toLocaleTimeString('ro-RO'),
+      engine: 'Uman (Alexandru)',
+      durationMs: 0,
+      quota: 'Nelimitat',
+      result: 'Activ & În Control',
+      workedToday: true,
+    },
+    {
+      step: 2,
+      title: 'Remy Verificator',
+      role: 'Verificator Cinstit (Anti-slop & Anti-minciună)',
+      lastAction: hasWorkedToday ? `Verdict pe modificarea Nivel ${cycle?.level}: ${cycle?.remyVerdict.verdict}` : 'nu a lucrat azi',
+      time: hasWorkedToday ? new Date(cycle!.runAt).toLocaleTimeString('ro-RO') : 'nu a lucrat azi',
+      engine: hasWorkedToday ? cycle!.remyVerdict.engine : 'nu a lucrat azi',
+      durationMs: hasWorkedToday ? cycle!.remyVerdict.durationMs : 0,
+      quota: hasWorkedToday ? '1 apel direct' : 'nu a lucrat azi',
+      result: hasWorkedToday ? cycle!.remyVerdict.verdict : 'nu a lucrat azi',
+      workedToday: hasWorkedToday,
+    },
+    {
+      step: 3,
+      title: 'AI Propunător',
+      role: 'Generare Îmbunătățiri Cod',
+      lastAction: hasWorkedToday ? `Propunere Nivel ${cycle?.level}: ${cycle?.teamProposal.taskSummary}` : 'nu a lucrat azi',
+      time: hasWorkedToday ? new Date(cycle!.runAt).toLocaleTimeString('ro-RO') : 'nu a lucrat azi',
+      engine: hasWorkedToday ? cycle!.teamProposal.proposer.engine : 'nu a lucrat azi',
+      durationMs: hasWorkedToday ? cycle!.teamProposal.proposer.durationMs : 0,
+      quota: hasWorkedToday ? '1 apel direct' : 'nu a lucrat azi',
+      result: hasWorkedToday ? 'Propunere generată' : 'nu a lucrat azi',
+      workedToday: hasWorkedToday,
+    },
+    {
+      step: 4,
+      title: 'AI Verificator Diff',
+      role: 'Verificare Sintaxă & Compatibilitate TypeScript',
+      lastAction: hasWorkedToday ? (cycle?.testsPassed ? 'Sintaxă TypeScript și teste pre-aprobare validate' : 'Erori detectate în diff') : 'nu a lucrat azi',
+      time: hasWorkedToday ? new Date(cycle!.runAt).toLocaleTimeString('ro-RO') : 'nu a lucrat azi',
+      engine: hasWorkedToday ? cycle!.teamProposal.reviewer.engine : 'nu a lucrat azi',
+      durationMs: hasWorkedToday ? cycle!.teamProposal.reviewer.durationMs : 0,
+      quota: hasWorkedToday ? '0 apeluri (analiză locală)' : 'nu a lucrat azi',
+      result: hasWorkedToday ? (cycle?.testsPassed ? 'Validat' : 'Respins') : 'nu a lucrat azi',
+      workedToday: hasWorkedToday,
+    },
+    {
+      step: 5,
+      title: 'AI Siguranță',
+      role: 'Audit Secrete, Tokenuri & Permisiuni',
+      lastAction: hasWorkedToday ? 'Scanare diff pentru tokenuri expuse, .env și baileys_auth' : 'nu a lucrat azi',
+      time: hasWorkedToday ? new Date(cycle!.runAt).toLocaleTimeString('ro-RO') : 'nu a lucrat azi',
+      engine: hasWorkedToday ? cycle!.teamProposal.safetyChecker.engine : 'nu a lucrat azi',
+      durationMs: hasWorkedToday ? cycle!.teamProposal.safetyChecker.durationMs : 0,
+      quota: hasWorkedToday ? '0 apeluri (analiză locală)' : 'nu a lucrat azi',
+      result: hasWorkedToday ? 'Securitate confirmată' : 'nu a lucrat azi',
+      workedToday: hasWorkedToday,
+    },
+    {
+      step: 6,
+      title: 'AI Română',
+      role: 'Calitate Exprimare & Căldură în Română',
+      lastAction: hasWorkedToday ? 'Verificare stil cald, natural, scurt ca Alexandru' : 'nu a lucrat azi',
+      time: hasWorkedToday ? new Date(cycle!.runAt).toLocaleTimeString('ro-RO') : 'nu a lucrat azi',
+      engine: hasWorkedToday ? cycle!.teamProposal.langChecker.engine : 'nu a lucrat azi',
+      durationMs: hasWorkedToday ? cycle!.teamProposal.langChecker.durationMs : 0,
+      quota: hasWorkedToday ? '0 apeluri' : 'nu a lucrat azi',
+      result: hasWorkedToday ? 'Conform stil Alexandru' : 'nu a lucrat azi',
+      workedToday: hasWorkedToday,
+    },
+    {
+      step: 7,
+      title: 'Alexia WhatsApp',
+      role: 'Agent Executant Răspunsuri WhatsApp',
+      lastAction: waWorkedToday ? `${detailedWaLogs.filter((l) => l.timestamp.slice(0, 10) === todayKey).length} mesaje procesate astăzi` : 'nu a lucrat azi',
+      time: waWorkedToday ? new Date(detailedWaLogs[0].timestamp).toLocaleTimeString('ro-RO') : 'nu a lucrat azi',
+      engine: waWorkedToday ? (detailedWaLogs[0].modelUsed || 'Gemini Safe / Pollinations') : 'nu a lucrat azi',
+      durationMs: waWorkedToday ? (detailedWaLogs[0].durationMs || 420) : 0,
+      quota: waWorkedToday ? `${detailedWaLogs.filter((l) => l.action === 'replied' && l.timestamp.slice(0, 10) === todayKey).length} răspunsuri trimise azi` : 'nu a lucrat azi',
+      result: (waState.status as string) === 'connected' ? 'Conectat & Activ' : ((waState.status as string) === 'connecting' ? 'În conectare' : 'Standby / Deconectat'),
+      workedToday: waWorkedToday,
+    },
+  ];
+
+  return { ladder, latestCycle: cycle, healthScore: health.score };
+}
+
+async function checkAndDispatchTelegramAlerts() {
+  try {
+    const status = telegramManager.getStatus();
+    if (!status.configured || !status.enabledByAdmin || !status.ownerLinked) return;
+
+    const health = await getHonestSystemHealth();
+
+    if (Boolean(waState.qrCodeUrl) && waState.status !== 'connected') {
+      await telegramManager.sendOwnerAlert(
+        'wa-qr',
+        'qr-needed',
+        '📷 Alertă Alexia: WhatsApp necesită scanare QR nouă din dashboard.'
+      );
+    } else if (waState.status === 'disconnected' && !waState.qrCodeUrl && !waState.pairingCode) {
+      await telegramManager.sendOwnerAlert(
+        'wa-disco',
+        'disconnected',
+        '🔴 Alertă Alexia: WhatsApp este deconectat.'
+      );
+    }
+
+    if (!health.subsystems.database.ok) {
+      await telegramManager.sendOwnerAlert(
+        'db-down',
+        'offline',
+        '🗄️ Alertă Alexia: Baza de date PostgreSQL/Cloud SQL este indisponibilă.'
+      );
+    }
+
+    for (const [eng, data] of Object.entries(engineDailyCalls)) {
+      if (data.callsToday >= data.maxPerDay) {
+        await telegramManager.sendOwnerAlert(
+          `quota-${eng}`,
+          `${data.maxPerDay}`,
+          `⚠️ Alertă Alexia: Cotă zilnică AI epuizată pentru ${eng.toUpperCase()} (${data.callsToday}/${data.maxPerDay}).`
+        );
+      }
+    }
+  } catch {}
 }
 
 // Scheduled daily run & automatic daily backup at 08:00
@@ -2186,21 +2439,11 @@ async function startServer() {
 
   app.post('/api/autonomous/approve-proposal', requireAdmin, async (req, res) => {
     try {
-      if (!latestAutonomousCycle) {
-        return res.status(400).json({ success: false, error: 'Nu există niciun ciclu recent de aprobat.' });
+      const result = await approveAutonomousProposalShared(req.body?.cycleId);
+      if (!result.ok) {
+        return res.status(400).json({ success: false, error: result.error, rolledBack: result.rolledBack, cycle: result.cycle });
       }
-      if (latestAutonomousCycle.remyVerdict.verdict !== 'APROB') {
-        return res.status(400).json({
-          success: false,
-          error: `Remy a dat verdictul ${latestAutonomousCycle.remyVerdict.verdict}: modificarea nu poate fi aprobată.`,
-        });
-      }
-      latestAutonomousCycle.applied = true;
-      latestAutonomousCycle.approvalStatus = 'user_approved';
-      latestAutonomousCycle.appliedAt = new Date().toISOString();
-      await setSetting('autonomous_daily_cycle', JSON.stringify(latestAutonomousCycle));
-      addWaLog(`✅ Modificarea de Nivel ${latestAutonomousCycle.level} a fost aprobată de Alexandru și aplicată.`);
-      res.json({ success: true, cycle: latestAutonomousCycle });
+      res.json({ success: true, cycle: result.cycle, message: result.message });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message || 'Eroare la aprobarea modificării.' });
     }
@@ -2209,26 +2452,8 @@ async function startServer() {
   app.post('/api/autonomous/rollback', requireAdmin, async (req, res) => {
     try {
       const reason = String(req.body?.reason || 'Rollback manual solicitat de administrator.');
-      if (latestAutonomousCycle) {
-        latestAutonomousCycle.rolledBack = true;
-        latestAutonomousCycle.rolledBackAt = new Date().toISOString();
-        latestAutonomousCycle.rollbackReason = reason;
-        latestAutonomousCycle.approvalStatus = 'rolled_back';
-      }
-      // Decrease level automatically on rollback if greater than 1
-      if (autonomousCurrentLevel > 1) {
-        autonomousCurrentLevel -= 1;
-        await setSetting('autonomous_code_level', String(autonomousCurrentLevel));
-      }
-      if (latestAutonomousCycle) {
-        await setSetting('autonomous_daily_cycle', JSON.stringify(latestAutonomousCycle));
-        if (latestAutonomousCycle.teamProposal?.taskSummary && !pastRejectedProposals.includes(latestAutonomousCycle.teamProposal.taskSummary)) {
-          pastRejectedProposals.unshift(latestAutonomousCycle.teamProposal.taskSummary);
-          setSetting('past_rejected_proposals', JSON.stringify(pastRejectedProposals.slice(0, 20))).catch(() => {});
-        }
-      }
-      addWaLog(`⚠️ Rollback efectuat: ${reason}. Nivelul autonom a fost coborât la Nivelul ${autonomousCurrentLevel}.`);
-      res.json({ success: true, cycle: latestAutonomousCycle, level: autonomousCurrentLevel, reason });
+      const result = await rollbackAutonomousProposalShared(reason, req.body?.cycleId);
+      res.json({ success: true, cycle: result.cycle, level: result.level, reason });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message || 'Eroare la executarea rollback-ului.' });
     }
@@ -2239,105 +2464,12 @@ async function startServer() {
   // Etapa 1: Scara Ierarhică a Echipei (7 trepte)
   app.get('/api/hierarchy/team-ladder', async (req, res) => {
     try {
-      const health = await getHonestSystemHealth();
-      const cycle = latestAutonomousCycle;
-      const todayKey = new Date().toISOString().slice(0, 10);
-      const hasWorkedToday = Boolean(cycle && cycle.runAt.slice(0, 10) === todayKey);
-
-      const waWorkedToday = detailedWaLogs.some((l) => l.timestamp.slice(0, 10) === todayKey);
-
-      const ladder = [
-        {
-          step: 1,
-          title: 'Alexandru',
-          role: 'Proprietar & Decident Suprem',
-          lastAction: 'Control manual, aprobare modificări cod și supraveghere',
-          time: new Date().toLocaleTimeString('ro-RO'),
-          engine: 'Uman (Alexandru)',
-          durationMs: 0,
-          quota: 'Nelimitat',
-          result: 'Activ & În Control',
-          workedToday: true,
-        },
-        {
-          step: 2,
-          title: 'Remy Verificator',
-          role: 'Verificator Cinstit (Anti-slop & Anti-minciună)',
-          lastAction: hasWorkedToday ? `Verdict pe modificarea Nivel ${cycle?.level}: ${cycle?.remyVerdict.verdict}` : 'nu a lucrat azi',
-          time: hasWorkedToday ? new Date(cycle!.runAt).toLocaleTimeString('ro-RO') : 'nu a lucrat azi',
-          engine: hasWorkedToday ? cycle!.remyVerdict.engine : 'nu a lucrat azi',
-          durationMs: hasWorkedToday ? cycle!.remyVerdict.durationMs : 0,
-          quota: hasWorkedToday ? '1 apel direct' : 'nu a lucrat azi',
-          result: hasWorkedToday ? cycle!.remyVerdict.verdict : 'nu a lucrat azi',
-          workedToday: hasWorkedToday,
-        },
-        {
-          step: 3,
-          title: 'AI Propunător',
-          role: 'Generare Îmbunătățiri Cod',
-          lastAction: hasWorkedToday ? `Propunere Nivel ${cycle?.level}: ${cycle?.teamProposal.taskSummary}` : 'nu a lucrat azi',
-          time: hasWorkedToday ? new Date(cycle!.runAt).toLocaleTimeString('ro-RO') : 'nu a lucrat azi',
-          engine: hasWorkedToday ? cycle!.teamProposal.proposer.engine : 'nu a lucrat azi',
-          durationMs: hasWorkedToday ? cycle!.teamProposal.proposer.durationMs : 0,
-          quota: hasWorkedToday ? '1 apel direct' : 'nu a lucrat azi',
-          result: hasWorkedToday ? 'Propunere generată' : 'nu a lucrat azi',
-          workedToday: hasWorkedToday,
-        },
-        {
-          step: 4,
-          title: 'AI Verificator Diff',
-          role: 'Verificare Sintaxă & Compatibilitate TypeScript',
-          lastAction: hasWorkedToday ? (cycle?.testsPassed ? 'Sintaxă TypeScript și teste pre-aprobare validate' : 'Erori detectate în diff') : 'nu a lucrat azi',
-          time: hasWorkedToday ? new Date(cycle!.runAt).toLocaleTimeString('ro-RO') : 'nu a lucrat azi',
-          engine: hasWorkedToday ? cycle!.teamProposal.reviewer.engine : 'nu a lucrat azi',
-          durationMs: hasWorkedToday ? cycle!.teamProposal.reviewer.durationMs : 0,
-          quota: hasWorkedToday ? '0 apeluri (analiză locală)' : 'nu a lucrat azi',
-          result: hasWorkedToday ? (cycle?.testsPassed ? 'Validat' : 'Respins') : 'nu a lucrat azi',
-          workedToday: hasWorkedToday,
-        },
-        {
-          step: 5,
-          title: 'AI Siguranță',
-          role: 'Audit Secrete, Tokenuri & Permisiuni',
-          lastAction: hasWorkedToday ? 'Scanare diff pentru tokenuri expuse, .env și baileys_auth' : 'nu a lucrat azi',
-          time: hasWorkedToday ? new Date(cycle!.runAt).toLocaleTimeString('ro-RO') : 'nu a lucrat azi',
-          engine: hasWorkedToday ? cycle!.teamProposal.safetyChecker.engine : 'nu a lucrat azi',
-          durationMs: hasWorkedToday ? cycle!.teamProposal.safetyChecker.durationMs : 0,
-          quota: hasWorkedToday ? '0 apeluri (analiză locală)' : 'nu a lucrat azi',
-          result: hasWorkedToday ? 'Securitate confirmată' : 'nu a lucrat azi',
-          workedToday: hasWorkedToday,
-        },
-        {
-          step: 6,
-          title: 'AI Română',
-          role: 'Calitate Exprimare & Căldură în Română',
-          lastAction: hasWorkedToday ? 'Verificare stil cald, natural, scurt ca Alexandru' : 'nu a lucrat azi',
-          time: hasWorkedToday ? new Date(cycle!.runAt).toLocaleTimeString('ro-RO') : 'nu a lucrat azi',
-          engine: hasWorkedToday ? cycle!.teamProposal.langChecker.engine : 'nu a lucrat azi',
-          durationMs: hasWorkedToday ? cycle!.teamProposal.langChecker.durationMs : 0,
-          quota: hasWorkedToday ? '0 apeluri' : 'nu a lucrat azi',
-          result: hasWorkedToday ? 'Conform stil Alexandru' : 'nu a lucrat azi',
-          workedToday: hasWorkedToday,
-        },
-        {
-          step: 7,
-          title: 'Alexia WhatsApp',
-          role: 'Agent Executant Răspunsuri WhatsApp',
-          lastAction: waWorkedToday ? `${detailedWaLogs.filter((l) => l.timestamp.slice(0, 10) === todayKey).length} mesaje procesate astăzi` : 'nu a lucrat azi',
-          time: waWorkedToday ? new Date(detailedWaLogs[0].timestamp).toLocaleTimeString('ro-RO') : 'nu a lucrat azi',
-          engine: waWorkedToday ? (detailedWaLogs[0].modelUsed || 'Gemini Safe / Pollinations') : 'nu a lucrat azi',
-          durationMs: waWorkedToday ? (detailedWaLogs[0].durationMs || 420) : 0,
-          quota: waWorkedToday ? `${detailedWaLogs.filter((l) => l.action === 'replied' && l.timestamp.slice(0, 10) === todayKey).length} răspunsuri trimise azi` : 'nu a lucrat azi',
-          result: (waState.status as string) === 'connected' ? 'Conectat & Activ' : ((waState.status as string) === 'connecting' ? 'În conectare' : 'Standby / Deconectat'),
-          workedToday: waWorkedToday,
-        },
-      ];
-
+      const data = await buildTeamHierarchyLadderData();
       res.json({
         success: true,
-        ladder,
-        latestCycle: cycle,
-        healthScore: health.score,
+        ladder: data.ladder,
+        latestCycle: data.latestCycle,
+        healthScore: data.healthScore,
       });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message });
@@ -4436,6 +4568,41 @@ Text de tradus:
     }
   });
 
+  // ==================== 8B. TELEGRAM BOT ENDPOINTS ====================
+  app.get('/api/telegram/status', (req, res) => {
+    res.json({ success: true, telegram: telegramManager.getStatus() });
+  });
+
+  app.post('/api/telegram/toggle', requireAdmin, async (req, res) => {
+    try {
+      const current = telegramManager.getStatus();
+      const nextEnabled = req.body?.enabled !== undefined ? Boolean(req.body.enabled) : !current.enabledByAdmin;
+      const updated = await telegramManager.setEnabledByAdmin(nextEnabled);
+      res.json({ success: true, telegram: updated });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || 'Eroare la comutarea Telegram.' });
+    }
+  });
+
+  app.post('/api/telegram/set-owner', requireAdmin, async (req, res) => {
+    try {
+      const chatId = req.body?.chatId ? String(req.body.chatId).trim() : null;
+      const updated = await telegramManager.setOwnerChatIdAdmin(chatId);
+      res.json({ success: true, telegram: updated });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || 'Eroare la salvarea Chat ID proprietar.' });
+    }
+  });
+
+  app.get('/api/telegram/logs', (req, res) => {
+    const search = String(req.query.search || '');
+    const sender = String(req.query.sender || '');
+    const action = String(req.query.action || '');
+    const date = String(req.query.date || '');
+    const logs = telegramManager.getLogs({ search, sender, action, date });
+    res.json({ success: true, logs, total: logs.length });
+  });
+
   app.post('/api/keepalive/toggle', requireAdmin, (req, res) => {
     res.json({ success: true, keepAlive: true });
   });
@@ -4454,14 +4621,124 @@ Text de tradus:
 
   app.listen(port, () => {
     console.log(`Server running on http://localhost:${port}`);
-    // Start autonomous watchdog and WhatsApp initialization
+    // Start autonomous watchdog, WhatsApp, and Telegram Bot initialization
     initWhatsAppSocket().catch(() => {});
     autoStartZrokIfConfigured(Number(port)).catch(() => {});
     setInterval(runAutonomousWatchdog, 30_000);
 
+    telegramManager
+      .init({
+        onChatReply: async ({ text, senderName }) => {
+          const t0 = Date.now();
+          const aiSettings = await getAiSettings().catch(() => DEFAULT_AI_SETTINGS);
+          const sys =
+            aiSettings.systemInstruction ||
+            'Ești Alexia (asistentul lui Alexandru). Răspunde în limba română, scurt, cald și practic.';
+          try {
+            const single = await runSingleAiReply({
+              prompt: `Mesaj Telegram de la ${senderName}: "${text}"`,
+              systemInstruction: sys,
+              ai,
+              unavailableIds: unavailableModelIds,
+            });
+            trackAiCallUsage(single.modelUsed);
+            return { text: single.text, modelUsed: single.modelUsed, durationMs: Date.now() - t0 };
+          } catch {
+            return {
+              text: 'Bună! Am primit mesajul tău, revin imediat.',
+              modelUsed: 'Fallback Local',
+              durationMs: Date.now() - t0,
+            };
+          }
+        },
+        onStopCommand: async () => {
+          const current = await getAiSettings().catch(() => DEFAULT_AI_SETTINGS);
+          await setSetting('ai_settings', JSON.stringify({ ...current, autoUpdateEnabled: false }));
+          addWaLog('🔴 Răspunsurile automate Alexia au fost OPRITE din Telegram (/stop).');
+          return '🔴 Răspunsurile automate Alexia au fost OPRITE (aceeași stare în dashboard).';
+        },
+        onStartCommand: async () => {
+          const current = await getAiSettings().catch(() => DEFAULT_AI_SETTINGS);
+          await setSetting('ai_settings', JSON.stringify({ ...current, autoUpdateEnabled: true }));
+          addWaLog('🟢 Răspunsurile automate Alexia au fost PORNITE din Telegram (/porneste).');
+          return '🟢 Răspunsurile automate Alexia au fost PORNITE (aceeași stare în dashboard).';
+        },
+        onStatusCommand: async () => {
+          const [health, settings] = await Promise.all([
+            getHonestSystemHealth(),
+            getAiSettings().catch(() => DEFAULT_AI_SETTINGS),
+          ]);
+          return [
+            `🩺 Sănătate reală: ${health.score}/100 (${health.overallStatus})`,
+            `🤖 Alexia Auto-Reply: ${settings.autoUpdateEnabled !== false ? 'PORNITĂ' : 'OPRITĂ'}`,
+            `💬 WhatsApp: ${health.subsystems.whatsapp.status}`,
+            `🗄️ Bază de date: ${health.subsystems.database.status}`,
+            `🧠 AI configurate: ${health.reallyConfiguredAis.join(', ')}`,
+            `🌐 Zrok/Tunel: ${health.subsystems.zrok.status}${health.subsystems.zrok.url ? ` (${health.subsystems.zrok.url})` : ''}`,
+          ].join('\n');
+        },
+        onTeamCommand: async () => {
+          const data = await buildTeamHierarchyLadderData();
+          const lines = data.ladder.map(
+            (s) => `${s.step}. ${s.title}: ${s.workedToday ? `${s.result} (${s.engine}, ${s.time})` : 'nu a lucrat azi'}`
+          );
+          return `🏛️ Scara Ierarhică Alexia (azi):\n${lines.join('\n')}`;
+        },
+        onVerdictCommand: async () => {
+          if (!latestAutonomousCycle) {
+            return '🧑‍⚖️ Ultimul verdict Remy: NEVERIFICAT (ciclul zilnic nu a rulat încă).';
+          }
+          const c = latestAutonomousCycle;
+          return [
+            `🧑‍⚖️ Ultimul verdict Remy: ${c.remyVerdict.verdict}`,
+            `📊 Nivel ${c.level} · Status: ${c.approvalStatus}`,
+            `💬 ${c.remyVerdict.explanation}`,
+            `🕒 Rulat: ${new Date(c.runAt).toLocaleString('ro-RO')}`,
+          ].join('\n');
+        },
+        onSummaryCommand: async () => {
+          const [health, vips] = await Promise.all([
+            getHonestSystemHealth(),
+            getVipContacts().catch(() => DEFAULT_VIP_CONTACTS),
+          ]);
+          const repliedCount = detailedWaLogs.filter((l) => l.action === 'replied').length;
+          const ignoredCount = detailedWaLogs.filter((l) => l.action === 'ignored' || l.action === 'quiet_hours_ignored').length;
+          const antispamCount = detailedWaLogs.filter((l) => l.action === 'antispam_blocked').length;
+          return [
+            `📋 Rezumat zilnic Alexia:`,
+            `• Sănătate reală: ${health.score}/100 (${health.overallStatus})`,
+            `• WhatsApp azi: ${detailedWaLogs.length} mesaje (${repliedCount} răspunsuri, ${ignoredCount} ignorate, ${antispamCount} anti-spam)`,
+            `• VIP active: ${vips.filter((v) => v.active !== false).length}`,
+            `• Ultimul verdict Remy: ${latestAutonomousCycle?.remyVerdict?.verdict || 'NEVERIFICAT'}`,
+          ].join('\n');
+        },
+        onApproveCycle: async (cycleId) => {
+          const res = await approveAutonomousProposalShared(cycleId);
+          return {
+            ok: res.ok,
+            message: res.ok ? res.message || 'Modificare aprobată.' : res.error || 'Nu s-a putut aproba.',
+            rolledBack: res.rolledBack,
+          };
+        },
+        onRejectCycle: async (cycleId) => {
+          const res = await rollbackAutonomousProposalShared(
+            'Respins de Alexandru prin butonul din Telegram.',
+            cycleId
+          );
+          return { ok: true, message: `👎 Modificare respinsă și marcată pentru învățare. ${res.message}` };
+        },
+      })
+      .catch(() => {});
+
+    // Check Telegram alerts every 60s
+    setInterval(() => {
+      checkAndDispatchTelegramAlerts().catch(() => {});
+    }, 60_000);
+
     // Initial total system verification after server stabilizes
     setTimeout(() => {
       runHourlyTotalSystemVerificationAndTest().catch(() => {});
+      checkAndDispatchTelegramAlerts().catch(() => {});
     }, 4000);
 
     // Recurring total system verification every 1 hour (3600 seconds)

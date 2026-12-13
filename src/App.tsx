@@ -48,6 +48,7 @@ import { ScpMissionControl } from './components/ScpMissionControl.tsx';
 import { AuthGate2027 } from './components/AuthGate2027.tsx';
 import { AutonomousTeamDashboard } from './components/AutonomousTeamDashboard.tsx';
 import { SmartMessagingPanel } from './components/SmartMessagingPanel.tsx';
+import { TelegramPanel } from './components/TelegramPanel.tsx';
 import adminAvatar2027 from './assets/images/admin_avatar_2027_1797006931562.jpg';
 
 export interface AppUser {
@@ -155,7 +156,8 @@ export interface SystemVerificationReportData {
   actionItems: string[];
 }
 
-type AppPageId = 'connect' | 'avatar' | 'ai' | 'autonomous' | 'scp' | 'cd' | 'zrok';
+type DailySyncPageId = 'connect' | 'avatar' | 'ai' | 'scp' | 'cd' | 'zrok';
+type AppPageId = DailySyncPageId | 'autonomous' | 'telegram';
 
 interface DailyGlobalSyncData {
   dateKey: string;
@@ -180,9 +182,9 @@ interface DailyGlobalSyncData {
   recommendedAvatarQuery: string;
   dailyScpTopic: string;
   pageUpdates: Record<
-    AppPageId,
+    string,
     {
-      pageId: AppPageId;
+      pageId: string;
       title: string;
       summary: string;
       recommendation: string;
@@ -329,6 +331,11 @@ export default function App() {
     stats: { repliedCount: number; ignoredCount: number; antispamCount: number; vipCount: number };
   } | null>(null);
   const [mobileSimpleView, setMobileSimpleView] = useState<boolean>(false);
+  const [telegramSummary, setTelegramSummary] = useState<{
+    configured: boolean;
+    state: 'unconfigured' | 'connected' | 'stopped' | 'error';
+    statusLabel: string;
+  } | null>(null);
 
   // World AI Council & Autonomous Evolution State
   const [worldProviders, setWorldProviders] = useState<WorldAiProviderItem[]>([]);
@@ -1485,10 +1492,11 @@ export default function App() {
 
   const fetchOverviewTelemetry = async () => {
     try {
-      const [alertsRes, summaryRes, botRes] = await Promise.all([
+      const [alertsRes, summaryRes, botRes, tgRes] = await Promise.all([
         fetchJsonSafe<any>('/api/system/alerts'),
         fetchJsonSafe<any>('/api/system/daily-summary'),
         fetchJsonSafe<any>('/api/whatsapp/bot-status'),
+        fetchJsonSafe<any>('/api/telegram/status'),
       ]);
       if (alertsRes.ok && alertsRes.data?.success && Array.isArray(alertsRes.data.alerts)) {
         setSystemAlerts(alertsRes.data.alerts);
@@ -1498,6 +1506,9 @@ export default function App() {
       }
       if (botRes.ok && botRes.data?.success) {
         setBotEnabled(botRes.data.botEnabled !== false);
+      }
+      if (tgRes.ok && tgRes.data?.success && tgRes.data.telegram) {
+        setTelegramSummary(tgRes.data.telegram);
       }
     } catch {}
   };
@@ -1930,11 +1941,19 @@ export default function App() {
     label: string;
     mobileLabel: string;
     hint: string;
-    icon: React.ComponentType<{ className?: string }>;
+    icon?: React.ComponentType<{ className?: string }>;
+    emoji?: string;
   }> = [
     { id: 'connect', label: 'Conectare WhatsApp', mobileLabel: 'Conectare', hint: status.isConnected ? 'Online' : 'Standby', icon: QrCode },
     { id: 'avatar', label: 'Studio Poză Profil', mobileLabel: 'Avatar', hint: '640px', icon: Sparkles },
     { id: 'ai', label: 'Asistenți AI & VIP', mobileLabel: 'AI & VIP', hint: `${vipContacts.length} VIP`, icon: Brain },
+    {
+      id: 'telegram',
+      label: 'Bot Telegram',
+      mobileLabel: 'Telegram',
+      hint: telegramSummary?.state === 'connected' ? 'Conectat' : telegramSummary?.state === 'stopped' ? 'Oprit' : 'Neconfig.',
+      emoji: '✈️',
+    },
     { id: 'autonomous', label: 'Echipă AI & Remy', mobileLabel: 'Echipă', hint: 'Autonom', icon: Bot },
     { id: 'scp', label: 'S.C.P. Mission PC', mobileLabel: 'S.C.P.', hint: 'SCiPNET', icon: Radar },
     { id: 'cd', label: 'Terminal cd OS', mobileLabel: 'Term cd', hint: 'v3.8', icon: Terminal },
@@ -2002,7 +2021,11 @@ export default function App() {
                 }`}
               >
                 <span className="flex items-center gap-2.5 min-w-0 truncate">
-                  <Icon className={`w-4 h-4 shrink-0 ${isActive ? (isScp ? 'text-amber-400' : 'text-emerald-400') : 'text-slate-500'}`} />
+                  {item.emoji ? (
+                    <span className="w-4 text-center text-sm leading-none shrink-0">{item.emoji}</span>
+                  ) : (
+                    Icon && <Icon className={`w-4 h-4 shrink-0 ${isActive ? (isScp ? 'text-amber-400' : 'text-emerald-400') : 'text-slate-500'}`} />
+                  )}
                   <span className="truncate">{item.label}</span>
                 </span>
                 <span
@@ -2030,6 +2053,20 @@ export default function App() {
               <span>WhatsApp</span>
               <span className={status.isConnected ? 'text-emerald-400' : 'text-slate-400'}>
                 {status.isConnected ? `+${status.userPhone}` : 'Standby'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span>Telegram</span>
+              <span
+                className={
+                  telegramSummary?.state === 'connected'
+                    ? 'text-emerald-400'
+                    : telegramSummary?.state === 'stopped'
+                    ? 'text-amber-400'
+                    : 'text-slate-400'
+                }
+              >
+                {telegramSummary?.statusLabel || 'Neconfigurat'}
               </span>
             </div>
           </div>
@@ -4852,13 +4889,20 @@ export default function App() {
               <AutonomousTeamDashboard />
             </div>
           )}
+
+          {/* ==================== TAB 8: BOT TELEGRAM & JURNAL SEPARAT ==================== */}
+          {activeTab === 'telegram' && (
+            <div className="space-y-6 animate-fadeIn">
+              <TelegramPanel />
+            </div>
+          )}
         </main>
       </div>
 
       {/* ==================== MOBILE BOTTOM ERGONOMIC TAB BAR ==================== */}
       <nav
         aria-label="Navigație Mobil"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-[#05070B]/95 backdrop-blur-md border-t border-white/[0.08] grid grid-cols-7 items-center px-1"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-[#05070B]/95 backdrop-blur-md border-t border-white/[0.08] grid grid-cols-8 items-center px-1"
       >
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
@@ -4873,8 +4917,12 @@ export default function App() {
                 isActive ? (isScp ? 'text-amber-400' : 'text-emerald-400') : 'text-slate-500 hover:text-slate-300'
               }`}
             >
-              <Icon className="w-4 h-4" />
-              <span className="text-[10px] font-medium tracking-tight truncate max-w-[56px]">{item.mobileLabel}</span>
+              {item.emoji ? (
+                <span className="text-sm leading-none">{item.emoji}</span>
+              ) : (
+                Icon && <Icon className="w-4 h-4" />
+              )}
+              <span className="text-[10px] font-medium tracking-tight truncate max-w-[46px]">{item.mobileLabel}</span>
             </button>
           );
         })}
