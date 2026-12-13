@@ -339,41 +339,72 @@ async function callOpenSourcePollinations(
 
 let geminiQuotaCooldownUntil = 0;
 
+export function getAllGitHubTokens(): string[] {
+  const set = new Set<string>();
+
+  // 1. GITHUB_TOKENS comma separated
+  const rawList = process.env.GITHUB_TOKENS || '';
+  for (const t of rawList.split(',')) {
+    const clean = t.trim();
+    if (clean) set.add(clean);
+  }
+
+  // 2. GITHUB_TOKEN_1 through GITHUB_TOKEN_20
+  for (let i = 1; i <= 20; i++) {
+    const val = process.env[`GITHUB_TOKEN_${i}`];
+    if (val && typeof val === 'string' && val.trim()) {
+      set.add(val.trim());
+    }
+  }
+
+  // 3. Single standard tokens
+  const single = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || process.env.GITHUB_PAT || '';
+  if (single.trim()) set.add(single.trim());
+
+  return Array.from(set);
+}
+
 export async function callGitHubModelsApi(
   prompt: string,
   systemInstruction?: string,
   preferredModel: string = 'gpt-4o'
 ): Promise<string | null> {
-  const ghToken = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || process.env.GITHUB_PAT || '';
-  if (!ghToken) {
-    // No GITHUB_TOKEN configured: skip 12 guaranteed-401 endpoints and go straight to Open-Weight failover
+  const tokens = getAllGitHubTokens();
+  if (tokens.length === 0) {
     return await callOpenSourcePollinations(prompt, systemInstruction);
   }
+
   const endpoints = [
     'https://models.inference.ai.azure.com/chat/completions',
     'https://models.github.ai/inference/chat/completions',
   ];
   const candidates = [preferredModel, 'gpt-4o', 'gpt-4o-mini', 'DeepSeek-R1', 'Meta-Llama-3.3-70B-Instruct', 'Phi-4'];
 
-  for (const endpoint of endpoints) {
-    for (const m of candidates) {
-      try {
-        const text = await callOpenAICompatible(
-          endpoint,
-          ghToken,
-          m,
-          prompt,
-          systemInstruction,
-          { Authorization: `Bearer ${ghToken}` }
-        );
-        if (text) return text;
-      } catch {
-        // Continue fallback
+  for (const token of tokens) {
+    for (const endpoint of endpoints) {
+      for (const m of candidates) {
+        try {
+          const text = await callOpenAICompatible(
+            endpoint,
+            token,
+            m,
+            prompt,
+            systemInstruction,
+            { Authorization: `Bearer ${token}` }
+          );
+          if (text) return text;
+        } catch (err: any) {
+          const msg = err?.message || String(err);
+          // If 429 or token rejected / unauthorized, rotate to next token/endpoint immediately
+          if (msg.includes('429') || msg.includes('401') || msg.includes('403') || msg.includes('rate-limits')) {
+            break; // break endpoint/model loop for this token and try next token
+          }
+        }
       }
     }
   }
 
-  // Fallback to Open-Weight collective if GitHub endpoints are unavailable
+  // Fallback to Open-Weight collective if all GitHub tokens fail
   return await callOpenSourcePollinations(prompt, systemInstruction);
 }
 

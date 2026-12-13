@@ -171,6 +171,8 @@ interface AiSettings {
   systemInstruction?: string;
   autoUpdateEnabled?: boolean;
   vipOnly: boolean;
+  quietFromHour?: number;
+  quietUntilHour?: number;
 }
 
 const DEFAULT_AI_SETTINGS: AiSettings = {
@@ -184,7 +186,18 @@ const DEFAULT_AI_SETTINGS: AiSettings = {
     'Ești Alexandru. Când scrii pe WhatsApp, vorbești exact așa cum scrii tu de obicei: direct, amical, natural, scurt (1-2 fraze) în limba română.',
   autoUpdateEnabled: true,
   vipOnly: false,
+  quietFromHour: 22,
+  quietUntilHour: 7,
 };
+
+function normalizePhoneClient(raw?: string | null): string {
+  if (!raw) return '';
+  let digits = String(raw).replace(/[^0-9]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (digits.startsWith('0') && digits.length === 10) digits = '40' + digits.slice(1);
+  return digits;
+}
 
 interface StoredVipContact {
   phone: string;
@@ -736,11 +749,63 @@ async function initWhatsAppSocket() {
           continue;
         }
 
-        // CERINȚĂ NOUĂ: "Fa să răspundă doar la @Alexandru"
-        // Botul va răspunde EXCLUSIV și doar atunci când mesajul conține mențiunea explicită @Alexandru sau @Alex.
-        if (!isMentionedAlexandru) {
-          addWaLog(`⏭️ Ignorat (mesajul nu conține mențiunea @Alexandru).`);
+        const vipList = await getVipContacts().catch(() => DEFAULT_VIP_CONTACTS);
+        const normalizedSender = normalizePhoneClient(senderPhone);
+
+        const isVip = vipList.some((v) => {
+          if (v.active === false) return false;
+          const cleanVip = normalizePhoneClient(v.phone);
+          return cleanVip && normalizedSender && cleanVip === normalizedSender;
+        });
+
+        // Check quiet hours (default 22:00 to 07:00)
+        const quietFromHour = Number(aiSettings.quietFromHour ?? 22);
+        const quietUntilHour = Number(aiSettings.quietUntilHour ?? 7);
+        const nowLocalHour = new Date().getHours(); // Or local time hour
+        const isNightTime = nowLocalHour >= quietFromHour || nowLocalHour < quietUntilHour;
+
+        // Anti-spam check: max 10 messages per 10 minutes per sender number
+        const nowMs = Date.now();
+        const spamKey = senderPhone || remoteJid;
+        const g: any = global;
+        if (!g._senderRateMap) g._senderRateMap = new Map<string, number[]>();
+        const timestamps = (g._senderRateMap.get(spamKey) || []).filter((t: number) => nowMs - t < 600_000);
+        if (timestamps.length >= 10) {
+          addWaLog(`🚫 Anti-spam activ: numărul ${senderPhone} a depășit 10 mesaje în 10 minute.`);
           continue;
+        }
+        timestamps.push(nowMs);
+        g._senderRateMap.set(spamKey, timestamps);
+
+        // CERINȚĂ 1: După ora 22:00 până la 07:00 răspunde doar numerelor VIP din lista VIP, chiar și fără @Alexandru.
+        // După 22:00 nu răspunde nimănui altcuiva, nici cu @Alexandru.
+        if (isNightTime) {
+          if (!isVip) {
+            addWaLog(`🌙 Timp de liniște (${quietFromHour}:00 - ${quietUntilHour}:00): Mesaj ignorat de la numér non-VIP (${senderPhone}).`);
+            continue;
+          }
+          addWaLog(`🌙 Timp de liniște: Număr VIP recunoscut (${senderName} / ${senderPhone}). Se permite răspunsul automat.`);
+        } else {
+          // Ziua: în grupuri, răspunde doar la @Alexandru. Cuvântul „alexandru” singur fără @ NU declanșează răspunsul.
+          const isGroup = remoteJid.endsWith('@g.us');
+          if (isGroup) {
+            const hasExplicitAtMention =
+              lowerBody.includes('@alexandru') ||
+              lowerBody.includes('@alex') ||
+              (ownPhoneDigits && lowerBody.includes(`@${ownPhoneDigits}`)) ||
+              isMentionedInJids;
+
+            if (!hasExplicitAtMention) {
+              addWaLog(`⏭️ Grup (zi): Ignorat - mesajul nu conține mențiunea explicită @Alexandru.`);
+              continue;
+            }
+          } else {
+            // În chat privat (direct), dacă nu e VIP și nu menționează @Alexandru, verificăm dacă e VIP
+            if (!isVip && !isMentionedAlexandru) {
+              addWaLog(`⏭️ Chat privat (zi): Ignorat - lipsă mențiune @Alexandru și număr neînregistrat în VIP.`);
+              continue;
+            }
+          }
         }
 
         // Răspuns normal cu UN SINGUR apel AI (regula proiectului):
