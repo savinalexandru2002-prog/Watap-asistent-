@@ -46,6 +46,7 @@ import { auth, googleAuthProvider } from './lib/firebase.ts';
 import { onAuthStateChanged, signInWithPopup, signOut, User as FirebaseUser } from 'firebase/auth';
 import { ScpMissionControl } from './components/ScpMissionControl.tsx';
 import { AuthGate2027 } from './components/AuthGate2027.tsx';
+import { AutonomousTeamDashboard } from './components/AutonomousTeamDashboard.tsx';
 import adminAvatar2027 from './assets/images/admin_avatar_2027_1797006931562.jpg';
 
 export interface AppUser {
@@ -148,7 +149,7 @@ export interface SystemVerificationReportData {
   actionItems: string[];
 }
 
-type AppPageId = 'connect' | 'avatar' | 'ai' | 'scp' | 'cd' | 'zrok';
+type AppPageId = 'connect' | 'avatar' | 'ai' | 'autonomous' | 'scp' | 'cd' | 'zrok';
 
 interface DailyGlobalSyncData {
   dateKey: string;
@@ -258,7 +259,7 @@ function phonesMatchClient(aRaw?: string | null, bRaw?: string | null): boolean 
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'connect' | 'avatar' | 'ai' | 'scp' | 'cd' | 'zrok'>('connect');
+  const [activeTab, setActiveTab] = useState<AppPageId>('connect');
   const [zrokStatus, setZrokStatus] = useState<ZrokStatus | null>(null);
   const [zrokTokenInput, setZrokTokenInput] = useState('');
   const [zrokCustomNameInput, setZrokCustomNameInput] = useState('');
@@ -1842,7 +1843,7 @@ export default function App() {
   }
 
   const NAV_ITEMS: Array<{
-    id: 'connect' | 'avatar' | 'ai' | 'scp' | 'cd' | 'zrok';
+    id: AppPageId;
     label: string;
     mobileLabel: string;
     hint: string;
@@ -1851,6 +1852,7 @@ export default function App() {
     { id: 'connect', label: 'Conectare WhatsApp', mobileLabel: 'Conectare', hint: status.isConnected ? 'Online' : 'Standby', icon: QrCode },
     { id: 'avatar', label: 'Studio Poză Profil', mobileLabel: 'Avatar', hint: '640px', icon: Sparkles },
     { id: 'ai', label: 'Asistenți AI & VIP', mobileLabel: 'AI & VIP', hint: `${vipContacts.length} VIP`, icon: Brain },
+    { id: 'autonomous', label: 'Echipă AI & Remy', mobileLabel: 'Echipă', hint: 'Autonom', icon: Bot },
     { id: 'scp', label: 'S.C.P. Mission PC', mobileLabel: 'S.C.P.', hint: 'SCiPNET', icon: Radar },
     { id: 'cd', label: 'Terminal cd OS', mobileLabel: 'Term cd', hint: 'v3.8', icon: Terminal },
     { id: 'zrok', label: 'Tunel Zrok & QR', mobileLabel: 'Zrok', hint: zrokStatus?.isRunning ? 'Live' : 'Tunel', icon: Globe },
@@ -4575,13 +4577,20 @@ export default function App() {
               </section>
             </div>
           )}
+
+          {/* ==================== TAB 7: ECHIPĂ AI AUTONOMĂ & REMY ==================== */}
+          {activeTab === 'autonomous' && (
+            <div className="space-y-6 animate-fadeIn">
+              <AutonomousTeamDashboard />
+            </div>
+          )}
         </main>
       </div>
 
       {/* ==================== MOBILE BOTTOM ERGONOMIC TAB BAR ==================== */}
       <nav
         aria-label="Navigație Mobil"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-[#05070B]/95 backdrop-blur-md border-t border-white/[0.08] grid grid-cols-6 items-center px-1"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-[#05070B]/95 backdrop-blur-md border-t border-white/[0.08] grid grid-cols-7 items-center px-1"
       >
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
