@@ -338,6 +338,147 @@ const KNOWN_THEME_SPECS: PresetSpec[] = [
       flickrTags: 'minimalist,black,architecture',
     },
   },
+  {
+    match: /\b(big\s*time\s*rush|big\s*time\s*roas|btr)\b/i,
+    plan: {
+      canonicalQuery: 'Big Time Rush',
+      secondaryQuery: 'Big Time Rush band concert',
+      requiredKeywords: ['big time rush', 'band', 'concert', 'music', 'pop', 'singer', 'stage'],
+      isAnime: false,
+      flickrTags: 'concert,band,music,stage',
+    },
+  },
+  {
+    match: /\b(bts|bangtan|army\s*kpop|jungkook|jimin|taehyung)\b/i,
+    plan: {
+      canonicalQuery: 'BTS',
+      secondaryQuery: 'BTS Bangtan Boys K-Pop concert',
+      requiredKeywords: ['bts', 'bangtan', 'kpop', 'concert', 'purple', 'music', 'stage'],
+      isAnime: false,
+      flickrTags: 'bts,kpop,concert',
+    },
+  },
+  {
+    match: /\b(stray\s*kids|strey\s*kids|skz|hyunjin|felix\s*skz|bang\s*chan)\b/i,
+    plan: {
+      canonicalQuery: 'Stray Kids',
+      secondaryQuery: 'Stray Kids SKZ K-Pop',
+      requiredKeywords: ['stray kids', 'skz', 'kpop', 'concert', 'music', 'stage'],
+      isAnime: false,
+      flickrTags: 'kpop,concert,neon',
+    },
+  },
+  {
+    match: /\b(blackpink|twice|newjeans|k-?pop)\b/i,
+    plan: {
+      canonicalQuery: 'K-Pop stage neon',
+      secondaryQuery: 'BLACKPINK concert stage',
+      requiredKeywords: ['kpop', 'blackpink', 'twice', 'newjeans', 'concert', 'stage', 'neon', 'music'],
+      isAnime: false,
+      flickrTags: 'kpop,concert,stage',
+    },
+  },
+  {
+    match: /\b(naruto|sasuke|akatsuki|uchiha|konoha)\b/i,
+    plan: {
+      canonicalQuery: 'Naruto Shippuden',
+      secondaryQuery: 'Naruto anime wallpaper',
+      requiredKeywords: ['naruto', 'sasuke', 'akatsuki', 'anime', 'ninja', 'manga'],
+      isAnime: true,
+      animeName: 'Naruto',
+      safebooruTag: 'naruto',
+      flickrTags: 'naruto,anime,japan',
+    },
+  },
+  {
+    match: /\b(demon\s*slayer|kimetsu|tanjiro|nezuko)\b/i,
+    plan: {
+      canonicalQuery: 'Demon Slayer Kimetsu no Yaiba',
+      secondaryQuery: 'Tanjiro Nezuko anime',
+      requiredKeywords: ['demon slayer', 'kimetsu', 'tanjiro', 'nezuko', 'anime'],
+      isAnime: true,
+      animeName: 'Demon Slayer',
+      safebooruTag: 'kimetsu_no_yaiba',
+      flickrTags: 'anime,katana,japan',
+    },
+  },
+  {
+    match: /\b(jujutsu\s*kaisen|gojo|sukuna|yuji)\b/i,
+    plan: {
+      canonicalQuery: 'Jujutsu Kaisen Gojo',
+      secondaryQuery: 'Jujutsu Kaisen anime',
+      requiredKeywords: ['jujutsu kaisen', 'gojo', 'sukuna', 'anime'],
+      isAnime: true,
+      animeName: 'Jujutsu Kaisen',
+      safebooruTag: 'jujutsu_kaisen',
+      flickrTags: 'anime,neon,purple',
+    },
+  },
+  {
+    match: /\b(one\s*piece|luffy|zoro)\b/i,
+    plan: {
+      canonicalQuery: 'One Piece Luffy',
+      secondaryQuery: 'One Piece anime pirate',
+      requiredKeywords: ['one piece', 'luffy', 'zoro', 'anime', 'pirate'],
+      isAnime: true,
+      animeName: 'One Piece',
+      safebooruTag: 'one_piece',
+      flickrTags: 'anime,pirate,ocean',
+    },
+  },
+  {
+    match: /\b(solo\s*leveling|sung\s*jin\s*woo|jinwoo)\b/i,
+    plan: {
+      canonicalQuery: 'Solo Leveling Sung Jin Woo',
+      secondaryQuery: 'Solo Leveling anime dark',
+      requiredKeywords: ['solo leveling', 'jinwoo', 'shadow', 'anime'],
+      isAnime: true,
+      animeName: 'Solo Leveling',
+      flickrTags: 'anime,dark,neon',
+    },
+  },
+  {
+    match: /\b(attack\s*on\s*titan|shingeki|levi\s*ackerman|eren)\b/i,
+    plan: {
+      canonicalQuery: 'Attack on Titan',
+      secondaryQuery: 'Attack on Titan Levi anime',
+      requiredKeywords: ['attack on titan', 'titan', 'levi', 'eren', 'anime'],
+      isAnime: true,
+      animeName: 'Attack on Titan',
+      safebooruTag: 'shingeki_no_kyojin',
+      flickrTags: 'anime,castle,warrior',
+    },
+  },
+  {
+    match: /\b(gta|vice\s*city|san\s*andreas|minecraft|valorant|fortnite|league\s*of\s*legends|kratos|god\s*of\s*war)\b/i,
+    plan: {
+      canonicalQuery: 'video game art neon',
+      secondaryQuery: 'gaming setup neon city',
+      requiredKeywords: ['game', 'gaming', 'gta', 'minecraft', 'valorant', 'fortnite', 'neon', 'art'],
+      isAnime: false,
+      flickrTags: 'gaming,neon,cyberpunk',
+    },
+  },
+  {
+    match: /\b(spider-?man|batman|gotham|marvel|star\s*wars|jedi|harry\s*potter|hogwarts)\b/i,
+    plan: {
+      canonicalQuery: 'cinema hero dark city',
+      secondaryQuery: 'sci-fi fantasy hero',
+      requiredKeywords: ['spider', 'batman', 'gotham', 'marvel', 'star wars', 'jedi', 'hogwarts', 'hero'],
+      isAnime: false,
+      flickrTags: 'city,night,cinema',
+    },
+  },
+  {
+    match: /\b(aurora\s*boreal|northern\s*lights|plaja|tropical|black\s*hole|gauri\s*negre|fighter\s*jet|motociclet|synthwave|phonk|jdm)\b/i,
+    plan: {
+      canonicalQuery: 'aurora night aesthetic',
+      secondaryQuery: 'synthwave neon sports car',
+      requiredKeywords: ['aurora', 'night', 'neon', 'aesthetic', 'synthwave', 'jet', 'motorcycle', 'car', 'beach'],
+      isAnime: false,
+      flickrTags: 'aurora,neon,night',
+    },
+  },
 ];
 
 // Cache resolved intent plans per query for 30 minutes so pagination is instant while AI stays authoritative

@@ -435,38 +435,87 @@ export default function App() {
   const [appliedInBatch, setAppliedInBatch] = useState<string[]>([]);
   const [seenGalleryUrls, setSeenGalleryUrls] = useState<string[]>([]);
   const [autoNextBatchAfter5, setAutoNextBatchAfter5] = useState(true);
-  const [themeGroupFilter, setThemeGroupFilter] = useState<'all' | 'popular' | 'scifi' | 'fantasy' | 'anomalies' | 'style'>('all');
+  const [themeGroupFilter, setThemeGroupFilter] = useState<'all' | 'music' | 'popular' | 'gaming' | 'scifi' | 'fantasy' | 'anomalies' | 'style'>('all');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const avatarInitializedRef = useRef(false);
 
   const ALL_THEMES = [
-    { id: 'Peisaje', label: 'Peisaje & Natură', query: 'mountain sunset nature landscape', group: 'popular' },
-    { id: 'Mașini', label: 'Supercars & Viteză', query: 'supercar ferrari', group: 'popular' },
-    { id: 'Cyberpunk', label: 'Cyberpunk 2077', query: 'cyberpunk neon city', group: 'popular' },
-    { id: 'ZeroTwo', label: 'Zero Two (Anime)', query: 'Zero Two Darling in the Franxx', group: 'popular' },
-    { id: 'Animale', label: 'Animale & Feline', query: 'wolf tiger lion wildlife', group: 'popular' },
-    { id: 'Spațiu', label: 'Spațiu & Galaxii', query: 'nebula galaxy deep space', group: 'popular' },
-    { id: 'Anime', label: 'Anime & Shonen', query: 'anime character wallpaper', group: 'popular' },
-    { id: 'Oraș', label: 'Metropole Nocturne', query: 'tokyo night skyline city', group: 'popular' },
-    { id: 'Matrix', label: 'Hacking & Matrix', query: 'matrix digital hacker code', group: 'scifi' },
-    { id: 'Nave', label: 'Nave & Stații Orbitale', query: 'spaceship sci-fi orbital station', group: 'scifi' },
-    { id: 'Solarpunk', label: 'Solarpunk & Megastructuri', query: 'solarpunk futuristic city', group: 'scifi' },
-    { id: 'Dragoni', label: 'Dragoni & Bestii Mitice', query: 'dragon fantasy epic', group: 'fantasy' },
-    { id: 'DarkFantasy', label: 'Dark Fantasy & Souls', query: 'dark fantasy knight', group: 'fantasy' },
-    { id: 'Magie', label: 'Magie & Runice Arcane', query: 'magic wizard arcane runes', group: 'fantasy' },
-    { id: 'Zei', label: 'Zei Mitologici', query: 'mythology god zeus odin', group: 'fantasy' },
-    { id: 'Vampiri', label: 'Castele & Vampiri', query: 'vampire gothic dark castle', group: 'fantasy' },
-    { id: 'SCP', label: 'SCP Foundation (Keter)', query: 'SCP Foundation containment anomaly', group: 'anomalies' },
-    { id: 'Portale', label: 'Găuri de Vierme & Portale', query: 'wormhole cosmic portal', group: 'anomalies' },
-    { id: 'Cthulhu', label: 'Cosmic Horror & Cthulhu', query: 'cthulhu lovecraft horror', group: 'anomalies' },
-    { id: 'Abis', label: 'Abis Subacvatic & Fosa', query: 'deep ocean underwater abyss', group: 'anomalies' },
-    { id: 'Backrooms', label: 'Glitch Art & Backrooms', query: 'backrooms liminal glitch art', group: 'anomalies' },
-    { id: 'Lava', label: 'Planete de Lavă & Vulcan', query: 'volcano lava eruption', group: 'anomalies' },
-    { id: 'Samurai', label: 'Samurai & Katana', query: 'samurai katana warrior', group: 'style' },
-    { id: 'Sport', label: 'Sport & Fitness', query: 'boxing fitness gym', group: 'style' },
-    { id: 'Muzica', label: 'Rock, Rap & DJ Neon', query: 'electric guitar concert dj neon', group: 'style' },
-    { id: 'Minimalist', label: 'Dark Luxury & Obsidian', query: 'minimalist dark obsidian luxury', group: 'style' },
+    // Muzică & Trupe
+    { id: 'BigTimeRush', label: '🎤 Big Time Rush', query: 'Big Time Rush band concert', group: 'music' },
+    { id: 'BTS', label: '💜 BTS (Bangtan)', query: 'BTS Bangtan Boys K-Pop concert', group: 'music' },
+    { id: 'StrayKids', label: '⚡ Stray Kids (SKZ)', query: 'Stray Kids SKZ K-Pop', group: 'music' },
+    { id: 'BTR_BTS_SKZ', label: '🎶 Big Time Rush + BTS + Stray Kids', query: 'Big Time Rush BTS Stray Kids concert', group: 'music' },
+    { id: 'BLACKPINK', label: '🖤💗 BLACKPINK', query: 'BLACKPINK K-Pop stage concert', group: 'music' },
+    { id: 'TWICE', label: '🍭 TWICE & NewJeans', query: 'K-Pop girl group stage neon', group: 'music' },
+    { id: 'Muzica', label: '🎸 Rock, Rap & DJ Neon', query: 'electric guitar concert dj neon', group: 'music' },
+    { id: 'PhonkJDM', label: '🏎️ Phonk & JDM Drift', query: 'jdm sports car neon night drift', group: 'music' },
+    { id: 'Synthwave', label: '🌆 Synthwave & Retrowave', query: 'synthwave retrowave neon sunset', group: 'music' },
+    { id: 'KPopNeon', label: '✨ K-Pop Concert Arena', query: 'kpop concert lightstick stage lights', group: 'music' },
+
+    // Populare
+    { id: 'Peisaje', label: '🏔️ Peisaje & Natură', query: 'mountain sunset nature landscape', group: 'popular' },
+    { id: 'Mașini', label: '🏁 Supercars & Viteză', query: 'supercar ferrari', group: 'popular' },
+    { id: 'Cyberpunk', label: '🦾 Cyberpunk 2077', query: 'cyberpunk neon city', group: 'popular' },
+    { id: 'ZeroTwo', label: '🌸 Zero Two (Anime)', query: 'Zero Two Darling in the Franxx', group: 'popular' },
+    { id: 'Animale', label: '🐺 Animale & Feline', query: 'wolf tiger lion wildlife', group: 'popular' },
+    { id: 'Spațiu', label: '🌌 Spațiu & Galaxii', query: 'nebula galaxy deep space', group: 'popular' },
+    { id: 'Anime', label: '⛩️ Anime & Shonen', query: 'anime character wallpaper', group: 'popular' },
+    { id: 'Oraș', label: '🌃 Metropole Nocturne', query: 'tokyo night skyline city', group: 'popular' },
+    { id: 'Aurora', label: '❄️ Aurora Boreală', query: 'aurora borealis northern lights night', group: 'popular' },
+    { id: 'Tropical', label: '🏝️ Plajă Tropicală & Apus', query: 'tropical beach palm trees sunset', group: 'popular' },
+
+    // Anime, Gaming & Filme
+    { id: 'Naruto', label: '🍥 Naruto & Akatsuki', query: 'Naruto Shippuden anime wallpaper', group: 'gaming' },
+    { id: 'DemonSlayer', label: '⚔️ Demon Slayer', query: 'Demon Slayer Kimetsu no Yaiba anime', group: 'gaming' },
+    { id: 'JujutsuKaisen', label: '🟣 Jujutsu Kaisen (Gojo)', query: 'Jujutsu Kaisen Gojo anime', group: 'gaming' },
+    { id: 'OnePiece', label: '🏴‍☠️ One Piece (Luffy)', query: 'One Piece Luffy anime', group: 'gaming' },
+    { id: 'SoloLeveling', label: '🗡️ Solo Leveling', query: 'Solo Leveling Sung Jin Woo anime', group: 'gaming' },
+    { id: 'AttackOnTitan', label: '🛡️ Attack on Titan', query: 'Attack on Titan Levi anime', group: 'gaming' },
+    { id: 'GTA', label: '🌴 GTA & Vice City Neon', query: 'vice city neon palms night car', group: 'gaming' },
+    { id: 'Minecraft', label: '🧱 Minecraft Shaders', query: 'minecraft shaders landscape castle', group: 'gaming' },
+    { id: 'Valorant', label: '🎯 Valorant & FPS Neon', query: 'esports gaming setup neon cyber', group: 'gaming' },
+    { id: 'LoL', label: '🏆 League of Legends', query: 'fantasy arena champion neon art', group: 'gaming' },
+    { id: 'SpiderMan', label: '🕷️ Spider-Man & Marvel', query: 'spider hero city skyline night', group: 'gaming' },
+    { id: 'Batman', label: '🦇 Batman & Gotham', query: 'dark gotham city rain night hero', group: 'gaming' },
+    { id: 'StarWars', label: '✨ Star Wars & Jedi', query: 'jedi lightsaber galaxy sci-fi', group: 'gaming' },
+    { id: 'Hogwarts', label: '🪄 Harry Potter & Hogwarts', query: 'hogwarts wizard castle magic night', group: 'gaming' },
+
+    // Sci-Fi
+    { id: 'Matrix', label: '💻 Hacking & Matrix', query: 'matrix digital hacker code', group: 'scifi' },
+    { id: 'Nave', label: '🚀 Nave & Stații Orbitale', query: 'spaceship sci-fi orbital station', group: 'scifi' },
+    { id: 'Solarpunk', label: '🌿 Solarpunk & Megastructuri', query: 'solarpunk futuristic city', group: 'scifi' },
+    { id: 'Mecha', label: '🤖 Mecha & Gundam', query: 'giant mecha robot sci-fi', group: 'scifi' },
+    { id: 'Steampunk', label: '⚙️ Steampunk Clockwork', query: 'steampunk airship gears brass', group: 'scifi' },
+    { id: 'Androids', label: '🧬 AI Robots & Androids', query: 'futuristic android robot neon portrait', group: 'scifi' },
+
+    // Fantezie
     { id: 'Succubus', label: '😈 Succubus Fantasy', query: 'succubus anime wings horns', group: 'fantasy' },
+    { id: 'Dragoni', label: '🐉 Dragoni & Bestii Mitice', query: 'dragon fantasy epic', group: 'fantasy' },
+    { id: 'DarkFantasy', label: '⚔️ Dark Fantasy & Souls', query: 'dark fantasy knight', group: 'fantasy' },
+    { id: 'Magie', label: '🔮 Magie & Runice Arcane', query: 'magic wizard arcane runes', group: 'fantasy' },
+    { id: 'Zei', label: '⚡ Zei Mitologici', query: 'mythology god zeus odin', group: 'fantasy' },
+    { id: 'Vampiri', label: '🧛 Castele & Vampiri', query: 'vampire gothic dark castle', group: 'fantasy' },
+    { id: 'Valkirii', label: '🪽 Îngeri & Valkirii', query: 'valkyrie angel wings armor fantasy', group: 'fantasy' },
+    { id: 'Elfi', label: '🧝 Păduri Elfi & Regate', query: 'elven enchanted forest glowing', group: 'fantasy' },
+
+    // Anomalii & SCP
+    { id: 'SCP', label: '☢️ SCP Foundation (Keter)', query: 'SCP Foundation containment anomaly', group: 'anomalies' },
+    { id: 'Portale', label: '🌀 Găuri de Vierme & Portale', query: 'wormhole cosmic portal', group: 'anomalies' },
+    { id: 'Cthulhu', label: '🐙 Cosmic Horror & Cthulhu', query: 'cthulhu lovecraft horror', group: 'anomalies' },
+    { id: 'Abis', label: '🌊 Abis Subacvatic & Fosa', query: 'deep ocean underwater abyss', group: 'anomalies' },
+    { id: 'Backrooms', label: '📼 Glitch Art & Backrooms', query: 'backrooms liminal glitch art', group: 'anomalies' },
+    { id: 'Lava', label: '🌋 Planete de Lavă & Vulcan', query: 'volcano lava eruption', group: 'anomalies' },
+    { id: 'BlackHole', label: '🕳️ Găuri Negre (Interstellar)', query: 'black hole accretion disk space', group: 'anomalies' },
+    { id: 'Piramide', label: '🏺 Piramide & Egipt Antic', query: 'egypt pyramids night stars desert', group: 'anomalies' },
+
+    // Stil & Estetică
+    { id: 'Samurai', label: '🥷 Samurai & Katana', query: 'samurai katana warrior', group: 'style' },
+    { id: 'Sport', label: '🥊 Sport & Fitness', query: 'boxing fitness gym', group: 'style' },
+    { id: 'Minimalist', label: '🖤 Dark Luxury & Obsidian', query: 'minimalist dark obsidian luxury', group: 'style' },
+    { id: 'Moto', label: '🏍️ Motociclete Sport', query: 'sport motorcycle superbike night', group: 'style' },
+    { id: 'FighterJet', label: '✈️ Avioane Fighter Jet', query: 'fighter jet supersonic clouds', group: 'style' },
+    { id: 'Romania', label: '🇷🇴 Castele & Munți România', query: 'romania carpathian mountains bran castle', group: 'style' },
+    { id: 'Streetwear', label: '👟 Streetwear & Sneakers', query: 'streetwear urban fashion sneakers neon', group: 'style' },
   ];
 
   // Multi-AI Settings state
@@ -2964,12 +3013,14 @@ export default function App() {
 
                     <div className="flex flex-wrap gap-1.5 text-xs">
                       {[
-                        { id: 'all', label: 'Toate (27)' },
-                        { id: 'popular', label: 'Populare' },
-                        { id: 'scifi', label: 'Sci-Fi' },
-                        { id: 'fantasy', label: 'Fantezie' },
-                        { id: 'anomalies', label: 'Anomalii & SCP' },
-                        { id: 'style', label: 'Stil' },
+                        { id: 'all', label: `Toate (${ALL_THEMES.length})` },
+                        { id: 'music', label: '🎵 Muzică & Trupe' },
+                        { id: 'popular', label: '🔥 Populare' },
+                        { id: 'gaming', label: '🎮 Anime & Gaming' },
+                        { id: 'scifi', label: '🚀 Sci-Fi' },
+                        { id: 'fantasy', label: '🐉 Fantezie' },
+                        { id: 'anomalies', label: '☢️ Anomalii & SCP' },
+                        { id: 'style', label: '✨ Stil' },
                       ].map((tab) => (
                         <button
                           key={tab.id}
