@@ -637,6 +637,7 @@ let isInitializingWhatsApp = false;
 let activeSocketInstanceId = 0;
 let isSocketReadyForPairing = false;
 let pairingReadyWaiters: Array<() => void> = [];
+let consecutive515Count = 0;
 
 function notifySocketReadyForPairing() {
   isSocketReadyForPairing = true;
@@ -666,6 +667,7 @@ async function initWhatsAppSocket() {
   isInitializingWhatsApp = true;
   const myInstanceId = ++activeSocketInstanceId;
   isSocketReadyForPairing = false;
+  let pendingCredsSave: Promise<void> = Promise.resolve();
 
   try {
     addWaLog('Se inițializează sesiunea WhatsApp Baileys...');
@@ -679,7 +681,9 @@ async function initWhatsAppSocket() {
 
     addWaLog(`Versiune Baileys WhatsApp: v${version.join('.')} (este cea mai recentă: ${isLatest})`);
 
-    const logger = pino({ level: 'error' });
+    // Silence Baileys internal JSON stderr spam (e.g. normal protocol stream:error code 515 on pairing/QR);
+    // real connection errors are handled and logged cleanly below via connection.update.
+    const logger = pino({ level: 'silent' });
 
     const sock = makeWASocket({
       version,
@@ -706,7 +710,8 @@ async function initWhatsAppSocket() {
 
     sock.ev.on('creds.update', async () => {
       if (myInstanceId !== activeSocketInstanceId) return;
-      await saveCreds();
+      pendingCredsSave = Promise.resolve(saveCreds()).catch(() => {});
+      await pendingCredsSave;
     });
 
     sock.ev.on('connection.update', async (update) => {
@@ -714,6 +719,7 @@ async function initWhatsAppSocket() {
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
+        consecutive515Count = 0;
         try {
           waState.qrCodeUrl = await QRCode.toDataURL(qr, { margin: 2, scale: 6 });
           addWaLog('Cod QR real generat și socket pregătit pentru asociere.');
@@ -722,6 +728,7 @@ async function initWhatsAppSocket() {
       }
 
       if (connection === 'open') {
+        consecutive515Count = 0;
         notifySocketReadyForPairing();
         waState.status = 'connected';
         waState.qrCodeUrl = null;
@@ -738,20 +745,32 @@ async function initWhatsAppSocket() {
       } else if (connection === 'close') {
         waState.sock = null;
         isSocketReadyForPairing = false;
-        const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
+        const statusCode =
+          (lastDisconnect?.error as any)?.output?.statusCode ??
+          Number((lastDisconnect?.error as any)?.data?.attrs?.code || 0);
         const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
         const isRestartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
         const shouldReconnect = !isLoggedOut;
         addWaLog(`Conexiune închisă. Status code: ${statusCode}. Auto-reconectare: ${shouldReconnect}`);
 
+        // Wait for any in-flight creds.update write before opening replacement socket
+        await pendingCredsSave.catch(() => {});
+
         if (shouldReconnect) {
           waState.status = 'reconnecting';
-          const delay = isRestartRequired
-            ? 400
-            : Math.min(++waState.reconnectAttempts * 2500, 20_000);
+          let delay = Math.min(++waState.reconnectAttempts * 2500, 20_000);
           if (isRestartRequired) {
-            waState.reconnectAttempts = 0;
-            addWaLog('WhatsApp a confirmat asocierea (515). Se finalizează conectarea...');
+            consecutive515Count += 1;
+            if (consecutive515Count <= 2) {
+              waState.reconnectAttempts = 0;
+              delay = 700;
+              addWaLog('WhatsApp a cerut repornirea fluxului (515). Se finalizează conectarea...');
+            } else {
+              delay = Math.min(consecutive515Count * 3000, 20_000);
+              addWaLog(`WhatsApp a returnat cod 515 repetat (#${consecutive515Count}). Reîncercare în ${Math.round(delay / 1000)}s...`);
+            }
+          } else {
+            consecutive515Count = 0;
           }
           setTimeout(() => {
             if (myInstanceId === activeSocketInstanceId) {
@@ -759,6 +778,7 @@ async function initWhatsAppSocket() {
             }
           }, delay);
         } else {
+          consecutive515Count = 0;
           waState.status = 'disconnected';
           waState.qrCodeUrl = null;
           waState.pairingCode = null;
