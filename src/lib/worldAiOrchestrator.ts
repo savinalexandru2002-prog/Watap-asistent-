@@ -320,10 +320,41 @@ async function callAnthropicDirect(
   return typeof textPart === 'string' && textPart.trim() ? textPart.trim() : null;
 }
 
+export async function callOllamaApi(
+  prompt: string,
+  systemInstruction?: string,
+  model?: string
+): Promise<string | null> {
+  const host = process.env.OLLAMA_HOST;
+  if (!host) return null;
+  const targetModel = model || process.env.OLLAMA_MODEL || 'llama3';
+  try {
+    const res = await fetch(`${host.replace(/\/$/, '')}/api/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: targetModel,
+        prompt: systemInstruction ? `${systemInstruction}\n\n${prompt}` : prompt,
+        stream: false,
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) return null;
+    const json: any = await res.json();
+    return typeof json?.response === 'string' && json.response.trim() ? json.response.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 async function callOpenSourcePollinations(
   prompt: string,
   systemInstruction?: string
 ): Promise<string | null> {
+  // If user configured local Ollama, prioritize it before external Pollinations
+  const ollama = await callOllamaApi(prompt, systemInstruction);
+  if (ollama) return ollama;
+
   try {
     return await callOpenAICompatible(
       'https://text.pollinations.ai/openai',

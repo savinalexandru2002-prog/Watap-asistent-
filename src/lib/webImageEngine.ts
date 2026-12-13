@@ -77,6 +77,18 @@ const KNOWN_THEME_SPECS: PresetSpec[] = [
     },
   },
   {
+    match: /\b(sucubus|succubus|demon\s*girl|morrigan|albedo|demoni|horns|demoness)\b/i,
+    plan: {
+      canonicalQuery: 'succubus anime',
+      secondaryQuery: 'succubus wings horns fantasy',
+      requiredKeywords: ['succubus', 'demon', 'horns', 'wings', 'fantasy', 'anime', 'gothic'],
+      isAnime: true,
+      animeName: 'Succubus',
+      safebooruTag: 'succubus',
+      flickrTags: 'succubus,fantasy,anime,gothic',
+    },
+  },
+  {
     match: /\b(peisaj|natura|natură|landscape|munte|apus)\b/i,
     plan: {
       canonicalQuery: 'mountain sunset landscape',

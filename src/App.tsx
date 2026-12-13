@@ -47,6 +47,7 @@ import { onAuthStateChanged, signInWithPopup, signOut, User as FirebaseUser } fr
 import { ScpMissionControl } from './components/ScpMissionControl.tsx';
 import { AuthGate2027 } from './components/AuthGate2027.tsx';
 import { AutonomousTeamDashboard } from './components/AutonomousTeamDashboard.tsx';
+import { SmartMessagingPanel } from './components/SmartMessagingPanel.tsx';
 import adminAvatar2027 from './assets/images/admin_avatar_2027_1797006931562.jpg';
 
 export interface AppUser {
@@ -61,6 +62,8 @@ export interface VipContact {
   name: string;
   phone?: string;
   addedAt: string;
+  quietFromHour?: number;
+  quietUntilHour?: number;
 }
 
 interface WhatsAppStatus {
@@ -96,6 +99,9 @@ interface AISettings {
   autoAvatarQuery: string;
   autoAvatarIntervalMinutes: number;
   autoUpdateEnabled?: boolean;
+  quietFromHour?: number;
+  quietUntilHour?: number;
+  requireNonVipApproval?: boolean;
 }
 
 interface WorldAiProviderItem {
@@ -311,6 +317,19 @@ export default function App() {
   const [newVipName, setNewVipName] = useState('');
   const [vipActionLoading, setVipActionLoading] = useState(false);
 
+  // Stage 1-4 Dashboard Controls State
+  const [botEnabled, setBotEnabled] = useState<boolean>(true);
+  const [systemAlerts, setSystemAlerts] = useState<Array<{ id: string; severity: string; title: string; message: string; action: string }>>([]);
+  const [dailySummary, setDailySummary] = useState<{
+    date: string;
+    healthScore: number;
+    healthStatus: string;
+    lastRemyVerdict: string;
+    summaryText: string;
+    stats: { repliedCount: number; ignoredCount: number; antispamCount: number; vipCount: number };
+  } | null>(null);
+  const [mobileSimpleView, setMobileSimpleView] = useState<boolean>(false);
+
   // World AI Council & Autonomous Evolution State
   const [worldProviders, setWorldProviders] = useState<WorldAiProviderItem[]>([]);
   const [evolutionHistory, setEvolutionHistory] = useState<AiEvolutionItem[]>([]);
@@ -440,6 +459,7 @@ export default function App() {
     { id: 'Sport', label: 'Sport & Fitness', query: 'boxing fitness gym', group: 'style' },
     { id: 'Muzica', label: 'Rock, Rap & DJ Neon', query: 'electric guitar concert dj neon', group: 'style' },
     { id: 'Minimalist', label: 'Dark Luxury & Obsidian', query: 'minimalist dark obsidian luxury', group: 'style' },
+    { id: 'Succubus', label: '😈 Succubus Fantasy', query: 'succubus anime wings horns', group: 'fantasy' },
   ];
 
   // Multi-AI Settings state
@@ -451,6 +471,9 @@ export default function App() {
     autoAvatarQuery: 'pinterest aesthetic wallpaper',
     autoAvatarIntervalMinutes: 5,
     autoUpdateEnabled: true,
+    quietFromHour: 22,
+    quietUntilHour: 7,
+    requireNonVipApproval: false,
   });
   const [savingSettings, setSavingSettings] = useState(false);
   const [autoTimerSeconds, setAutoTimerSeconds] = useState(300);
@@ -977,6 +1000,7 @@ export default function App() {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       fetchPersistentMessages();
       fetchVipContacts();
+      fetchOverviewTelemetry();
     };
 
     fetchStatus();
@@ -989,6 +1013,7 @@ export default function App() {
     fetchZrokStatus();
     fetchAiStudioStatus();
     fetchSolvedProblemsHistory();
+    fetchOverviewTelemetry();
 
     const fastInterval = setInterval(runFastPoll, 3000);
     const slowInterval = setInterval(runSlowPoll, 8000);
@@ -1056,7 +1081,11 @@ export default function App() {
           systemInstruction: raw.systemInstruction || prev.systemInstruction || '',
           mode: raw.mode || prev.mode || 'world_council',
           autoUpdateEnabled: raw.autoUpdateEnabled ?? prev.autoUpdateEnabled ?? true,
+          quietFromHour: raw.quietFromHour ?? prev.quietFromHour ?? 22,
+          quietUntilHour: raw.quietUntilHour ?? prev.quietUntilHour ?? 7,
+          requireNonVipApproval: raw.requireNonVipApproval ?? prev.requireNonVipApproval ?? false,
         }));
+        if (raw.autoUpdateEnabled !== undefined) setBotEnabled(raw.autoUpdateEnabled !== false);
       }
     } finally {
       inFlightRequestsRef.current.delete('ai_settings');
@@ -1452,6 +1481,60 @@ export default function App() {
     } finally {
       setVipActionLoading(false);
     }
+  };
+
+  const fetchOverviewTelemetry = async () => {
+    try {
+      const [alertsRes, summaryRes, botRes] = await Promise.all([
+        fetchJsonSafe<any>('/api/system/alerts'),
+        fetchJsonSafe<any>('/api/system/daily-summary'),
+        fetchJsonSafe<any>('/api/whatsapp/bot-status'),
+      ]);
+      if (alertsRes.ok && alertsRes.data?.success && Array.isArray(alertsRes.data.alerts)) {
+        setSystemAlerts(alertsRes.data.alerts);
+      }
+      if (summaryRes.ok && summaryRes.data?.success && summaryRes.data.summary) {
+        setDailySummary(summaryRes.data.summary);
+      }
+      if (botRes.ok && botRes.data?.success) {
+        setBotEnabled(botRes.data.botEnabled !== false);
+      }
+    } catch {}
+  };
+
+  const handleToggleBot = async () => {
+    try {
+      const next = !botEnabled;
+      const res = await authedFetch('/api/whatsapp/toggle-bot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: next }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        setBotEnabled(data.botEnabled !== false);
+        setAiSettings((prev) => ({ ...prev, autoUpdateEnabled: data.botEnabled !== false }));
+        setActionNotice({
+          type: 'success',
+          text: data.botEnabled ? '🟢 Răspunsurile automate WhatsApp sunt PORNITE.' : '🔴 Răspunsurile automate WhatsApp sunt OPRITE.',
+        });
+      }
+    } catch {}
+  };
+
+  const handleUpdateVipQuietHours = async (phone: string, fromH?: number, untilH?: number) => {
+    try {
+      const res = await authedFetch('/api/contacts/vip/update-quiet-hours', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone, quietFromHour: fromH, quietUntilHour: untilH }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        setVipContacts(data.contacts);
+        setActionNotice({ type: 'success', text: '🌙 Orele de liniște pentru contactul VIP au fost actualizate.' });
+      }
+    } catch {}
   };
 
   const handleLogin = async () => {
@@ -2022,8 +2105,21 @@ export default function App() {
             </span>
           </div>
 
-          {/* Zone 3: Single Primary Action */}
+          {/* Zone 3: Single Primary Action + Mobile Quick Toggle */}
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setMobileSimpleView((v) => !v)}
+              className={`h-8 px-2.5 rounded-lg border text-xs font-semibold cursor-pointer whitespace-nowrap ${
+                mobileSimpleView
+                  ? 'bg-emerald-500 text-slate-950 border-emerald-500'
+                  : 'bg-[#0B0E14] text-slate-300 border-white/[0.1] hover:text-white'
+              }`}
+              title="Mod simplu de telefon"
+            >
+              📱 {mobileSimpleView ? 'Mod Complet' : 'Telefon'}
+            </button>
+
             {activeTab === 'ai' ? (
               <button
                 type="button"
@@ -2100,53 +2196,179 @@ export default function App() {
         )}
 
         {/* MAIN FLUID WORKSPACE CANVAS */}
-        <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
-          {/* AI STUDIO DIRECT HUB & DAILY GLOBAL AI SYNC STRIP */}
-          <section className="bg-[#0B0E14] border border-white/[0.08] rounded-2xl px-4 py-3.5 sm:px-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-            <div className="min-w-0 space-y-1">
-              <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-emerald-400 tabular-nums">
-                <span>🟢 AI Studio Conectat Direct</span>
-                <span className="text-white/20">·</span>
-                <span>🔐 Secrete Automate (0 Prompts)</span>
-                <span className="text-white/20">·</span>
-                <span className="font-semibold">
-                  🤖 {aiStudioStatus?.totalRosterEngines || worldProviders.length || 14} Motoare Global AI Active ({aiStudioStatus?.totalGlobalCatalogModels || dailySync?.totalKnownModelsOnline || 280}+ modele)
+        <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6 overflow-x-hidden">
+          {/* LIVE SYSTEM ALERTS STRIP (Etapa 1) */}
+          {systemAlerts.length > 0 && (
+            <section className="space-y-2">
+              {systemAlerts.map((al) => (
+                <div
+                  key={al.id}
+                  className={`px-4 py-3 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs ${
+                    al.severity === 'error'
+                      ? 'bg-[#190B0E] border-red-500/40 text-red-200'
+                      : al.severity === 'warning'
+                      ? 'bg-[#1A1508] border-amber-500/40 text-amber-200'
+                      : 'bg-[#0B1612] border-emerald-500/35 text-emerald-200'
+                  }`}
+                >
+                  <div>
+                    <strong className="font-semibold">
+                      {al.severity === 'error' ? '🔴 ' : al.severity === 'warning' ? '⚠️ ' : 'ℹ️ '}
+                      {al.title}:
+                    </strong>{' '}
+                    <span className="text-slate-300">{al.message}</span>
+                  </div>
+                  {al.action === 'view_inbox' && (
+                    <button
+                      type="button"
+                      onClick={() => { setActiveTab('ai'); setAiSubTab('journal'); }}
+                      className="px-3 py-1 bg-emerald-500 text-slate-950 font-semibold rounded-lg text-xs shrink-0 cursor-pointer"
+                    >
+                      Vezi Aprobări
+                    </button>
+                  )}
+                </div>
+              ))}
+            </section>
+          )}
+
+          {/* MOBILE ERGONOMIC SIMPLE VIEW (Etapa 3: Pornit/Oprit/Liniște, sănătate, VIP, verdict Remy, zero scroll lateral) */}
+          {mobileSimpleView && (
+            <section className="bg-[#0B0E14] border border-emerald-500/35 rounded-2xl p-5 space-y-5 animate-fadeIn">
+              <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
+                <div>
+                  <h2 className="font-display text-lg font-bold text-white">📱 Control Rapid Alexia</h2>
+                  <p className="text-xs text-slate-400">Ecran simplu optimizat pentru telefon</p>
+                </div>
+                <span className={`font-mono text-sm font-bold ${
+                  (dailySummary?.healthScore || 0) >= 85 ? 'text-emerald-400' : 'text-amber-400'
+                }`}>
+                  🛡️ {dailySummary?.healthScore ?? '--'}/100
                 </span>
               </div>
-              <p className="text-xs text-slate-300 leading-relaxed">
-                {dailySync?.pageUpdates?.[activeTab]?.summary ||
-                  'Toată aplicația este conectată direct din AI Studio la toți AI-ii globali (Text, Poze, Audio, Video & Auto-Reparare fără limite).'}
-              </p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  onClick={handleToggleBot}
+                  className={`h-14 px-5 rounded-2xl text-sm font-bold flex items-center justify-between cursor-pointer ${
+                    botEnabled
+                      ? 'bg-emerald-500 text-slate-950'
+                      : 'bg-red-950/70 border border-red-500/40 text-red-200'
+                  }`}
+                >
+                  <span>{botEnabled ? '🟢 Răspunsuri PORNITE' : '🔴 Răspunsuri OPRITE'}</span>
+                  <span className="text-xs opacity-80">Apasă</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('autonomous')}
+                  className="h-14 px-5 rounded-2xl bg-[#05070B] border border-white/[0.12] text-white text-sm font-semibold flex items-center justify-between cursor-pointer"
+                >
+                  <span>🧑‍⚖️ Verdict Remy</span>
+                  <span className="font-mono text-emerald-400">{dailySummary?.lastRemyVerdict || 'NEVERIFICAT'}</span>
+                </button>
+
+                <div className="p-4 rounded-2xl bg-[#05070B] border border-white/[0.08] flex items-center justify-between">
+                  <span className="text-xs text-slate-300">🌙 Ore de liniște VIP</span>
+                  <span className="font-mono text-sm font-bold text-amber-300">
+                    {aiSettings.quietFromHour ?? 22}:00 – {String(aiSettings.quietUntilHour ?? 7).padStart(2, '0')}:00
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => { setActiveTab('ai'); setAiSubTab('vip'); setMobileSimpleView(false); }}
+                  className="p-4 rounded-2xl bg-[#05070B] border border-white/[0.08] flex items-center justify-between cursor-pointer"
+                >
+                  <span className="text-xs text-slate-300">👑 Contacte VIP active</span>
+                  <span className="font-mono text-sm font-bold text-amber-400">{vipContacts.length} VIP &rarr;</span>
+                </button>
+              </div>
+
+              {dailySummary && (
+                <div className="p-4 rounded-xl bg-[#05070B] border border-white/[0.08] text-xs text-slate-300 leading-relaxed">
+                  <div className="font-semibold text-white mb-1">📋 Rezumat Azi ({dailySummary.date}):</div>
+                  {dailySummary.summaryText}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* QUICK CONTROL BAR: BOT ON/OFF + QUIET HOURS 22:00-07:00 + DAILY SUMMARY */}
+          <section className="bg-[#0B0E14] border border-white/[0.08] rounded-2xl px-4 py-3.5 sm:px-5 space-y-3">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={handleToggleBot}
+                  className={`h-9 px-4 rounded-xl text-xs font-bold flex items-center gap-2 cursor-pointer ${
+                    botEnabled
+                      ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                      : 'bg-red-950/70 hover:bg-red-900 border border-red-500/40 text-red-200'
+                  }`}
+                >
+                  <span>{botEnabled ? '🟢 Alexia PORNITĂ' : '🔴 Alexia OPRITĂ (STOP)'}</span>
+                </button>
+
+                <div className="flex items-center gap-1.5 bg-[#05070B] px-3 py-1.5 rounded-xl border border-white/[0.08] text-xs">
+                  <span>🌙 Liniște VIP:</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={23}
+                    value={aiSettings.quietFromHour ?? 22}
+                    onChange={(e) => handleSaveAISettings({ quietFromHour: Number(e.target.value) })}
+                    className="w-11 px-1.5 py-0.5 bg-[#0B0E14] border border-white/[0.1] rounded text-center font-mono text-amber-300"
+                  />
+                  <span>–</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={23}
+                    value={aiSettings.quietUntilHour ?? 7}
+                    onChange={(e) => handleSaveAISettings({ quietUntilHour: Number(e.target.value) })}
+                    className="w-11 px-1.5 py-0.5 bg-[#0B0E14] border border-white/[0.1] rounded text-center font-mono text-amber-300"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('autonomous')}
+                  className="h-8 px-3 bg-[#05070B] hover:bg-white/[0.06] border border-white/[0.1] text-emerald-300 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  🏛️ Echipa &amp; Scara ({dailySummary?.lastRemyVerdict || 'Remy'})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('cd')}
+                  className="h-8 px-3 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap"
+                >
+                  🛠️ Auto-Reparare
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRunDailyGlobalSync}
+                  disabled={dailySyncRunning}
+                  className="h-8 px-3 bg-[#05070B] hover:bg-white/[0.06] border border-white/[0.1] text-slate-200 font-semibold text-xs rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${dailySyncRunning ? 'animate-spin' : ''}`} />
+                  <span>{dailySyncRunning ? 'Scanez...' : 'Actualizează AI'}</span>
+                </button>
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => setActiveTab('cd')}
-                className="h-8 px-3 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap"
-              >
-                🛠️ Rezolvă Problemă (Fără Limite)
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTab('ai');
-                  setAiSubTab('council');
-                }}
-                className="h-8 px-3 bg-[#05070B] hover:bg-white/[0.06] border border-white/[0.1] text-slate-200 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap"
-              >
-                🎬 Studio Poze/Audio/Video AI
-              </button>
-              <button
-                type="button"
-                onClick={handleRunDailyGlobalSync}
-                disabled={dailySyncRunning}
-                className="h-8 px-3 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-xs rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${dailySyncRunning ? 'animate-spin' : ''}`} />
-                <span>{dailySyncRunning ? 'Scanez Net + AI...' : 'Actualizează Toți AI'}</span>
-              </button>
-            </div>
+            {dailySummary && (
+              <div className="text-xs text-slate-300 pt-2 border-t border-white/[0.06] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <span>📋 {dailySummary.summaryText}</span>
+                <span className="font-mono text-[11px] text-emerald-400 shrink-0">
+                  Sănătate: {dailySummary.healthScore}/100 ({dailySummary.healthStatus})
+                </span>
+              </div>
+            )}
           </section>
 
           {/* ==================== TAB 1: CONECTARE WHATSAPP ==================== */}
@@ -2705,7 +2927,7 @@ export default function App() {
 
                     <div className="flex flex-wrap gap-1.5 text-xs">
                       {[
-                        { id: 'all', label: 'Toate (26)' },
+                        { id: 'all', label: 'Toate (27)' },
                         { id: 'popular', label: 'Populare' },
                         { id: 'scifi', label: 'Sci-Fi' },
                         { id: 'fantasy', label: 'Fantezie' },
@@ -3773,7 +3995,7 @@ export default function App() {
                     {vipContacts.length > 0 ? (
                       <div className="divide-y divide-white/[0.06]">
                         {vipContacts.map((vip, idx) => (
-                          <div key={vip.jid || idx} className="py-3.5 flex items-center justify-between gap-4">
+                          <div key={vip.jid || idx} className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                             <div className="flex items-center gap-3 min-w-0">
                               <div className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-400 flex items-center justify-center shrink-0">
                                 <Crown className="w-4 h-4" />
@@ -3785,15 +4007,53 @@ export default function App() {
                                 </div>
                               </div>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteVip(vip.jid || vip.name, vip.name)}
-                              disabled={vipActionLoading}
-                              className="h-8 px-3 rounded-lg bg-[#05070B] hover:bg-red-950/50 border border-white/[0.08] hover:border-red-500/40 text-xs text-slate-300 hover:text-red-300 flex items-center gap-1.5 cursor-pointer shrink-0"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                              <span>Elimină</span>
-                            </button>
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              {vip.phone && (
+                                <div className="flex items-center gap-1 bg-[#05070B] px-2.5 py-1 rounded-lg border border-white/[0.08] text-[11px] font-mono">
+                                  <span>🌙</span>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={23}
+                                    placeholder={String(aiSettings.quietFromHour ?? 22)}
+                                    defaultValue={vip.quietFromHour ?? ''}
+                                    onBlur={(e) => {
+                                      const val = e.target.value ? Number(e.target.value) : undefined;
+                                      if (val !== vip.quietFromHour) {
+                                        handleUpdateVipQuietHours(vip.phone!, val, vip.quietUntilHour);
+                                      }
+                                    }}
+                                    className="w-9 bg-[#0B0E14] border border-white/[0.1] rounded text-center text-amber-300"
+                                    title="Oră început liniște VIP"
+                                  />
+                                  <span>-</span>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={23}
+                                    placeholder={String(aiSettings.quietUntilHour ?? 7)}
+                                    defaultValue={vip.quietUntilHour ?? ''}
+                                    onBlur={(e) => {
+                                      const val = e.target.value ? Number(e.target.value) : undefined;
+                                      if (val !== vip.quietUntilHour) {
+                                        handleUpdateVipQuietHours(vip.phone!, vip.quietFromHour, val);
+                                      }
+                                    }}
+                                    className="w-9 bg-[#0B0E14] border border-white/[0.1] rounded text-center text-amber-300"
+                                    title="Oră sfârșit liniște VIP"
+                                  />
+                                </div>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteVip(vip.jid || vip.name, vip.name)}
+                                disabled={vipActionLoading}
+                                className="h-8 px-3 rounded-lg bg-[#05070B] hover:bg-red-950/50 border border-white/[0.08] hover:border-red-500/40 text-xs text-slate-300 hover:text-red-300 flex items-center gap-1.5 cursor-pointer shrink-0"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                                <span>Elimină</span>
+                              </button>
+                            </div>
                           </div>
                         ))}
                       </div>
@@ -3951,6 +4211,14 @@ export default function App() {
                     </div>
                   )}
                 </section>
+              )}
+
+              {/* SMART MESSAGING HUB (Etapa 1-3: Jurnal detaliat căutabil, Aprobare 1-Tap non-VIP, Programate, Memorie, Traducere) */}
+              {aiSubTab === 'journal' && (
+                <SmartMessagingPanel
+                  requireNonVipApproval={Boolean(aiSettings.requireNonVipApproval)}
+                  onToggleRequireNonVipApproval={(next) => handleSaveAISettings({ requireNonVipApproval: next })}
+                />
               )}
             </div>
           )}
