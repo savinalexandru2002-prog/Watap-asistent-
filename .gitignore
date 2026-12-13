@@ -8,3 +8,4 @@ coverage/
 !.env.example
 bin/
 .zrok_data/
+baileys_auth/
