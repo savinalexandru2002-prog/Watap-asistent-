@@ -446,7 +446,7 @@ export default function App() {
     { id: 'StrayKids', label: '⚡ Stray Kids (SKZ)', query: 'Stray Kids SKZ K-Pop', group: 'music' },
     { id: 'BTR_BTS_SKZ', label: '🎶 Big Time Rush + BTS + Stray Kids', query: 'Big Time Rush BTS Stray Kids concert', group: 'music' },
     { id: 'BLACKPINK', label: '🖤💗 BLACKPINK', query: 'BLACKPINK K-Pop stage concert', group: 'music' },
-    { id: 'TWICE', label: '🍭 TWICE & NewJeans', query: 'K-Pop girl group stage neon', group: 'music' },
+    { id: 'TWICE', label: '🍭 TWICE & NewJeans', query: 'TWICE NewJeans K-Pop group', group: 'music' },
     { id: 'Muzica', label: '🎸 Rock, Rap & DJ Neon', query: 'electric guitar concert dj neon', group: 'music' },
     { id: 'PhonkJDM', label: '🏎️ Phonk & JDM Drift', query: 'jdm sports car neon night drift', group: 'music' },
     { id: 'Synthwave', label: '🌆 Synthwave & Retrowave', query: 'synthwave retrowave neon sunset', group: 'music' },
@@ -473,9 +473,9 @@ export default function App() {
     { id: 'AttackOnTitan', label: '🛡️ Attack on Titan', query: 'Attack on Titan Levi anime', group: 'gaming' },
     { id: 'GTA', label: '🌴 GTA & Vice City Neon', query: 'vice city neon palms night car', group: 'gaming' },
     { id: 'Minecraft', label: '🧱 Minecraft Shaders', query: 'minecraft shaders landscape castle', group: 'gaming' },
-    { id: 'Valorant', label: '🎯 Valorant & FPS Neon', query: 'esports gaming setup neon cyber', group: 'gaming' },
-    { id: 'LoL', label: '🏆 League of Legends', query: 'fantasy arena champion neon art', group: 'gaming' },
-    { id: 'SpiderMan', label: '🕷️ Spider-Man & Marvel', query: 'spider hero city skyline night', group: 'gaming' },
+    { id: 'Valorant', label: '🎯 Valorant & FPS Neon', query: 'Valorant Jett gaming neon art', group: 'gaming' },
+    { id: 'LoL', label: '🏆 League of Legends', query: 'League of Legends Arcane champion art', group: 'gaming' },
+    { id: 'SpiderMan', label: '🕷️ Spider-Man & Marvel', query: 'Spider-Man Marvel hero city', group: 'gaming' },
     { id: 'Batman', label: '🦇 Batman & Gotham', query: 'dark gotham city rain night hero', group: 'gaming' },
     { id: 'StarWars', label: '✨ Star Wars & Jedi', query: 'jedi lightsaber galaxy sci-fi', group: 'gaming' },
     { id: 'Hogwarts', label: '🪄 Harry Potter & Hogwarts', query: 'hogwarts wizard castle magic night', group: 'gaming' },
@@ -517,6 +517,22 @@ export default function App() {
     { id: 'Romania', label: '🇷🇴 Castele & Munți România', query: 'romania carpathian mountains bran castle', group: 'style' },
     { id: 'Streetwear', label: '👟 Streetwear & Sneakers', query: 'streetwear urban fashion sneakers neon', group: 'style' },
   ];
+
+  const [customThemes, setCustomThemes] = useState<Array<{ id: string; label: string; query: string; group: string; verifiedWebCount?: number; aiRepaired?: boolean }>>([]);
+  const [newThemeInput, setNewThemeInput] = useState('');
+  const [newThemeGroup, setNewThemeGroup] = useState('popular');
+  const [addingCustomTheme, setAddingCustomTheme] = useState(false);
+  const [verifyingThemes, setVerifyingThemes] = useState(false);
+  const [themeAuditReport, setThemeAuditReport] = useState<any>(null);
+  const [lastSearchVerification, setLastSearchVerification] = useState<{
+    resolvedSubject: string;
+    verifiedHttpCount: number;
+    droppedBrokenCount: number;
+    aiRepaired: boolean;
+    repairNotes?: string;
+    enginesUsed: string[];
+  } | null>(null);
+  const combinedThemes = [...customThemes, ...ALL_THEMES];
 
   // Multi-AI Settings state
   const [aiSettings, setAiSettings] = useState<AISettings>({
@@ -811,6 +827,14 @@ export default function App() {
         if (data.syncedTheme) {
           setAiSettings((prev) => ({ ...prev, autoAvatarQuery: data.syncedTheme }));
         }
+        setLastSearchVerification({
+          resolvedSubject: String(data.resolvedSubject || queryToUse),
+          verifiedHttpCount: Number(data.verifiedHttpCount ?? images10.length),
+          droppedBrokenCount: Number(data.droppedBrokenCount ?? 0),
+          aiRepaired: Boolean(data.aiRepaired),
+          repairNotes: data.repairNotes,
+          enginesUsed: Array.isArray(data.enginesUsed) ? data.enginesUsed : [],
+        });
         setGeneratingAvatar(false);
         return;
       }
@@ -838,17 +862,108 @@ export default function App() {
   };
 
   const handleRandomTheme = () => {
-    const randomTheme = ALL_THEMES[Math.floor(Math.random() * ALL_THEMES.length)];
+    const randomTheme = combinedThemes[Math.floor(Math.random() * combinedThemes.length)];
     setSelectedThemeCategory(randomTheme.id);
     setActiveThemeQuery(randomTheme.query);
     setCustomSearchQuery('');
     loadPinterestGallery(randomTheme.query, false);
-    setActionNotice({ type: 'info', text: `Temă aleatorie activată: "${randomTheme.label}". S-au descărcat 10 imagini noi de pe net și Pinterest 📌.` });
+    setActionNotice({ type: 'info', text: `Temă aleatorie activată: "${randomTheme.label}". S-au verificat 10 imagini noi de pe net.` });
+  };
+
+  const handleAddAndVerifyCustomTheme = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = newThemeInput.trim();
+    if (!raw || addingCustomTheme) return;
+    setAddingCustomTheme(true);
+    try {
+      const res = await authedFetch('/api/ai/custom-themes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ label: raw, query: raw, group: newThemeGroup }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
+        if (Array.isArray(data.themes)) setCustomThemes(data.themes);
+        const created = data.theme;
+        if (created) {
+          setSelectedThemeCategory(created.id);
+          setActiveThemeQuery(created.query);
+        }
+        if (Array.isArray(data.images) && data.images.length > 0) {
+          const images10 = data.images.slice(0, 10);
+          if (Array.isArray(data.imageDetails)) {
+            const nextMap: Record<string, { sourceLabel: string; theme: string; isGenerated?: boolean }> = {};
+            for (const d of data.imageDetails) {
+              if (d?.url) nextMap[d.url] = { sourceLabel: d.sourceLabel || '🌐 Web', theme: d.theme || raw, isGenerated: Boolean(d.isGenerated) };
+            }
+            setImageDetailsMap((prev) => ({ ...prev, ...nextMap }));
+          }
+          setSearchResults(images10);
+          setCurrentAvatarUrl(images10[0]);
+          setAppliedInBatch([]);
+        }
+        setLastSearchVerification({
+          resolvedSubject: String(data.resolvedSubject || raw),
+          verifiedHttpCount: Number(data.verifiedHttpCount ?? 0),
+          droppedBrokenCount: Number(data.droppedBrokenCount ?? 0),
+          aiRepaired: Boolean(data.aiRepaired),
+          repairNotes: data.repairNotes,
+          enginesUsed: Array.isArray(data.enginesUsed) ? data.enginesUsed : [],
+        });
+        setNewThemeInput('');
+        setActionNotice({
+          type: 'success',
+          text: `Tema "${raw}" a fost adăugată și verificată cu toți AI (${data.verifiedHttpCount || 0}/10 poze reale HTTP).`,
+        });
+      } else {
+        setActionNotice({ type: 'error', text: data?.error || 'Nu am putut adăuga tema nouă.' });
+      }
+    } catch {
+      setActionNotice({ type: 'error', text: 'Eroare la verificarea temei noi.' });
+    } finally {
+      setAddingCustomTheme(false);
+    }
+  };
+
+  const handleVerifyAllThemes = async () => {
+    if (verifyingThemes) return;
+    setVerifyingThemes(true);
+    try {
+      const res = await authedFetch('/api/ai/verify-themes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ themes: combinedThemes, countPerTheme: 6, concurrency: 4 }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.report) {
+        setThemeAuditReport(data.report);
+        setActionNotice({
+          type: data.report.failedCount === 0 ? 'success' : 'info',
+          text: `Audit complet (${data.report.totalThemes} teme): ${data.report.passedCount} OK, ${data.report.repairedCount} reparate cu AI, ${data.report.partialCount} parțiale, ${data.report.failedCount} eșuate.`,
+        });
+      } else {
+        setActionNotice({ type: 'error', text: data?.error || 'Verificarea temelor a eșuat.' });
+      }
+    } catch {
+      setActionNotice({ type: 'error', text: 'Eroare la rularea auditului pentru teme.' });
+    } finally {
+      setVerifyingThemes(false);
+    }
   };
 
   useEffect(() => {
-    if (activeTab === 'avatar' && searchResults.length === 0) {
-      loadPinterestGallery(activeThemeQuery || selectedThemeCategory);
+    if (activeTab === 'avatar') {
+      if (searchResults.length === 0) {
+        loadPinterestGallery(activeThemeQuery || selectedThemeCategory);
+      }
+      fetch('/api/ai/custom-themes')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => { if (d?.themes && Array.isArray(d.themes)) setCustomThemes(d.themes); })
+        .catch(() => {});
+      fetch('/api/ai/verify-themes')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => { if (d?.report) setThemeAuditReport(d.report); })
+        .catch(() => {});
     }
   }, [activeTab]);
 
@@ -2997,23 +3112,31 @@ export default function App() {
                   <div className="space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-xs font-semibold text-slate-200 uppercase tracking-wider flex items-center gap-2">
-                        <Flame className="w-4 h-4 text-amber-400" />
-                        <span>Teme &amp; Căutare Web</span>
+                        <span>🔥 Teme &amp; Căutare Web (De Oriunde)</span>
                       </span>
-                      <button
-                        type="button"
-                        onClick={handleRandomTheme}
-                        disabled={generatingAvatar}
-                        className="h-8 px-3 bg-[#05070B] hover:bg-white/[0.06] border border-white/[0.1] text-white rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Shuffle className="w-3.5 h-3.5 text-emerald-400" />
-                        <span>Temă Aleatorie</span>
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleVerifyAllThemes}
+                          disabled={verifyingThemes || generatingAvatar}
+                          className="h-8 px-3 bg-[#05070B] hover:bg-white/[0.06] disabled:opacity-50 border border-emerald-500/35 text-emerald-300 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <span>{verifyingThemes ? '⏳ Verific toate temele...' : `🧪 Verifică & Repară Toate (${combinedThemes.length})`}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleRandomTheme}
+                          disabled={generatingAvatar}
+                          className="h-8 px-3 bg-[#05070B] hover:bg-white/[0.06] border border-white/[0.1] text-white rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <span>🎲 Temă Aleatorie</span>
+                        </button>
+                      </div>
                     </div>
 
                     <div className="flex flex-wrap gap-1.5 text-xs">
                       {[
-                        { id: 'all', label: `Toate (${ALL_THEMES.length})` },
+                        { id: 'all', label: `Toate (${combinedThemes.length})` },
                         { id: 'music', label: '🎵 Muzică & Trupe' },
                         { id: 'popular', label: '🔥 Populare' },
                         { id: 'gaming', label: '🎮 Anime & Gaming' },
@@ -3038,7 +3161,7 @@ export default function App() {
                     </div>
 
                     <div className="flex flex-wrap gap-1.5">
-                      {ALL_THEMES.filter((cat) => themeGroupFilter === 'all' || cat.group === themeGroupFilter).map((cat) => (
+                      {combinedThemes.filter((cat) => themeGroupFilter === 'all' || cat.group === themeGroupFilter).map((cat) => (
                         <button
                           key={cat.id}
                           type="button"
@@ -3072,12 +3195,12 @@ export default function App() {
                       className="flex gap-2"
                     >
                       <div className="relative flex-1">
-                        <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                        <span className="text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 text-xs">🔍</span>
                         <input
                           type="text"
                           value={customSearchQuery}
                           onChange={(e) => setCustomSearchQuery(e.target.value)}
-                          placeholder="Caută temă sau lipește URL direct de imagine (https://...)..."
+                          placeholder="Caută orice pe net (Pinterest, Wallhaven, DuckDuckGo, Reddit, Wiki) sau lipește URL..."
                           className="w-full h-10 pl-9 pr-3 bg-[#05070B] border border-white/[0.1] rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500/60"
                         />
                       </div>
@@ -3086,15 +3209,80 @@ export default function App() {
                         disabled={generatingAvatar}
                         className="h-10 px-4 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold rounded-xl text-xs cursor-pointer shrink-0"
                       >
-                        Caută
+                        Caută &amp; Verifică
                       </button>
                     </form>
+
+                    {/* Add New Custom Theme (Auto-Verified & Repaired with All Global AIs) */}
+                    <form onSubmit={handleAddAndVerifyCustomTheme} className="flex flex-wrap gap-2 items-center bg-[#05070B] border border-white/[0.08] rounded-xl p-2.5">
+                      <input
+                        type="text"
+                        value={newThemeInput}
+                        onChange={(e) => setNewThemeInput(e.target.value)}
+                        placeholder="➕ Adaugă temă nouă (ex: Linkin Park + Evanescence) — verificare & reparare automată cu Toți AI..."
+                        className="flex-1 min-w-[200px] h-8 px-3 bg-[#0B0F17] border border-white/[0.08] rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500/60"
+                      />
+                      <select
+                        value={newThemeGroup}
+                        onChange={(e) => setNewThemeGroup(e.target.value)}
+                        className="h-8 px-2.5 bg-[#0B0F17] border border-white/[0.08] rounded-lg text-xs text-slate-200 focus:outline-none"
+                      >
+                        <option value="music">🎵 Muzică</option>
+                        <option value="popular">🔥 Populare</option>
+                        <option value="gaming">🎮 Anime/Gaming</option>
+                        <option value="scifi">🚀 Sci-Fi</option>
+                        <option value="fantasy">🐉 Fantezie</option>
+                        <option value="anomalies">☢️ Anomalii</option>
+                        <option value="style">✨ Stil</option>
+                      </select>
+                      <button
+                        type="submit"
+                        disabled={addingCustomTheme || !newThemeInput.trim()}
+                        className="h-8 px-3 bg-emerald-500/20 hover:bg-emerald-500/30 disabled:opacity-50 border border-emerald-500/40 text-emerald-300 font-semibold rounded-lg text-xs cursor-pointer shrink-0"
+                      >
+                        {addingCustomTheme ? '⏳ Verific cu AI...' : '➕ Adaugă & Verifică'}
+                      </button>
+                    </form>
+
+                    {lastSearchVerification && (
+                      <div className="text-[11px] bg-[#05070B] border border-white/[0.08] rounded-xl px-3 py-2 text-slate-300 flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          ✅ Subiect verificat: <strong className="text-emerald-300">{lastSearchVerification.resolvedSubject}</strong>
+                          {' · '}
+                          <span>{lastSearchVerification.verifiedHttpCount}/10 poze reale HTTP verificate</span>
+                          {lastSearchVerification.droppedBrokenCount > 0 && (
+                            <span className="text-amber-300"> ({lastSearchVerification.droppedBrokenCount} link-uri moarte eliminate)</span>
+                          )}
+                        </span>
+                        {lastSearchVerification.aiRepaired && (
+                          <span className="text-emerald-400 font-medium">
+                            🛠️ {lastSearchVerification.repairNotes || 'Verificat și reparat cu Toți AI Global'}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {themeAuditReport && (
+                      <details className="bg-[#05070B] border border-white/[0.08] rounded-xl p-2.5 text-xs text-slate-300">
+                        <summary className="cursor-pointer font-semibold text-emerald-300 select-none">
+                          🧪 Ultimul audit teme ({themeAuditReport.totalThemes} teme): {themeAuditReport.passedCount} OK · {themeAuditReport.repairedCount} reparate AI · {themeAuditReport.partialCount} parțiale · {themeAuditReport.failedCount} eșuate
+                        </summary>
+                        <div className="mt-2 max-h-48 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">
+                          {(themeAuditReport.results || []).map((r: any) => (
+                            <div key={r.id} className="px-2 py-1 rounded bg-[#0B0F17] border border-white/[0.06] flex items-center justify-between gap-2">
+                              <span className="truncate">{r.status === 'passed' ? '✅' : r.status === 'repaired' ? '🛠️' : r.status === 'partial' ? '⚠️' : '❌'} {r.label} → {r.resolvedSubject}</span>
+                              <span className="font-mono text-slate-400 shrink-0">{r.verifiedWebCount} web</span>
+                            </div>
+                          ))}
+                        </div>
+                      </details>
+                    )}
 
                     {/* 10-image multi-source web gallery with 1-click hover select */}
                     <div className="space-y-3 pt-1">
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                         <span className="font-mono text-slate-300 tabular-nums">
-                          Lot #{galleryPageOffset + 1} · {appliedInBatch.length}/{Math.min(10, searchResults.length) || 10} aplicate · 📌 Pinterest &amp; Web
+                          Lot #{galleryPageOffset + 1} · {appliedInBatch.length}/{Math.min(10, searchResults.length) || 10} aplicate · 🌐 De Oriunde de pe Net
                         </span>
                         <div className="flex flex-wrap items-center gap-3">
                           <label className="flex items-center gap-1.5 text-[11px] text-emerald-300 cursor-pointer">

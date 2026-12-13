@@ -50,6 +50,7 @@ import {
   fetchVerifiedImageBuffer,
   createCustomFallbackImageJpeg,
   buildGeneratedImageEndpointUrl,
+  verifyAndRepairThemeList,
 } from './src/lib/webImageEngine.ts';
 import { requireAdmin } from './src/middleware/auth.ts';
 import { telegramManager } from './src/lib/telegramManager.ts';
@@ -3506,7 +3507,7 @@ Text de tradus:
     }
   });
 
-  // ==================== 2. MULTI-SOURCE WEB IMAGE GALLERY + BESPOKE CREATOR FALLBACK ====================
+  // ==================== 2. MULTI-SOURCE WEB IMAGE GALLERY + GLOBAL AI VERIFY & REPAIR ====================
   app.post('/api/ai/search-images', async (req, res) => {
     try {
       const {
@@ -3523,6 +3524,8 @@ Text de tradus:
         count: 10,
         excludeUrls: Array.isArray(excludeUrls) ? excludeUrls : [],
         multiTheme: Boolean(multiTheme),
+        verifyHttp: true,
+        autoRepairWithAi: true,
         aiClient: ai,
         unavailableIds: unavailableModelIds,
       });
@@ -3536,9 +3539,13 @@ Text de tradus:
         enginesUsed: searchResult.enginesConsulted,
         resolvedSubject: searchResult.resolvedPlan.canonicalQuery,
         usedFallbackCreation: searchResult.usedFallbackCreation,
+        aiRepaired: searchResult.aiRepaired,
+        repairNotes: searchResult.repairNotes,
+        verifiedHttpCount: searchResult.verifiedHttpCount,
+        droppedBrokenCount: searchResult.droppedBrokenCount,
         syncedTheme: cleanQuery,
         totalFetched: searchResult.urls.length,
-        mode: 'GLOBAL_AI_SUBJECT_LOCKED_GALLERY',
+        mode: 'GLOBAL_AI_VERIFIED_MULTI_WEB',
       });
     } catch {
       const fallbackUrls = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((i) =>
@@ -3558,8 +3565,142 @@ Text de tradus:
         syncedTheme: 'peisaj natura',
         totalFetched: 10,
         usedFallbackCreation: true,
+        aiRepaired: false,
+        verifiedHttpCount: 0,
+        droppedBrokenCount: 0,
         mode: 'LOCAL_CREATOR_FALLBACK',
       });
+    }
+  });
+
+  app.get('/api/ai/custom-themes', async (_req, res) => {
+    try {
+      const raw = await getSetting('custom_avatar_themes');
+      const themes = raw ? JSON.parse(raw) : [];
+      res.json({ success: true, themes: Array.isArray(themes) ? themes : [] });
+    } catch {
+      res.json({ success: true, themes: [] });
+    }
+  });
+
+  app.post('/api/ai/custom-themes', requireAdmin, async (req, res) => {
+    try {
+      const labelInput = String(req.body?.label || req.body?.query || '').trim();
+      const queryInput = String(req.body?.query || labelInput).trim();
+      const groupInput = String(req.body?.group || 'popular').trim() || 'popular';
+      if (!queryInput) {
+        return res.status(400).json({ success: false, error: 'Introdu numele sau termenul temei noi.' });
+      }
+
+      // Immediately verify & repair the new theme using ALL Global Web Sources + Multi-AI Swarm
+      const searchResult = await searchWebImagesMultiSource({
+        query: queryInput,
+        offset: 0,
+        count: 10,
+        multiTheme: true,
+        verifyHttp: true,
+        autoRepairWithAi: true,
+        aiClient: ai,
+        unavailableIds: unavailableModelIds,
+      });
+
+      const resolvedQuery =
+        searchResult.resolvedPlan?.canonicalQuery && searchResult.resolvedPlan.canonicalQuery.length >= 2
+          ? searchResult.resolvedPlan.canonicalQuery
+          : queryInput;
+
+      const themeEntry = {
+        id: `custom_${Date.now()}`,
+        label: labelInput.startsWith('✨') || /\p{Emoji}/u.test(labelInput) ? labelInput : `✨ ${labelInput}`,
+        query: resolvedQuery,
+        originalQuery: queryInput,
+        group: groupInput,
+        verifiedWebCount: searchResult.verifiedHttpCount,
+        aiRepaired: searchResult.aiRepaired,
+        repairNotes: searchResult.repairNotes || '',
+        enginesUsed: searchResult.enginesConsulted,
+        createdAt: new Date().toISOString(),
+      };
+
+      const raw = await getSetting('custom_avatar_themes').catch(() => '[]');
+      const existing = Array.isArray(JSON.parse(raw || '[]')) ? JSON.parse(raw || '[]') : [];
+      const deduped = [themeEntry, ...existing.filter((t: any) => String(t?.query || '').toLowerCase() !== resolvedQuery.toLowerCase())].slice(0, 50);
+      await setSetting('custom_avatar_themes', JSON.stringify(deduped));
+
+      res.json({
+        success: true,
+        theme: themeEntry,
+        themes: deduped,
+        images: searchResult.urls,
+        imageDetails: searchResult.images,
+        sourceCounts: searchResult.sourceCounts,
+        resolvedSubject: searchResult.resolvedPlan.canonicalQuery,
+        aiRepaired: searchResult.aiRepaired,
+        repairNotes: searchResult.repairNotes,
+        verifiedHttpCount: searchResult.verifiedHttpCount,
+        droppedBrokenCount: searchResult.droppedBrokenCount,
+        enginesUsed: searchResult.enginesConsulted,
+      });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || 'Eroare la adăugarea și verificarea temei' });
+    }
+  });
+
+  app.delete('/api/ai/custom-themes/:id', requireAdmin, async (req, res) => {
+    try {
+      const targetId = String(req.params.id || '').trim();
+      const raw = await getSetting('custom_avatar_themes').catch(() => '[]');
+      const existing = Array.isArray(JSON.parse(raw || '[]')) ? JSON.parse(raw || '[]') : [];
+      const next = existing.filter((t: any) => String(t?.id || '') !== targetId);
+      await setSetting('custom_avatar_themes', JSON.stringify(next));
+      res.json({ success: true, themes: next });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || 'Delete error' });
+    }
+  });
+
+  app.get('/api/ai/verify-themes', async (_req, res) => {
+    try {
+      const raw = await getSetting('theme_audit_report');
+      const report = raw ? JSON.parse(raw) : null;
+      res.json({ success: true, report });
+    } catch {
+      res.json({ success: true, report: null });
+    }
+  });
+
+  app.post('/api/ai/verify-themes', requireAdmin, async (req, res) => {
+    try {
+      const incomingThemes = Array.isArray(req.body?.themes) ? req.body.themes : [];
+      const countPerTheme = Math.max(3, Math.min(10, Number(req.body?.countPerTheme || 6)));
+      const concurrency = Math.max(1, Math.min(6, Number(req.body?.concurrency || 4)));
+      if (incomingThemes.length === 0) {
+        return res.status(400).json({ success: false, error: 'Trimite lista de teme (themes) pentru verificare.' });
+      }
+
+      const cleanThemes = incomingThemes.slice(0, 100).map((t: any, idx: number) => ({
+        id: String(t?.id || `theme_${idx}`),
+        label: String(t?.label || t?.query || `Theme ${idx + 1}`),
+        query: String(t?.query || t?.label || '').trim(),
+      })).filter((t: any) => t.query.length > 0);
+
+      const report = await verifyAndRepairThemeList({
+        themes: cleanThemes,
+        aiClient: ai,
+        unavailableIds: unavailableModelIds,
+        countPerTheme,
+        concurrency,
+      });
+
+      const payload = {
+        ...report,
+        verifiedAt: new Date().toISOString(),
+      };
+      await setSetting('theme_audit_report', JSON.stringify(payload)).catch(() => {});
+
+      res.json({ success: true, report: payload });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || 'Theme verification failed' });
     }
   });
 
