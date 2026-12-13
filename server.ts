@@ -730,12 +730,16 @@ async function initWhatsAppSocket() {
           isFromMe: Boolean(m.key.fromMe),
         }).catch(() => null);
 
-        const aiSettings = await getAiSettings();
-        const vips = await getVipContacts();
-        const isVip = vips.some((v) => v.active && v.phone.replace(/\D/g, '') === senderPhone.replace(/\D/g, ''));
+        const aiSettings = await getAiSettings().catch(() => DEFAULT_AI_SETTINGS);
+        if (aiSettings.autoUpdateEnabled === false) {
+          addWaLog(`⏸️ Mesaj ignorat (răspunsurile automate sunt OPRITE din buton).`);
+          continue;
+        }
 
-        if (aiSettings.vipOnly && !isVip && !isMentionedAlexandru && !m.key.fromMe) {
-          addWaLog(`⏭️ Ignorat (mod VIP-only activ și mesajul nu menționează @Alexandru).`);
+        // CERINȚĂ NOUĂ: "Fa să răspundă doar la @Alexandru"
+        // Botul va răspunde EXCLUSIV și doar atunci când mesajul conține mențiunea explicită @Alexandru sau @Alex.
+        if (!isMentionedAlexandru) {
+          addWaLog(`⏭️ Ignorat (mesajul nu conține mențiunea @Alexandru).`);
           continue;
         }
 
@@ -1500,6 +1504,29 @@ async function startServer() {
       });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message || 'Eroare la rezolvarea problemei.' });
+    }
+  });
+
+  // WhatsApp Bot On/Off Switch ("buton de pornire și oprire a mesajelor")
+  app.get('/api/whatsapp/bot-status', async (req, res) => {
+    try {
+      const s = await getAiSettings();
+      res.json({ success: true, botEnabled: s.autoUpdateEnabled !== false });
+    } catch {
+      res.json({ success: true, botEnabled: true });
+    }
+  });
+
+  app.post('/api/whatsapp/toggle-bot', requireAdmin, async (req, res) => {
+    try {
+      const current = await getAiSettings();
+      const nextState = req.body?.enabled !== undefined ? Boolean(req.body.enabled) : !(current.autoUpdateEnabled !== false);
+      const merged = { ...current, autoUpdateEnabled: nextState };
+      await setSetting('ai_settings', JSON.stringify(merged));
+      addWaLog(nextState ? '🟢 Răspunsurile automate au fost PORNITE.' : '🔴 Răspunsurile automate au fost OPRITE.');
+      res.json({ success: true, botEnabled: nextState, message: nextState ? 'Mesajele automate sunt pornite.' : 'Mesajele automate sunt oprite.' });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || 'Eroare la comutarea stării botului.' });
     }
   });
 
