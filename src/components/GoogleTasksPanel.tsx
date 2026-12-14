@@ -117,12 +117,7 @@ export const GoogleTasksPanel: React.FC = () => {
     setNotes('');
     setDueDate('');
     setShowForm(false);
-    showNotice('success', `🚀 Sarcina "${newTask.title}" a fost creată și preluată instant de ${assignedAi}! Execuție în curs...`);
-
-    // Simulate autonomous execution & notification feedback
-    setTimeout(() => {
-      showNotice('success', `⚡ Execuție finalizată cu succes pentru: "${newTask.title}" (${assignedAi})!`);
-    }, 1800);
+    showNotice('info', `📝 Sarcina "${newTask.title}" a fost salvată (Simulare — nu se execută nimic în server).`);
   };
 
   const handleToggleStatus = (id: string) => {
