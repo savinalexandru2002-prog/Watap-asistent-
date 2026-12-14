@@ -49,6 +49,8 @@ import { AuthGate2027 } from './components/AuthGate2027.tsx';
 import { AutonomousTeamDashboard } from './components/AutonomousTeamDashboard.tsx';
 import { SmartMessagingPanel } from './components/SmartMessagingPanel.tsx';
 import { TelegramPanel } from './components/TelegramPanel.tsx';
+import { GoogleTasksPanel } from './components/GoogleTasksPanel.tsx';
+import { SocialAvatarLookup } from './components/SocialAvatarLookup.tsx';
 import adminAvatar2027 from './assets/images/admin_avatar_2027_1797006931562.jpg';
 
 export interface AppUser {
@@ -157,7 +159,7 @@ export interface SystemVerificationReportData {
 }
 
 type DailySyncPageId = 'connect' | 'avatar' | 'ai' | 'scp' | 'cd' | 'zrok';
-type AppPageId = DailySyncPageId | 'autonomous' | 'telegram';
+type AppPageId = DailySyncPageId | 'autonomous' | 'telegram' | 'tasks';
 
 interface DailyGlobalSyncData {
   dateKey: string;
@@ -436,6 +438,7 @@ export default function App() {
   const [seenGalleryUrls, setSeenGalleryUrls] = useState<string[]>([]);
   const [autoNextBatchAfter5, setAutoNextBatchAfter5] = useState(true);
   const [themeGroupFilter, setThemeGroupFilter] = useState<'all' | 'music' | 'popular' | 'gaming' | 'scifi' | 'fantasy' | 'anomalies' | 'style'>('all');
+  const [avatarSubTab, setAvatarSubTab] = useState<'studio' | 'social'>('studio');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const avatarInitializedRef = useRef(false);
 
@@ -2122,6 +2125,13 @@ export default function App() {
     { id: 'scp', label: 'S.C.P. Mission PC', mobileLabel: 'S.C.P.', hint: 'SCiPNET', icon: Radar },
     { id: 'cd', label: 'Terminal cd OS', mobileLabel: 'Term cd', hint: 'v3.8', icon: Terminal },
     { id: 'zrok', label: 'Tunel Zrok & QR', mobileLabel: 'Zrok', hint: zrokStatus?.isRunning ? 'Live' : 'Tunel', icon: Globe },
+    {
+      id: 'tasks',
+      label: 'Google Tasks Sync',
+      mobileLabel: 'Tasks',
+      hint: 'Workspace',
+      emoji: '📝',
+    },
   ];
 
   const activeNav = NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0];
@@ -3003,30 +3013,59 @@ export default function App() {
                 <div>
                   <h2 className="font-display text-xl font-semibold text-white flex items-center gap-2">
                     <Sparkles className="w-5 h-5 text-amber-400" />
-                    <span>Studio Poză de Profil WhatsApp</span>
+                    <span>Studio Poză de Profil WhatsApp & Social Sync</span>
                   </h2>
                   <p className="text-xs text-slate-400 mt-1">
-                    Loturi automate de 5 imagini tematice · Conversie automată 640×640 JPEG fără erori de decodare
+                    Loturi automate de 5 imagini tematice · Preluare avatare din rețele sociale (email / telefon) · Format 640×640 JPEG
                   </p>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-3 text-xs font-mono tabular-nums">
-                  <span className={status.isConnected ? 'text-emerald-400' : 'text-amber-400'}>
-                    {status.isConnected ? `● WhatsApp (+${status.userPhone})` : '○ Salvare Profil Locală'}
-                  </span>
-                  <span className="text-white/15">·</span>
-                  {status.avatarCooldownRemaining && status.avatarCooldownRemaining > 0 ? (
-                    <span className="text-amber-300">Pauză WhatsApp: {status.avatarCooldownRemaining}s</span>
-                  ) : (
-                    <span className="text-emerald-400 flex items-center gap-1.5">
-                      <ShieldCheck className="w-3.5 h-3.5" />
-                      <span>Gata de aplicare</span>
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex items-center bg-[#05070B] p-1 rounded-xl border border-white/[0.08] gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setAvatarSubTab('studio')}
+                      className={`h-8 px-3.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                        avatarSubTab === 'studio' ? 'bg-white/[0.1] text-white' : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <span>🎨</span>
+                      <span>Studio Teme & Loturi</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAvatarSubTab('social')}
+                      className={`h-8 px-3.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                        avatarSubTab === 'social' ? 'bg-purple-600/30 text-purple-200 border border-purple-500/40' : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <span>🔍</span>
+                      <span>Preluare Social (Email / Tel)</span>
+                    </button>
+                  </div>
+
+                  <div className="hidden sm:flex items-center gap-2 text-xs font-mono tabular-nums">
+                    <span className={status.isConnected ? 'text-emerald-400' : 'text-amber-400'}>
+                      {status.isConnected ? `● WhatsApp (+${status.userPhone})` : '○ Salvare Profil'}
                     </span>
-                  )}
+                  </div>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+              {avatarSubTab === 'social' ? (
+                <SocialAvatarLookup
+                  authedFetch={authedFetch}
+                  onSelectAvatar={(url) => {
+                    setCurrentAvatarUrl(url);
+                    setAvatarSubTab('studio');
+                    setActionNotice({ type: 'success', text: 'Imaginea preluată din social a fost încărcată în Studio!' });
+                  }}
+                  defaultEmail={user?.email || ''}
+                  defaultPhone={status.userPhone || '40751391684'}
+                  isWhatsAppConnected={status.isConnected}
+                />
+              ) : (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
                 {/* Left 4-Col Preview Column */}
                 <div className="lg:col-span-4 space-y-5 lg:pr-8 lg:border-r lg:border-white/[0.07]">
                   <div className="flex items-center justify-between text-[11px] font-mono text-slate-400">
@@ -3085,6 +3124,15 @@ export default function App() {
                     >
                       <Upload className="w-3.5 h-3.5 text-emerald-400" />
                       <span>Încarcă din Dispozitiv (Orice Format)</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setAvatarSubTab('social')}
+                      className="w-full h-10 bg-[#141A23] hover:bg-[#1E2633] text-purple-300 border border-purple-500/30 text-xs font-semibold rounded-xl flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                    >
+                      <span>🔍</span>
+                      <span>Preluare din Social (Email / Tel)</span>
                     </button>
 
                     <button
@@ -3471,8 +3519,9 @@ export default function App() {
                   </div>
                 </div>
               </div>
-            </section>
-          )}
+            )}
+          </section>
+        )}
 
           {/* ==================== TAB 3: ASISTENȚI AI, VIP & JURNAL ==================== */}
           {activeTab === 'ai' && (
@@ -5135,13 +5184,20 @@ export default function App() {
               <TelegramPanel />
             </div>
           )}
+
+          {/* ==================== TAB 9: GOOGLE TASKS WORKSPACE ==================== */}
+          {activeTab === 'tasks' && (
+            <div className="space-y-6 animate-fadeIn">
+              <GoogleTasksPanel />
+            </div>
+          )}
         </main>
       </div>
 
       {/* ==================== MOBILE BOTTOM ERGONOMIC TAB BAR ==================== */}
       <nav
         aria-label="Navigație Mobil"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-[#05070B]/95 backdrop-blur-md border-t border-white/[0.08] grid grid-cols-8 items-center px-1"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-[#05070B]/95 backdrop-blur-md border-t border-white/[0.08] flex items-center overflow-x-auto px-1.5 gap-1 scrollbar-none"
       >
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
@@ -5152,7 +5208,7 @@ export default function App() {
               key={item.id}
               type="button"
               onClick={() => setActiveTab(item.id)}
-              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors ${
+              className={`min-h-[44px] min-w-[54px] shrink-0 flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors ${
                 isActive ? (isScp ? 'text-amber-400' : 'text-emerald-400') : 'text-slate-500 hover:text-slate-300'
               }`}
             >

@@ -54,6 +54,7 @@ import {
 } from './src/lib/webImageEngine.ts';
 import { requireAdmin } from './src/middleware/auth.ts';
 import { telegramManager } from './src/lib/telegramManager.ts';
+import { searchSocialProfiles } from './src/lib/socialAvatarService.ts';
 
 dotenv.config();
 
@@ -148,14 +149,48 @@ function addWaLog(msg: string) {
   if (waState.logs.length > 120) waState.logs.pop();
 }
 
-function cleanAuthDir() {
+async function backupCredsToDb() {
+  try {
+    const credsPath = path.join(AUTH_DIR, 'creds.json');
+    if (fs.existsSync(credsPath)) {
+      const data = await fs.promises.readFile(credsPath, 'utf-8');
+      if (data && data.length > 50) {
+        await setSetting('baileys_creds_v2', data);
+      }
+    }
+  } catch {}
+}
+
+async function restoreCredsFromDbIfMissing(): Promise<boolean> {
+  try {
+    const credsPath = path.join(AUTH_DIR, 'creds.json');
+    if (!fs.existsSync(credsPath)) {
+      const backup = await getSetting('baileys_creds_v2');
+      if (backup && typeof backup === 'string' && backup.length > 50) {
+        if (!fs.existsSync(AUTH_DIR)) {
+          fs.mkdirSync(AUTH_DIR, { recursive: true });
+        }
+        await fs.promises.writeFile(credsPath, backup, 'utf-8');
+        addWaLog('Sesiunea WhatsApp a fost restaurată cu succes din baza de date persistentă.');
+        return true;
+      }
+    }
+  } catch {}
+  return false;
+}
+
+function cleanAuthDir(clearDbBackup = false) {
   try {
     if (fs.existsSync(AUTH_DIR)) {
       const files = fs.readdirSync(AUTH_DIR);
       for (const file of files) {
         fs.rmSync(path.join(AUTH_DIR, file), { recursive: true, force: true });
       }
-      addWaLog('Folderul de sesiune baileys_auth a fost curățat complet.');
+      addWaLog('Folderul de sesiune baileys_auth a fost curățat.');
+    }
+    if (clearDbBackup) {
+      setSetting('baileys_creds_v2', '').catch(() => {});
+      addWaLog('Backupul de sesiune din baza de date a fost resetat.');
     }
   } catch (err: any) {
     console.error('Eroare curățare baileys_auth:', err?.message || err);
@@ -639,6 +674,19 @@ let activeSocketInstanceId = 0;
 let isSocketReadyForPairing = false;
 let pairingReadyWaiters: Array<() => void> = [];
 let consecutive515Count = 0;
+let consecutive401Count = 0;
+let waHeartbeatTimer: NodeJS.Timeout | null = null;
+
+function ensureWhatsAppHeartbeat() {
+  if (waHeartbeatTimer) return;
+  waHeartbeatTimer = setInterval(async () => {
+    try {
+      if (waState.status === 'connected' && waState.sock) {
+        await waState.sock.sendPresenceUpdate('available');
+      }
+    } catch {}
+  }, 25_000);
+}
 
 function notifySocketReadyForPairing() {
   isSocketReadyForPairing = true;
@@ -648,7 +696,7 @@ function notifySocketReadyForPairing() {
   }
 }
 
-function waitForSocketReadyForPairing(timeoutMs = 12_000): Promise<boolean> {
+function waitForSocketReadyForPairing(timeoutMs = 15_000): Promise<boolean> {
   if (isSocketReadyForPairing && waState.sock) return Promise.resolve(true);
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
@@ -671,8 +719,11 @@ async function initWhatsAppSocket() {
   let pendingCredsSave: Promise<void> = Promise.resolve();
 
   try {
-    addWaLog('Se inițializează sesiunea WhatsApp Baileys...');
+    addWaLog('Se inițializează sesiunea WhatsApp Baileys 24/7...');
     waState.status = 'connecting';
+
+    // Restore credentials from cloud database if local auth folder is fresh or missing
+    await restoreCredsFromDbIfMissing();
 
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
     const { version, isLatest } = await fetchLatestBaileysVersion().catch(() => ({
@@ -698,6 +749,9 @@ async function initWhatsAppSocket() {
       generateHighQualityLinkPreview: true,
       syncFullHistory: false,
       markOnlineOnConnect: true,
+      keepAliveIntervalMs: 25_000,
+      retryRequestDelayMs: 300,
+      maxMsgRetryCount: 5,
       connectTimeoutMs: 60_000,
       defaultQueryTimeoutMs: 60_000,
     });
@@ -709,9 +763,17 @@ async function initWhatsAppSocket() {
 
     waState.sock = sock;
 
+    if (sock.ws && typeof sock.ws.on === 'function') {
+      sock.ws.on('open', () => {
+        notifySocketReadyForPairing();
+      });
+    }
+
     sock.ev.on('creds.update', async () => {
       if (myInstanceId !== activeSocketInstanceId) return;
-      pendingCredsSave = Promise.resolve(saveCreds()).catch(() => {});
+      pendingCredsSave = Promise.resolve(saveCreds())
+        .then(() => backupCredsToDb())
+        .catch(() => {});
       await pendingCredsSave;
     });
 
@@ -721,15 +783,21 @@ async function initWhatsAppSocket() {
 
       if (qr) {
         consecutive515Count = 0;
+        consecutive401Count = 0;
         try {
           waState.qrCodeUrl = await QRCode.toDataURL(qr, { margin: 2, scale: 6 });
-          addWaLog('Cod QR real generat și socket pregătit pentru asociere.');
+          addWaLog('Cod QR generat și socket pregătit pentru conectare.');
         } catch {}
+        notifySocketReadyForPairing();
+      }
+
+      if (connection === 'connecting' || connection === 'open') {
         notifySocketReadyForPairing();
       }
 
       if (connection === 'open') {
         consecutive515Count = 0;
+        consecutive401Count = 0;
         notifySocketReadyForPairing();
         waState.status = 'connected';
         waState.qrCodeUrl = null;
@@ -742,6 +810,9 @@ async function initWhatsAppSocket() {
         waState.userPhone = jid.split(':')[0] || '40751391684';
         waState.userName = sock.user?.name || 'Alexandru';
 
+        ensureWhatsAppHeartbeat();
+        backupCredsToDb().catch(() => {});
+
         addWaLog(`Conectat cu succes la WhatsApp ca ${waState.userName} (${waState.userPhone})`);
       } else if (connection === 'close') {
         waState.sock = null;
@@ -749,25 +820,35 @@ async function initWhatsAppSocket() {
         const statusCode =
           (lastDisconnect?.error as any)?.output?.statusCode ??
           Number((lastDisconnect?.error as any)?.data?.attrs?.code || 0);
-        const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
+
+        const is401 = statusCode === 401 || statusCode === DisconnectReason.loggedOut;
         const isRestartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
-        const shouldReconnect = !isLoggedOut;
-        addWaLog(`Conexiune închisă. Status code: ${statusCode}. Auto-reconectare: ${shouldReconnect}`);
+
+        if (is401) {
+          consecutive401Count++;
+        }
+
+        // If 401 occurs repeatedly, the stored credentials have been invalidated/logged out by WhatsApp.
+        // We evict the stale creds from DB (cleanAuthDir(true)) so a fresh QR and pairing code can be generated immediately.
+        const shouldCleanStaleCreds = is401 && consecutive401Count >= 2;
+        const shouldReconnect = !shouldCleanStaleCreds && !is401;
+
+        addWaLog(`Conexiune WhatsApp întreruptă (cod: ${statusCode}, 401s: ${consecutive401Count}, 515s: ${consecutive515Count}). Auto-reconectare: ${shouldReconnect}`);
 
         // Wait for any in-flight creds.update write before opening replacement socket
         await pendingCredsSave.catch(() => {});
 
         if (shouldReconnect) {
           waState.status = 'reconnecting';
-          let delay = Math.min(++waState.reconnectAttempts * 2500, 20_000);
+          let delay = Math.min(++waState.reconnectAttempts * 2000, 16_000);
           if (isRestartRequired) {
             consecutive515Count += 1;
             if (consecutive515Count <= 2) {
               waState.reconnectAttempts = 0;
-              delay = 700;
-              addWaLog('WhatsApp a cerut repornirea fluxului (515). Se finalizează conectarea...');
+              delay = 600;
+              addWaLog('WhatsApp a cerut reluarea fluxului (515). Se finalizează conectarea...');
             } else {
-              delay = Math.min(consecutive515Count * 3000, 20_000);
+              delay = Math.min(consecutive515Count * 2500, 16_000);
               addWaLog(`WhatsApp a returnat cod 515 repetat (#${consecutive515Count}). Reîncercare în ${Math.round(delay / 1000)}s...`);
             }
           } else {
@@ -780,17 +861,18 @@ async function initWhatsAppSocket() {
           }, delay);
         } else {
           consecutive515Count = 0;
+          consecutive401Count = 0;
           waState.status = 'disconnected';
           waState.qrCodeUrl = null;
           waState.pairingCode = null;
           waState.pairingPhone = null;
-          cleanAuthDir();
-          addWaLog('Sesiune deconectată (logged out). Se pornește o sesiune nouă curată...');
+          cleanAuthDir(true);
+          addWaLog('Sesiune reinițializată pe curat. Se generează cod QR nou și socket pentru asociere...');
           setTimeout(() => {
             if (myInstanceId === activeSocketInstanceId && !isInitializingWhatsApp) {
               initWhatsAppSocket().catch(() => {});
             }
-          }, 1500);
+          }, 1200);
         }
       }
     });
@@ -4074,7 +4156,7 @@ Text de tradus:
     }
     const { cleanAuth } = req.body || {};
     if (cleanAuth || waState.status === 'disconnected') {
-      cleanAuthDir();
+      cleanAuthDir(Boolean(cleanAuth));
     }
     waState.pairingCode = null;
     waState.pairingPhone = null;
@@ -4135,14 +4217,14 @@ Text de tradus:
           } catch {}
           waState.sock = null;
         }
-        cleanAuthDir();
+        cleanAuthDir(true);
         waState.qrCodeUrl = null;
         waState.pairingCode = null;
         waState.pairingPhone = cleanPhone;
         waState.connectionMethod = 'pairing';
 
         await initWhatsAppSocket();
-        const ready = await waitForSocketReadyForPairing(12_000);
+        const ready = await waitForSocketReadyForPairing(15_000);
         const activeSock = waState.sock as WASocket | null;
         if (!ready || !activeSock || typeof activeSock.requestPairingCode !== 'function') {
           throw new Error('Socketul WhatsApp nu a răspuns la timp pentru împerechere.');
@@ -4250,6 +4332,63 @@ Text de tradus:
       return res.status(result.status).json({ success: false, error: result.error });
     }
     res.json({ success: true, message: 'Auto-avatar sincronizat.', query: result.query });
+  });
+
+  // ==================== SOCIAL PROFILE AVATAR DISCOVERY ====================
+  app.post('/api/social-avatar/lookup', requireAdmin, async (req, res) => {
+    try {
+      const { email, phone, username } = req.body || {};
+      if (!email && !phone && !username) {
+        return res.status(400).json({
+          success: false,
+          error: 'Te rugăm să introduci cel puțin o adresă de email sau un număr de telefon.',
+        });
+      }
+      addWaLog(`Căutare profile sociale pentru: email=${email || '-'}, tel=${phone || '-'}, user=${username || '-'}`);
+      const data = await searchSocialProfiles({
+        email,
+        phone,
+        username,
+        waSock: waState.sock,
+      });
+      res.json(data);
+    } catch (err: any) {
+      addWaLog(`Eroare căutare avatar social: ${err?.message || err}`);
+      res.status(500).json({ success: false, error: err?.message || 'Eroare căutare profile sociale' });
+    }
+  });
+
+  app.post('/api/social-avatar/apply-to-whatsapp', requireAdmin, async (req, res) => {
+    try {
+      const { avatarUrl, sourceLabel } = req.body || {};
+      const targetUrl = String(avatarUrl || '').trim();
+      if (!targetUrl) {
+        return res.status(400).json({ success: false, error: 'Lipsește URL-ul avatarului de aplicat.' });
+      }
+      addWaLog(`Se aplică pe WhatsApp avatarul social (${sourceLabel || 'Social'}): ${targetUrl.slice(0, 60)}...`);
+      const verified = await fetchVerifiedImageBuffer(targetUrl, {
+        fallbackTheme: 'peisaj natura',
+        aiClient: ai,
+        allowFallbackCreation: true,
+      });
+      if (waState.sock && waState.sock.user?.id) {
+        await (waState.sock as any).updateProfilePicture(waState.sock.user.id, verified.buffer);
+        addWaLog('Avatarul WhatsApp a fost actualizat direct cu poza preluată de pe rețeaua socială!');
+        return res.json({
+          success: true,
+          message: 'Avatarul preluat de pe rețeaua socială a fost aplicat cu succes pe WhatsApp!',
+          appliedUrl: targetUrl,
+        });
+      } else {
+        return res.status(400).json({
+          success: false,
+          error: 'WhatsApp nu este conectat în acest moment. Conectează mai întâi contul WhatsApp.',
+        });
+      }
+    } catch (err: any) {
+      addWaLog(`Eroare aplicare avatar social: ${err?.message || err}`);
+      res.status(500).json({ success: false, error: err?.message || 'Eroare la aplicarea imaginii pe WhatsApp' });
+    }
   });
 
   // ==================== 6. CLOUD SQL & CONTACTS ====================
