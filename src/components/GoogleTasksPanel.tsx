@@ -196,13 +196,13 @@ export const GoogleTasksPanel: React.FC = () => {
             </div>
             <div>
               <div className="flex flex-wrap items-center gap-2.5">
-                <h2 className="text-lg font-semibold text-white">Sistem Global de Sarcini & Recurență AI</h2>
-                <span className="text-xs px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 font-mono">
-                  ● 100% Offline & Fără Blocaje Android
+                <h2 className="text-lg font-semibold text-white">Sistem Sarcini & Recurență AI</h2>
+                <span className="text-xs px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-400 font-mono">
+                  Simulare Locală — Fără execuție reală în server
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-1">
-                Scrie sarcini direct, setează recurența (zilnic, săptămânal, lunar) și atribuie-le către toți AI-ii globali din ecosistemul Alexia. Fără conturi Google necesare.
+                Scrie sarcini și organizează fluxul local. Notă: Sarcinile rulate aici sunt simulări de interfață și nu execută cod în producție.
               </p>
             </div>
           </div>
