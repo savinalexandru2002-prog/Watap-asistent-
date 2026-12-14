@@ -314,3 +314,46 @@ export function evaluatePreAiMessageFilter(params: {
     needsMediaBeforeDecision: params.hasAudio || params.hasImage,
   };
 }
+
+export function isAntiSpamRateLimited(
+  rateMap: Map<string, number[]>,
+  key: string,
+  nowMs: number = Date.now(),
+  limit: number = 10,
+  windowMs: number = 600_000
+): boolean {
+  const recent = (rateMap.get(key) || []).filter((t) => nowMs - t < windowMs);
+  if (recent.length > 0) rateMap.set(key, recent);
+  else rateMap.delete(key);
+  return recent.length >= limit;
+}
+
+export function recordAntiSpamSentReply(
+  rateMap: Map<string, number[]>,
+  key: string,
+  nowMs: number = Date.now(),
+  windowMs: number = 600_000
+): number {
+  const recent = (rateMap.get(key) || []).filter((t) => nowMs - t < windowMs);
+  recent.push(nowMs);
+  rateMap.set(key, recent);
+  return recent.length;
+}
+
+export function isWatchdogVerified(params: {
+  timerStarted: boolean;
+  lastRunAt: number;
+  lastSucceeded: boolean;
+  nowMs?: number;
+  maxAgeMs?: number;
+}): boolean {
+  const now = params.nowMs ?? Date.now();
+  const maxAge = params.maxAgeMs ?? 90_000;
+  return Boolean(
+    params.timerStarted &&
+      params.lastSucceeded &&
+      params.lastRunAt > 0 &&
+      now - params.lastRunAt <= maxAge
+  );
+}
+

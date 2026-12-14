@@ -10,6 +10,7 @@ import makeWASocket, {
   DisconnectReason,
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
   Browsers,
   WASocket,
@@ -67,6 +68,9 @@ import {
   resolveSenderPhoneFromWaKey,
   matchVipContact,
   evaluatePreAiMessageFilter,
+  isAntiSpamRateLimited,
+  recordAntiSpamSentReply,
+  isWatchdogVerified,
 } from './src/lib/whatsappTrigger.ts';
 
 dotenv.config();
@@ -106,6 +110,9 @@ const autoHealHistory: AutoHealEvent[] = [];
 
 let globalHealthScore = 0;
 let lastAutoRepairTime: string | null = null;
+let watchdogTimerStarted = false;
+let lastWatchdogRunAt = 0;
+let lastWatchdogSucceeded = false;
 
 // WhatsApp runtime state
 interface WhatsAppServerState {
@@ -172,7 +179,7 @@ async function restoreCredsFromDbIfMissing(): Promise<boolean> {
   return false;
 }
 
-function cleanAuthDir(clearDbBackup = false) {
+async function cleanAuthDirAsync(clearDbBackup = false) {
   try {
     if (fs.existsSync(AUTH_DIR)) {
       const files = fs.readdirSync(AUTH_DIR);
@@ -182,12 +189,16 @@ function cleanAuthDir(clearDbBackup = false) {
       addWaLog('Folderul de sesiune baileys_auth a fost curățat.');
     }
     if (clearDbBackup) {
-      setSetting('baileys_creds_v2', '').catch(() => {});
+      await setSetting('baileys_creds_v2', '').catch(() => {});
       addWaLog('Backupul de sesiune din baza de date a fost resetat.');
     }
   } catch (err: any) {
     console.error('Eroare curățare baileys_auth:', err?.message || err);
   }
+}
+
+function cleanAuthDir(clearDbBackup = false) {
+  void cleanAuthDirAsync(clearDbBackup);
 }
 
 // Setări AI și contacte VIP (din DB, cu aceleași defaulturi ca dashboardul).
@@ -706,10 +717,28 @@ async function initWhatsAppSocket() {
     await restoreCredsFromDbIfMissing();
 
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-    const { version, isLatest } = await fetchLatestBaileysVersion().catch(() => ({
-      version: [2, 3000, 1015901307] as [number, number, number],
-      isLatest: true,
-    }));
+    const fallbackVersion: [number, number, number] = [2, 3000, 1058925602];
+    const resolveWaVersion = async (): Promise<{ version: [number, number, number]; isLatest: boolean }> => {
+      const withTimeout = <T>(p: Promise<T>, ms: number) =>
+        Promise.race<T>([
+          p,
+          new Promise<T>((_, rej) => setTimeout(() => rej(new Error('timeout')), ms)),
+        ]);
+      try {
+        const waWeb = await withTimeout(fetchLatestWaWebVersion({}), 5000);
+        if (waWeb?.version?.length === 3 && waWeb.isLatest) {
+          return { version: waWeb.version as [number, number, number], isLatest: true };
+        }
+      } catch {}
+      try {
+        const latest = await withTimeout(fetchLatestBaileysVersion(), 5000);
+        if (latest?.version?.length === 3) {
+          return { version: latest.version as [number, number, number], isLatest: Boolean(latest.isLatest) };
+        }
+      } catch {}
+      return { version: fallbackVersion, isLatest: false };
+    };
+    const { version, isLatest } = await resolveWaVersion();
 
     addWaLog(`Versiune Baileys WhatsApp: v${version.join('.')} (este cea mai recentă: ${isLatest})`);
 
@@ -743,12 +772,6 @@ async function initWhatsAppSocket() {
 
     waState.sock = sock;
 
-    if (sock.ws && typeof sock.ws.on === 'function') {
-      sock.ws.on('open', () => {
-        notifySocketReadyForPairing();
-      });
-    }
-
     sock.ev.on('creds.update', async () => {
       if (myInstanceId !== activeSocketInstanceId) return;
       pendingCredsSave = Promise.resolve(saveCreds())
@@ -771,7 +794,7 @@ async function initWhatsAppSocket() {
         notifySocketReadyForPairing();
       }
 
-      if (connection === 'connecting' || connection === 'open') {
+      if (connection === 'open') {
         notifySocketReadyForPairing();
       }
 
@@ -803,15 +826,20 @@ async function initWhatsAppSocket() {
 
         const is401 = statusCode === 401 || statusCode === DisconnectReason.loggedOut;
         const isRestartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
+        const isInvalidSession =
+          is401 ||
+          statusCode === 405 ||
+          statusCode === DisconnectReason.badSession ||
+          (!waState.connectedAt && !isRestartRequired && waState.reconnectAttempts >= 2);
 
         if (is401) {
           consecutive401Count++;
         }
 
-        // If 401 occurs repeatedly, the stored credentials have been invalidated/logged out by WhatsApp.
-        // We evict the stale creds from DB (cleanAuthDir(true)) so a fresh QR and pairing code can be generated immediately.
-        const shouldCleanStaleCreds = is401 && consecutive401Count >= 2;
-        const shouldReconnect = !shouldCleanStaleCreds && !is401;
+        // If session is logged out (401) or repeatedly rejected before connecting (405/500/3 failures),
+        // clean stale creds from both disk and DB so a fresh QR/pairing code can be generated.
+        const shouldCleanStaleCreds = isInvalidSession;
+        const shouldReconnect = !shouldCleanStaleCreds;
 
         addWaLog(`Conexiune WhatsApp întreruptă (cod: ${statusCode}, 401s: ${consecutive401Count}, 515s: ${consecutive515Count}). Auto-reconectare: ${shouldReconnect}`);
 
@@ -843,10 +871,11 @@ async function initWhatsAppSocket() {
           consecutive515Count = 0;
           consecutive401Count = 0;
           waState.status = 'disconnected';
+          waState.reconnectAttempts = 0;
           waState.qrCodeUrl = null;
           waState.pairingCode = null;
           waState.pairingPhone = null;
-          cleanAuthDir(true);
+          await cleanAuthDirAsync(true);
           addWaLog('Sesiune reinițializată pe curat. Se generează cod QR nou și socket pentru asociere...');
           setTimeout(() => {
             if (myInstanceId === activeSocketInstanceId && !isInitializingWhatsApp) {
@@ -1056,7 +1085,7 @@ async function initWhatsAppSocket() {
           }
           if (!body) continue;
 
-          // If non-VIP in daytime private chat sent a voice note, require explicit @alexandru in transcript or JID
+          // Excepție acceptată: pentru un vocal privat de la non-VIP ziua nu se poate verifica @Alexandru înainte de transcriere
           if (!isGroup && !isVip) {
             const audioMentioned = hasExplicitAlexandruMention({
               text: body,
@@ -1072,7 +1101,7 @@ async function initWhatsAppSocket() {
                 isGroup: false,
                 incomingText: body,
                 action: 'ignored',
-                reason: 'Mesaj vocal non-VIP fără @Alexandru.',
+                reason: 'Mesaj vocal privat non-VIP transcris pentru verificare @Alexandru — lipsă mențiune, ignorat.',
                 mediaType: 'audio',
               });
               continue;
@@ -1123,14 +1152,13 @@ async function initWhatsAppSocket() {
 
         const lowerBody = body.toLowerCase();
 
-        // 5. Anti-spam check: DOAR pentru mesajele care au trecut de filtrele de ore liniște / grup / mențiune
+        // 5. Anti-spam check: verifică doar limita pe răspunsurile trimise efectiv (nu contorizează mesajele care doar au trecut filtrul)
         const nowMs = Date.now();
         const spamKey = senderPhone || remoteJid;
         const g: any = global;
         if (!g._senderRateMap) g._senderRateMap = new Map<string, number[]>();
-        const timestamps = (g._senderRateMap.get(spamKey) || []).filter((t: number) => nowMs - t < 600_000);
-        if (timestamps.length >= 10) {
-          addWaLog(`🚫 Anti-spam activ: numărul ${senderPhone} a depășit 10 mesaje în 10 minute.`);
+        if (isAntiSpamRateLimited(g._senderRateMap, spamKey, nowMs, 10, 600_000)) {
+          addWaLog(`🚫 Anti-spam activ: numărul ${senderPhone} a depășit 10 răspunsuri trimise în 10 minute.`);
           addDetailedWaLog({
             timestamp: new Date().toISOString(),
             senderPhone,
@@ -1138,13 +1166,11 @@ async function initWhatsAppSocket() {
             isGroup,
             incomingText: body,
             action: 'antispam_blocked',
-            reason: 'Depășită limita de 10 mesaje în 10 minute.',
+            reason: 'Depășită limita de 10 răspunsuri trimise în 10 minute.',
             mediaType,
           });
           continue;
         }
-        timestamps.push(nowMs);
-        g._senderRateMap.set(spamKey, timestamps);
 
         addWaLog(`📩 Mesaj recepționat (${m.key.fromMe ? 'self-test' : 'extern'}) de la ${senderName}: "${body.slice(0, 60)}"`);
 
@@ -1260,6 +1286,9 @@ async function initWhatsAppSocket() {
               sentRes = await sock.sendMessage(remoteJid, { text: aiResponse.text });
             }
 
+            if (sentRes) {
+              recordAntiSpamSentReply(g._senderRateMap, spamKey, Date.now(), 600_000);
+            }
             trackBotMessageId(sentRes?.key?.id, aiResponse.text);
             addWaLog(`✅ Răspuns trimis (${aiResponse.modelUsed}) către ${senderName}.`);
 
@@ -1323,6 +1352,9 @@ async function initWhatsAppSocket() {
               });
             } else {
               const sentFallback = await sock.sendMessage(remoteJid, { text: emergencyText });
+              if (sentFallback) {
+                recordAntiSpamSentReply(g._senderRateMap, spamKey, Date.now(), 600_000);
+              }
               trackBotMessageId(sentFallback?.key?.id, emergencyText);
               addWaLog(`✅ Răspuns failover trimis către ${senderName}.`);
             }
@@ -1333,10 +1365,14 @@ async function initWhatsAppSocket() {
       }
     });
   } catch (error: any) {
-    waState.status = 'disconnected';
-    addWaLog(`Eroare la pornirea WhatsApp: ${error?.message || error}`);
+    if (myInstanceId === activeSocketInstanceId) {
+      waState.status = 'disconnected';
+      addWaLog(`Eroare la pornirea WhatsApp: ${error?.message || error}`);
+    }
   } finally {
-    isInitializingWhatsApp = false;
+    if (myInstanceId === activeSocketInstanceId) {
+      isInitializingWhatsApp = false;
+    }
   }
 }
 
@@ -1395,7 +1431,10 @@ async function runAutonomousWatchdog() {
 
       if (autoHealHistory.length > 50) autoHealHistory.pop();
     }
+    lastWatchdogRunAt = Date.now();
+    lastWatchdogSucceeded = true;
   } catch (err) {
+    lastWatchdogSucceeded = false;
     console.warn('[WATCHDOG_REPAIR_SAFE_CATCH]:', err);
   }
 }
@@ -1626,17 +1665,19 @@ async function runHourlyTotalSystemVerificationAndTest(): Promise<SystemVerifica
     imageCountFound = 0;
   }
 
-  // 5. Watchdog Subsystem
-  const watchdogOk = true;
+  // 5. Watchdog Subsystem (verificat real, 0 puncte fixe dacă nu a rulat recent)
+  const watchdogOk = isWatchdogVerified({
+    timerStarted: watchdogTimerStarted,
+    lastRunAt: lastWatchdogRunAt,
+    lastSucceeded: lastWatchdogSucceeded,
+  });
 
-  const healthScore =
-    (dbOk ? 25 : 0) + (waOk ? 25 : 0) + (aiOk ? 30 : 0) + (imageOk ? 10 : 0) + (watchdogOk ? 10 : 0);
-  const overallStatus: 'OPTIMAL' | 'DEGRADED' | 'CRITICAL' =
-    waOk && dbOk && aiOk && healthScore >= 85 ? 'OPTIMAL' : healthScore >= 50 ? 'DEGRADED' : 'CRITICAL';
+  // Un singur scor de sănătate calculat în tot sistemul (din getHonestSystemHealth; watchdogul adaugă 0 puncte fixe)
+  const honestHealth = await getHonestSystemHealth();
+  const healthScore = honestHealth.score;
+  const overallStatus = honestHealth.overallStatus;
 
-  globalHealthScore = healthScore;
-
-  const summary = `Verificare reală finalizată: scor ${healthScore}/100 (${overallStatus}). Cloud SQL: ${dbOk ? 'OK' : 'indisponibil'}, WhatsApp: ${waState.status}, AI testat: ${aiOk ? testedEngines.join(', ') : 'eșuat/indisponibil'}, imagini: ${imageOk ? `${imageCountFound} găsite` : 'eșuat'}.`;
+  const summary = `Verificare reală finalizată: scor ${healthScore}/100 (${overallStatus}). Cloud SQL: ${dbOk ? 'OK' : 'indisponibil'}, WhatsApp: ${waState.status}, AI testat: ${aiOk ? testedEngines.join(', ') : 'eșuat/indisponibil'}, imagini: ${imageOk ? `${imageCountFound} găsite` : 'eșuat'}, watchdog: ${watchdogOk ? 'verificat' : 'neverificat (0p)'}.`;
 
   const report: SystemVerificationReport = {
     id: `verify-${Date.now()}`,
@@ -4216,6 +4257,7 @@ Text de tradus:
 
   app.post('/api/whatsapp/restart-session', requireAdmin, async (req, res) => {
     addWaLog('Repornire completă a sesiunii WhatsApp solicitată.');
+    const wasConnected = waState.status === 'connected';
     activeSocketInstanceId++;
     isSocketReadyForPairing = false;
     isInitializingWhatsApp = false;
@@ -4226,16 +4268,17 @@ Text de tradus:
       waState.sock = null;
     }
     const { cleanAuth } = req.body || {};
-    if (cleanAuth || waState.status === 'disconnected') {
-      cleanAuthDir(Boolean(cleanAuth));
+    if (cleanAuth || !wasConnected) {
+      await cleanAuthDirAsync(true);
     }
     waState.pairingCode = null;
     waState.pairingPhone = null;
     waState.qrCodeUrl = null;
+    waState.reconnectAttempts = 0;
     waState.status = 'connecting';
     setTimeout(() => {
       initWhatsAppSocket().catch(() => {});
-    }, 500);
+    }, 300);
     res.json({ success: true, message: 'Sesiune repornită și pregătită.' });
   });
 
@@ -4288,7 +4331,7 @@ Text de tradus:
           } catch {}
           waState.sock = null;
         }
-        cleanAuthDir(true);
+        await cleanAuthDirAsync(true);
         waState.qrCodeUrl = null;
         waState.pairingCode = null;
         waState.pairingPhone = cleanPhone;
@@ -4300,8 +4343,6 @@ Text de tradus:
         if (!ready || !activeSock || typeof activeSock.requestPairingCode !== 'function') {
           throw new Error('Socketul WhatsApp nu a răspuns la timp pentru împerechere.');
         }
-        // Small settle delay after handshake before IQ link_code_companion_reg
-        await new Promise((r) => setTimeout(r, 400));
         const rawCode = await activeSock.requestPairingCode(cleanPhone);
         if (!rawCode || typeof rawCode !== 'string') {
           throw new Error('WhatsApp nu a returnat un cod de împerechere valid.');
@@ -5004,6 +5045,7 @@ Text de tradus:
     // Start autonomous watchdog, WhatsApp, and Telegram Bot initialization
     initWhatsAppSocket().catch(() => {});
     autoStartZrokIfConfigured(Number(port)).catch(() => {});
+    watchdogTimerStarted = true;
     setInterval(runAutonomousWatchdog, 30_000);
 
     telegramManager

@@ -14,6 +14,9 @@ import {
   resolveSenderPhoneFromWaKey,
   matchVipContact,
   evaluatePreAiMessageFilter,
+  isAntiSpamRateLimited,
+  recordAntiSpamSentReply,
+  isWatchdogVerified,
 } from '../src/lib/whatsappTrigger.ts';
 import {
   getWorldAiProvidersStatus,
@@ -23,7 +26,7 @@ import {
   runGlobalAiSelfRepairEngine,
 } from '../src/lib/worldAiOrchestrator.ts';
 import { discoverGlobalAiCatalog } from '../src/lib/globalAiRegistry.ts';
-import { requireAdmin } from '../src/middleware/auth.ts';
+import { requireAdmin, verifyAdminRequest } from '../src/middleware/auth.ts';
 import { telegramManager } from '../src/lib/telegramManager.ts';
 
 test('WhatsApp explicit mention checks (@Alexandru vs plain Alexandru vs @alexandra)', () => {
@@ -420,3 +423,175 @@ test('Telegram pairing code & owner-only chat guard (strangers cannot burn AI qu
     telegramManager.sendTextMessage = origSend;
   }
 });
+
+test('Anti-spam counts ONLY replies actually sent, not pre-AI filtered messages', () => {
+  const rateMap = new Map<string, number[]>();
+  const key = '40700000088';
+  const t0 = 1_700_000_000_000;
+
+  // 15 messages passing filter without calling recordAntiSpamSentReply must NOT trigger block
+  for (let i = 0; i < 15; i++) {
+    assert.equal(isAntiSpamRateLimited(rateMap, key, t0 + i * 1000, 10, 600_000), false);
+  }
+
+  // 10 replies actually sent DO trigger block on the 11th
+  for (let i = 0; i < 10; i++) {
+    assert.equal(isAntiSpamRateLimited(rateMap, key, t0 + i * 1000, 10, 600_000), false);
+    recordAntiSpamSentReply(rateMap, key, t0 + i * 1000, 600_000);
+  }
+  assert.equal(isAntiSpamRateLimited(rateMap, key, t0 + 11_000, 10, 600_000), true);
+
+  // After 10-minute window passes, rate limit clears
+  assert.equal(isAntiSpamRateLimited(rateMap, key, t0 + 620_000, 10, 600_000), false);
+});
+
+test('Watchdog verification returns false unless timer started, ran recently, and succeeded', () => {
+  const now = 1_700_000_100_000;
+  assert.equal(
+    isWatchdogVerified({ timerStarted: false, lastRunAt: now - 1000, lastSucceeded: true, nowMs: now }),
+    false
+  );
+  assert.equal(
+    isWatchdogVerified({ timerStarted: true, lastRunAt: 0, lastSucceeded: false, nowMs: now }),
+    false
+  );
+  assert.equal(
+    isWatchdogVerified({ timerStarted: true, lastRunAt: now - 120_000, lastSucceeded: true, nowMs: now }),
+    false
+  );
+  assert.equal(
+    isWatchdogVerified({ timerStarted: true, lastRunAt: now - 15_000, lastSucceeded: true, nowMs: now }),
+    true
+  );
+});
+
+test('Voice note pre-AI filter: group audio without caption ignored, private daytime non-VIP audio allowed only to check @Alexandru', () => {
+  const grpAudioNoCaption = evaluatePreAiMessageFilter({
+    isFromMe: false,
+    isBotSentMessage: false,
+    isGroup: true,
+    body: '',
+    hasAudio: true,
+    hasImage: false,
+    mentionedJids: [],
+    ownPhoneDigits: '40700000099',
+    matchedVip: undefined,
+    autoUpdateEnabled: true,
+    quietFromHour: 22,
+    quietUntilHour: 7,
+    currentHour: 14,
+  });
+  assert.equal(grpAudioNoCaption.allow, false);
+
+  const privNonVipAudio = evaluatePreAiMessageFilter({
+    isFromMe: false,
+    isBotSentMessage: false,
+    isGroup: false,
+    body: '',
+    hasAudio: true,
+    hasImage: false,
+    mentionedJids: [],
+    ownPhoneDigits: '40700000099',
+    matchedVip: undefined,
+    autoUpdateEnabled: true,
+    quietFromHour: 22,
+    quietUntilHour: 7,
+    currentHour: 14,
+  });
+  assert.equal(privNonVipAudio.allow, true);
+});
+
+test('requireAdmin / verifyAdminRequest allows only ADMIN_EMAIL or ADMIN_API_TOKEN and rejects other Google accounts with 401', async () => {
+  const prevAdminEmail = process.env.ADMIN_EMAIL;
+  const prevAdminToken = process.env.ADMIN_API_TOKEN;
+
+  const makeRes = () => {
+    const out = { statusCode: 200, body: null as any };
+    const res: any = {
+      status(code: number) {
+        out.statusCode = code;
+        return this;
+      },
+      json(payload: any) {
+        out.body = payload;
+        return this;
+      },
+    };
+    return { res, out };
+  };
+
+  try {
+    process.env.ADMIN_EMAIL = 'owner@example.com';
+    process.env.ADMIN_API_TOKEN = 'secret-admin-token-test';
+
+    // 1. Other Google account -> 401
+    {
+      const { res, out } = makeRes();
+      let nextCalled = false;
+      await verifyAdminRequest(
+        { headers: { authorization: 'Bearer valid-other-token' } } as any,
+        res,
+        () => {
+          nextCalled = true;
+        },
+        async () => ({ uid: 'u2', email: 'intruder@example.com', email_verified: true } as any)
+      );
+      assert.equal(nextCalled, false);
+      assert.equal(out.statusCode, 401);
+    }
+
+    // 2. Owner Google email (case-insensitive) -> next()
+    {
+      const { res, out } = makeRes();
+      let nextCalled = false;
+      await verifyAdminRequest(
+        { headers: { authorization: 'Bearer valid-owner-token' } } as any,
+        res,
+        () => {
+          nextCalled = true;
+        },
+        async () => ({ uid: 'u1', email: 'Owner@Example.com', email_verified: true } as any)
+      );
+      assert.equal(nextCalled, true);
+      assert.equal(out.statusCode, 200);
+    }
+
+    // 3. Unset ADMIN_EMAIL rejects even valid Google Bearer -> 401
+    {
+      process.env.ADMIN_EMAIL = '';
+      const { res, out } = makeRes();
+      let nextCalled = false;
+      await verifyAdminRequest(
+        { headers: { authorization: 'Bearer valid-owner-token' } } as any,
+        res,
+        () => {
+          nextCalled = true;
+        },
+        async () => ({ uid: 'u1', email: 'owner@example.com', email_verified: true } as any)
+      );
+      assert.equal(nextCalled, false);
+      assert.equal(out.statusCode, 401);
+    }
+
+    // 4. Valid ADMIN_API_TOKEN via X-Admin-Token -> next()
+    {
+      const { res, out } = makeRes();
+      let nextCalled = false;
+      await verifyAdminRequest(
+        { headers: { 'x-admin-token': 'secret-admin-token-test' } } as any,
+        res,
+        () => {
+          nextCalled = true;
+        }
+      );
+      assert.equal(nextCalled, true);
+      assert.equal(out.statusCode, 200);
+    }
+  } finally {
+    if (prevAdminEmail === undefined) delete process.env.ADMIN_EMAIL;
+    else process.env.ADMIN_EMAIL = prevAdminEmail;
+    if (prevAdminToken === undefined) delete process.env.ADMIN_API_TOKEN;
+    else process.env.ADMIN_API_TOKEN = prevAdminToken;
+  }
+});
+

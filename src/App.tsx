@@ -425,6 +425,7 @@ export default function App() {
   const [appTypeGuide, setAppTypeGuide] = useState<'messenger' | 'business'>('messenger');
   const [phoneNumberInput, setPhoneNumberInput] = useState('');
   const [pairingError, setPairingError] = useState<string | null>(null);
+  const [waStatusError, setWaStatusError] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
 
   // Profile Picture state
@@ -627,7 +628,7 @@ export default function App() {
     url: string,
     options?: RequestInit,
     timeoutMs: number = 9000
-  ): Promise<{ ok: boolean; data?: T; transient?: boolean }> => {
+  ): Promise<{ ok: boolean; data?: T; transient?: boolean; status?: number; error?: string }> => {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       return { ok: false, transient: true };
     }
@@ -637,13 +638,20 @@ export default function App() {
       const res = await authedFetch(url, { ...options, signal: controller.signal });
       const contentType = res.headers.get('content-type') || '';
       if (!res.ok || !contentType.includes('application/json')) {
-        if ([502, 503, 504, 429].includes(res.status) || !contentType.includes('application/json')) {
-          return { ok: false, transient: true };
+        let errText: string | undefined;
+        if (contentType.includes('application/json')) {
+          try {
+            const errJson = await res.json();
+            errText = errJson?.error || errJson?.message;
+          } catch {}
         }
-        return { ok: false };
+        if ([502, 503, 504, 429].includes(res.status) || !contentType.includes('application/json')) {
+          return { ok: false, transient: true, status: res.status, error: errText };
+        }
+        return { ok: false, status: res.status, error: errText };
       }
       const data = (await res.json()) as T;
-      return { ok: true, data };
+      return { ok: true, data, status: res.status };
     } catch {
       return { ok: false, transient: true };
     } finally {
@@ -1226,6 +1234,7 @@ export default function App() {
     try {
       const result = await fetchJsonSafe<WhatsAppStatus>('/api/whatsapp/status');
       if (result.ok && result.data) {
+        setWaStatusError(null);
         setStatus(result.data);
         if (result.data.currentAvatarUrl && !avatarInitializedRef.current) {
           setCurrentAvatarUrl(result.data.currentAvatarUrl);
@@ -1237,6 +1246,12 @@ export default function App() {
         if (result.data.pairingCode) {
           setActiveMethod('pairing');
         }
+      } else if (result.status === 401) {
+        const msg =
+          'Acces neautorizat (401): serverul cere ADMIN_EMAIL (în .env / Secrets pentru login Google) sau ADMIN_API_TOKEN (introdus la conectarea directă).';
+        setWaStatusError(msg);
+      } else if (result.error) {
+        setWaStatusError(result.error);
       }
     } finally {
       inFlightRequestsRef.current.delete('status');
@@ -1807,11 +1822,23 @@ export default function App() {
     setLoading(true);
     setActionNotice({ type: 'info', text: 'Se reinițializează conexiunea WhatsApp...' });
     try {
-      const res = await authedFetch('/api/whatsapp/restart-session', { method: 'POST' });
-      const data = await res.json();
-      if (data.success) {
-        setActionNotice({ type: 'success', text: 'Sesiune reinițializată. Codul nou este pregătit.' });
+      const res = await authedFetch('/api/whatsapp/restart-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cleanAuth: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setWaStatusError(null);
+        setActionNotice({ type: 'success', text: 'Sesiune reinițializată. Codul QR nou se generează...' });
         await fetchStatus();
+      } else {
+        const errMsg =
+          res.status === 401
+            ? 'Acces neautorizat (401): setează ADMIN_EMAIL în Secrets/.env sau introdu ADMIN_API_TOKEN la login.'
+            : data?.error || 'Nu s-a putut reinițializa sesiunea WhatsApp.';
+        setWaStatusError(errMsg);
+        setActionNotice({ type: 'error', text: errMsg });
       }
     } catch {
       setActionNotice({ type: 'error', text: 'Eroare la reinițializarea sesiunii.' });
@@ -2604,7 +2631,7 @@ export default function App() {
                         </span>
                       </div>
                       <p className="text-xs text-slate-400 mt-1">
-                        Sesiunea multi-device este salvată continuu în Cloud SQL. Numerele VIP primesc răspuns automat fără @Alexandru.
+                        Sesiunea multi-device este salvată continuu în Cloud SQL. Numerele VIP primesc răspuns automat fără @Alexandru. Excepție acceptată vocal: mesajele vocale private de la non-VIP ziua se transcriu cu Gemini (dacă există cheie) doar pentru a verifica @Alexandru; vocalele în grup fără mențiune în caption rămân ignorate.
                       </p>
                     </div>
                   </div>
@@ -2682,6 +2709,18 @@ export default function App() {
                       {status.qrCodeUrl ? (
                         <div className="bg-white p-3.5 rounded-2xl border border-emerald-500/40">
                           <img src={status.qrCodeUrl} alt="WhatsApp QR Code" className="w-60 h-60 sm:w-64 sm:h-64 object-contain" />
+                        </div>
+                      ) : waStatusError ? (
+                        <div className="w-60 sm:w-64 min-h-60 bg-[#05070B] rounded-2xl flex flex-col items-center justify-center text-red-300 text-xs p-5 text-center gap-3 border border-red-500/35">
+                          <span className="text-lg">⚠️</span>
+                          <span className="leading-relaxed">{waStatusError}</span>
+                          <button
+                            type="button"
+                            onClick={handleLogout}
+                            className="px-3 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-white font-semibold cursor-pointer"
+                          >
+                            🔑 Reautentificare
+                          </button>
                         </div>
                       ) : (
                         <div className="w-60 h-60 sm:w-64 sm:h-64 bg-[#05070B] rounded-2xl flex flex-col items-center justify-center text-slate-400 text-xs p-6 text-center gap-3 border border-white/[0.07]">
@@ -2822,8 +2861,19 @@ export default function App() {
                             <p className="text-[11px] text-slate-500">Acceptă format România (07xxxxxxxx) sau E.164 (407xxxxxxxx).</p>
                           </div>
 
-                          {pairingError && (
-                            <div className="p-3 bg-red-950/50 border border-red-500/30 rounded-xl text-xs text-red-300">{pairingError}</div>
+                          {(pairingError || waStatusError) && (
+                            <div className="p-3 bg-red-950/50 border border-red-500/30 rounded-xl text-xs text-red-300 space-y-2">
+                              <div>⚠️ {pairingError || waStatusError}</div>
+                              {waStatusError && (
+                                <button
+                                  type="button"
+                                  onClick={handleLogout}
+                                  className="px-3 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-white font-semibold cursor-pointer"
+                                >
+                                  🔑 Reautentificare
+                                </button>
+                              )}
+                            </div>
                           )}
 
                           <button

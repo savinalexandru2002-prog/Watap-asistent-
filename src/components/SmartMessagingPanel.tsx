@@ -286,6 +286,10 @@ export function SmartMessagingPanel({
         </label>
       </div>
 
+      <div className="p-3 rounded-xl bg-[#05070B] border border-white/[0.08] text-xs text-slate-300 leading-relaxed">
+        🎙️ <span className="font-semibold text-white">Excepție acceptată (mesaje vocale):</span> Un vocal privat primit ziua de la un contact non-VIP nu poate fi verificat pentru <span className="font-mono text-emerald-300">@Alexandru</span> înainte de transcriere; dacă există <span className="font-mono">GEMINI_API_KEY</span>, se transcrie doar pentru această verificare și este ignorat fără răspuns dacă nu conține mențiunea. Vocalele în grup fără mențiune în caption/etichetare rămân ignorate fără transcriere.
+      </div>
+
       {/* Sub-tabs */}
       <div className="flex flex-wrap gap-1.5 bg-[#05070B] p-1 rounded-xl border border-white/[0.08]">
         <button
