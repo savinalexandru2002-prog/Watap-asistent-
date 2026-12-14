@@ -1768,10 +1768,10 @@ export default function App() {
     }
   };
 
-  const handleDirectLogin = (adminToken?: string, name: string = 'Alexandru', email: string = 'savinalexandru2002@gmail.com') => {
+  const handleDirectLogin = async (adminToken?: string, name: string = 'Alexandru') => {
     const adminUser: AppUser = {
       uid: 'alexandru_admin',
-      email,
+      email: null,
       displayName: name,
       photoURL: adminAvatar2027,
     };
@@ -1786,6 +1786,18 @@ export default function App() {
     setAuthLoading(false);
     setLoginError(null);
     setActionNotice({ type: 'success', text: `Bun venit, ${name}.` });
+    try {
+      const syncRes = await fetchJsonSafe<{ success?: boolean; adminEmail?: string | null }>('/api/auth/sync', {
+        method: 'POST',
+      });
+      if (syncRes.ok && syncRes.data?.adminEmail) {
+        const syncedUser: AppUser = { ...adminUser, email: syncRes.data.adminEmail };
+        try {
+          localStorage.setItem('alexia_active_user', JSON.stringify(syncedUser));
+        } catch {}
+        setUser(syncedUser);
+      }
+    } catch {}
   };
 
   const handleLogout = async () => {
@@ -1818,30 +1830,40 @@ export default function App() {
     }
   };
 
-  const handleRestartSession = async () => {
+  const handleRestartSession = async (cleanAuth: boolean = false) => {
     setLoading(true);
-    setActionNotice({ type: 'info', text: 'Se reinițializează conexiunea WhatsApp...' });
+    setActionNotice({
+      type: 'info',
+      text: cleanAuth
+        ? 'Se deconectează și se șterge sesiunea WhatsApp...'
+        : 'Se repornește conexiunea WhatsApp (sesiunea rămâne salvată)...',
+    });
     try {
       const res = await authedFetch('/api/whatsapp/restart-session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cleanAuth: true }),
+        body: JSON.stringify(cleanAuth ? { cleanAuth: true } : {}),
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.success) {
         setWaStatusError(null);
-        setActionNotice({ type: 'success', text: 'Sesiune reinițializată. Codul QR nou se generează...' });
+        setActionNotice({
+          type: 'success',
+          text: cleanAuth
+            ? 'Sesiunea a fost ștearsă. Se generează un cod QR nou.'
+            : 'Conexiunea a fost repornită fără ștergerea sesiunii.',
+        });
         await fetchStatus();
       } else {
         const errMsg =
           res.status === 401
             ? 'Acces neautorizat (401): setează ADMIN_EMAIL în Secrets/.env sau introdu ADMIN_API_TOKEN la login.'
-            : data?.error || 'Nu s-a putut reinițializa sesiunea WhatsApp.';
+            : data?.error || 'Nu s-a putut reporni sesiunea WhatsApp.';
         setWaStatusError(errMsg);
         setActionNotice({ type: 'error', text: errMsg });
       }
     } catch {
-      setActionNotice({ type: 'error', text: 'Eroare la reinițializarea sesiunii.' });
+      setActionNotice({ type: 'error', text: 'Eroare la repornirea sesiunii.' });
     } finally {
       setLoading(false);
     }
@@ -2288,7 +2310,7 @@ export default function App() {
               />
               <div className="min-w-0">
                 <div className="text-xs font-semibold text-white truncate">{user.displayName || 'Alexandru'}</div>
-                <div className="text-[10px] text-slate-500 truncate">{user.email || 'savinalexandru2002@gmail.com'}</div>
+                <div className="text-[10px] text-slate-500 truncate">{user.email || 'Admin autentificat'}</div>
               </div>
             </div>
             <button
@@ -2652,12 +2674,18 @@ export default function App() {
                       <span>Reconectează Acum</span>
                     </button>
                     <button
-                      onClick={handleRestartSession}
+                      onClick={() => handleRestartSession(false)}
+                      disabled={loading}
+                      className="h-10 px-4 bg-[#05070B] hover:bg-white/[0.06] border border-white/[0.1] text-slate-200 font-medium rounded-xl text-xs flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                    >
+                      <span>🔄 Repornește sesiunea</span>
+                    </button>
+                    <button
+                      onClick={() => handleRestartSession(true)}
                       disabled={loading}
                       className="h-10 px-4 bg-[#05070B] hover:bg-red-950/50 hover:text-red-300 border border-white/[0.1] hover:border-red-500/35 text-slate-300 font-medium rounded-xl text-xs flex items-center gap-2 cursor-pointer whitespace-nowrap"
                     >
-                      <LogOut className="w-3.5 h-3.5" />
-                      <span>Reset Sesiune</span>
+                      <span>🗑️ Deconectează și șterge sesiunea</span>
                     </button>
                   </div>
                 </div>
@@ -2731,12 +2759,12 @@ export default function App() {
 
                       <div className="flex items-center gap-2.5 w-full">
                         <button
-                          onClick={handleRestartSession}
+                          onClick={() => handleRestartSession(false)}
                           disabled={loading}
                           className="flex-1 h-10 bg-white/[0.06] hover:bg-white/[0.1] text-white text-xs font-semibold rounded-xl flex items-center justify-center gap-2 cursor-pointer border border-white/[0.1]"
                         >
                           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-                          <span>Generează QR Nou</span>
+                          <span>Repornește conexiunea</span>
                         </button>
                         <button
                           onClick={() => handleSwitchMethod('pairing')}
@@ -2745,6 +2773,14 @@ export default function App() {
                           Cod 8 Caractere
                         </button>
                       </div>
+                      <button
+                        type="button"
+                        onClick={() => handleRestartSession(true)}
+                        disabled={loading}
+                        className="w-full h-9 bg-[#05070B] hover:bg-red-950/40 text-slate-300 hover:text-red-300 border border-white/[0.08] hover:border-red-500/30 rounded-xl text-[11px] font-medium cursor-pointer"
+                      >
+                        🗑️ Deconectează și șterge sesiunea (generează QR nou)
+                      </button>
                     </div>
 
                     <div className="lg:col-span-7 space-y-5">

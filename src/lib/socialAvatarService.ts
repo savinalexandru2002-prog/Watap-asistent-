@@ -94,7 +94,7 @@ export async function searchSocialProfiles(options: {
   const cleanPhone = rawPhone ? normalizePhoneNumber(rawPhone) : '';
   let username = (options.username || '').trim();
 
-  // If no username provided, extract handle from email (e.g. savinalexandru2002 from savinalexandru2002@gmail.com)
+  // If no username provided, extract handle from email (e.g. user from user@example.com)
   if (!username && email && email.includes('@')) {
     username = email.split('@')[0];
   }

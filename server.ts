@@ -71,6 +71,7 @@ import {
   isAntiSpamRateLimited,
   recordAntiSpamSentReply,
   isWatchdogVerified,
+  shouldCleanWhatsAppSessionOnClose,
 } from './src/lib/whatsappTrigger.ts';
 
 dotenv.config();
@@ -826,19 +827,16 @@ async function initWhatsAppSocket() {
 
         const is401 = statusCode === 401 || statusCode === DisconnectReason.loggedOut;
         const isRestartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
-        const isInvalidSession =
-          is401 ||
-          statusCode === 405 ||
-          statusCode === DisconnectReason.badSession ||
-          (!waState.connectedAt && !isRestartRequired && waState.reconnectAttempts >= 2);
 
         if (is401) {
           consecutive401Count++;
         }
 
-        // If session is logged out (401) or repeatedly rejected before connecting (405/500/3 failures),
-        // clean stale creds from both disk and DB so a fresh QR/pairing code can be generated.
-        const shouldCleanStaleCreds = isInvalidSession;
+        // Ștergere blândă: nu ștergem credențialele de pe disc/DB la erori trecătoare.
+        // Curățăm sesiunea DOAR la deconectare confirmată de WhatsApp (loggedOut / 401).
+        const shouldCleanStaleCreds = shouldCleanWhatsAppSessionOnClose(
+          is401 ? 401 : statusCode
+        );
         const shouldReconnect = !shouldCleanStaleCreds;
 
         addWaLog(`Conexiune WhatsApp întreruptă (cod: ${statusCode}, 401s: ${consecutive401Count}, 515s: ${consecutive515Count}). Auto-reconectare: ${shouldReconnect}`);
@@ -4256,8 +4254,7 @@ Text de tradus:
   });
 
   app.post('/api/whatsapp/restart-session', requireAdmin, async (req, res) => {
-    addWaLog('Repornire completă a sesiunii WhatsApp solicitată.');
-    const wasConnected = waState.status === 'connected';
+    addWaLog('Repornire sesiune WhatsApp solicitată.');
     activeSocketInstanceId++;
     isSocketReadyForPairing = false;
     isInitializingWhatsApp = false;
@@ -4268,18 +4265,26 @@ Text de tradus:
       waState.sock = null;
     }
     const { cleanAuth } = req.body || {};
-    if (cleanAuth || !wasConnected) {
+    if (cleanAuth === true) {
       await cleanAuthDirAsync(true);
+      waState.pairingCode = null;
+      waState.pairingPhone = null;
+      waState.qrCodeUrl = null;
+      addWaLog('Sesiune WhatsApp deconectată și ștearsă explicit de proprietar.');
     }
-    waState.pairingCode = null;
-    waState.pairingPhone = null;
-    waState.qrCodeUrl = null;
     waState.reconnectAttempts = 0;
     waState.status = 'connecting';
     setTimeout(() => {
       initWhatsAppSocket().catch(() => {});
     }, 300);
-    res.json({ success: true, message: 'Sesiune repornită și pregătită.' });
+    res.json({
+      success: true,
+      cleaned: cleanAuth === true,
+      message:
+        cleanAuth === true
+          ? 'Sesiunea a fost ștearsă. Se generează cod QR nou.'
+          : 'Sesiunea a fost repornită fără ștergerea credențialelor.',
+    });
   });
 
   app.post('/api/whatsapp/switch-method', requireAdmin, (req, res) => {
@@ -5029,7 +5034,10 @@ Text de tradus:
   });
 
   app.post('/api/auth/sync', requireAdmin, (req, res) => {
-    res.json({ success: true });
+    res.json({
+      success: true,
+      adminEmail: process.env.ADMIN_EMAIL ? process.env.ADMIN_EMAIL.trim() : null,
+    });
   });
 
   // ==================== 9. VITE SPA MIDDLEWARE ====================

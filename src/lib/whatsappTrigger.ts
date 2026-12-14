@@ -357,3 +357,10 @@ export function isWatchdogVerified(params: {
   );
 }
 
+export function shouldCleanWhatsAppSessionOnClose(statusCode: number): boolean {
+  // Șterge credențialele DOAR la deconectare confirmată de WhatsApp (401 / loggedOut).
+  // Erorile trecătoare de conectare (405, 408, 428, 440, 500, 515, etc.) păstrează sesiunea.
+  return statusCode === 401;
+}
+
+

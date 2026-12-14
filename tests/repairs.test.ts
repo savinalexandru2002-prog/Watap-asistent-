@@ -17,6 +17,7 @@ import {
   isAntiSpamRateLimited,
   recordAntiSpamSentReply,
   isWatchdogVerified,
+  shouldCleanWhatsAppSessionOnClose,
 } from '../src/lib/whatsappTrigger.ts';
 import {
   getWorldAiProvidersStatus,
@@ -593,5 +594,12 @@ test('requireAdmin / verifyAdminRequest allows only ADMIN_EMAIL or ADMIN_API_TOK
     if (prevAdminToken === undefined) delete process.env.ADMIN_API_TOKEN;
     else process.env.ADMIN_API_TOKEN = prevAdminToken;
   }
+});
+
+test('Gentle WhatsApp session cleanup: only wipes credentials on confirmed 401 loggedOut, never on transient errors', () => {
+  for (const transientCode of [0, 405, 408, 428, 440, 500, 515]) {
+    assert.equal(shouldCleanWhatsAppSessionOnClose(transientCode), false);
+  }
+  assert.equal(shouldCleanWhatsAppSessionOnClose(401), true);
 });
 
