@@ -1,5 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 import { getWorldAiProvidersStatus, runWorldAiSwarm, WorldProviderDescriptor } from './worldAiOrchestrator.ts';
+import { getBucharestDateKey } from './whatsappTrigger.ts';
 
 export type AppPageId = 'connect' | 'avatar' | 'ai' | 'scp' | 'cd' | 'zrok';
 
@@ -88,12 +89,10 @@ const KNOWN_FAMILY_LABELS: Array<{ prefix: string; org: string }> = [
   { prefix: 'moonshotai/', org: 'Moonshot Kimi' },
   { prefix: 'z-ai/', org: 'Zhipu GLM' },
   { prefix: 'minimax/', org: 'MiniMax AI' },
-  { prefix: 'meta-muse/', org: 'Meta Muse INN+' },
 ];
 
 const CURATED_FALLBACK_MODELS: DiscoveredGlobalModel[] = [
-  { id: 'meta-muse/muse-inn-plus', name: 'Meta Muse INN+ Creative & Personal Stylist', org: 'Meta Muse INN+', contextLength: 128000, era: 'new' },
-  { id: 'google/gemini-4-hydrogen', name: 'Google Gemini 4 Hydrogen & 3.5 Flash', org: 'Google DeepMind', contextLength: 1000000, era: 'new' },
+  { id: 'google/gemini-2.5-flash', name: 'Google Gemini 2.5 Flash', org: 'Google DeepMind', contextLength: 1000000, era: 'new' },
   { id: 'openai/gpt-4o', name: 'OpenAI GPT-4o & o-series', org: 'OpenAI', contextLength: 128000, era: 'classic' },
   { id: 'openai/gpt-3.5-turbo', name: 'OpenAI GPT-3.5 Turbo (Clasic)', org: 'OpenAI', contextLength: 16385, era: 'classic' },
   { id: 'anthropic/claude-3.7-sonnet', name: 'Anthropic Claude 3.7 Sonnet', org: 'Anthropic', contextLength: 200000, era: 'new' },
@@ -270,8 +269,8 @@ export async function discoverGlobalAiCatalog(): Promise<{
   const finalFeatured = featured.length >= 6 ? featured.slice(0, 18) : CURATED_FALLBACK_MODELS;
   const finalNewest = newestDiscoveredModels.length > 0 ? newestDiscoveredModels.slice(0, 8) : CURATED_FALLBACK_MODELS.filter((m) => m.era === 'new');
   const finalClassic = classicDiscoveredModels.length > 0 ? classicDiscoveredModels.slice(0, 6) : CURATED_FALLBACK_MODELS.filter((m) => m.era === 'classic');
-  const finalTotal = totalKnownModelsOnline > 0 ? totalKnownModelsOnline : 280;
-  const familiesCount = Math.max(discoveredOrgs.size, KNOWN_FAMILY_LABELS.length);
+  const finalTotal = totalKnownModelsOnline;
+  const familiesCount = discoveredOrgs.size > 0 ? discoveredOrgs.size : 0;
 
   const liveSummaryText = `Catalog global scanat live: ${finalTotal} modele AI active din ${familiesCount} organizații (Noi: ${finalNewest
     .slice(0, 5)
@@ -322,7 +321,7 @@ export function mergeAutoUpdatedAiRoster(params: {
     byId.set(core.id, {
       ...core,
       firstSeenAt: prev?.firstSeenAt || '2025-01-01T00:00:00.000Z',
-      lastVerifiedAt: nowIso,
+      lastVerifiedAt: core.lastVerifiedAt || prev?.lastVerifiedAt,
       lifecycle: prev?.lifecycle === 'new' ? 'active' : core.lifecycle || 'classic',
     });
   }
@@ -464,7 +463,7 @@ export async function buildDailyGlobalSyncState(params: {
   previousHistory?: DailySyncHistoryItem[];
 }): Promise<DailyGlobalSyncState> {
   const now = new Date();
-  const dateKey = getUtcDateKey(now);
+  const dateKey = getBucharestDateKey(now);
   const nowIso = now.toISOString();
   const nextRunAt = getNextUtcMidnightIso(now);
 
@@ -479,8 +478,8 @@ export async function buildDailyGlobalSyncState(params: {
   const fallbackAvatarTheme = DAILY_AVATAR_THEMES[dayIndex % DAILY_AVATAR_THEMES.length];
   const fallbackScpTopic = DAILY_SCP_TOPICS[dayIndex % DAILY_SCP_TOPICS.length];
 
-  let enginesUsed = ['Gemini 4 Hydrogen', 'Gemini 3.5 Flash Lite', 'OpenRouter Global Index'];
-  let globalHeadline = `Actualizare globală ${dateKey}: ${rosterSummary.totalCount} motoare AI active (${rosterSummary.classicCount + rosterSummary.activeCount} vechi/clasice + ${rosterSummary.newCount} modele noi din ${catalog.totalKnownModelsOnline} găsite pe net) sincronizate pentru toate cele 6 pagini.`;
+  let enginesUsed: string[] = catalog.totalKnownModelsOnline > 0 ? ['OpenRouter Global Index'] : [];
+  let globalHeadline = `Actualizare globală ${dateKey}: ${rosterSummary.totalCount} motoare în listă (${catalog.totalKnownModelsOnline} modele raportate live pe OpenRouter).`;
   let recommendedAvatarQuery = fallbackAvatarTheme;
   let dailyScpTopic = fallbackScpTopic;
 

@@ -35,7 +35,7 @@ export interface SocialLookupResponse {
 
 /**
  * Normalizes phone number into international digits without leading zeroes or plus signs.
- * (e.g. 0751391684 -> 40751391684)
+ * (e.g. 0700000000 -> 40700000000)
  */
 export function normalizePhoneNumber(raw: string): string {
   let clean = String(raw || '').replace(/\D/g, '');

@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { authedFetch } from '../lib/authedFetch.ts';
 
 interface PendingReplyItem {
   id: string;
@@ -82,16 +83,9 @@ export function SmartMessagingPanel({
 
   const [notice, setNotice] = useState<string | null>(null);
 
-  const getAdminHeaders = (): Record<string, string> => {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    const token = localStorage.getItem('alexia_admin_token');
-    if (token) headers['x-admin-token'] = token;
-    return headers;
-  };
-
   const fetchPending = async () => {
     try {
-      const res = await fetch('/api/whatsapp/pending-replies', { headers: getAdminHeaders() });
+      const res = await authedFetch('/api/whatsapp/pending-replies');
       const data = await res.json();
       if (data.success && Array.isArray(data.pending)) setPendingReplies(data.pending);
     } catch {}
@@ -99,7 +93,7 @@ export function SmartMessagingPanel({
 
   const fetchScheduled = async () => {
     try {
-      const res = await fetch('/api/whatsapp/scheduled-messages', { headers: getAdminHeaders() });
+      const res = await authedFetch('/api/whatsapp/scheduled-messages');
       const data = await res.json();
       if (data.success && Array.isArray(data.messages)) setScheduledMsgs(data.messages);
     } catch {}
@@ -107,7 +101,7 @@ export function SmartMessagingPanel({
 
   const fetchMemories = async () => {
     try {
-      const res = await fetch('/api/contacts/memories', { headers: getAdminHeaders() });
+      const res = await authedFetch('/api/contacts/memories');
       const data = await res.json();
       if (data.success && Array.isArray(data.memories)) setMemories(data.memories);
     } catch {}
@@ -122,7 +116,7 @@ export function SmartMessagingPanel({
       if (searchAction.trim()) params.set('action', searchAction.trim());
       params.set('limit', '80');
 
-      const res = await fetch(`/api/whatsapp/detailed-logs?${params.toString()}`, { headers: getAdminHeaders() });
+      const res = await authedFetch(`/api/whatsapp/detailed-logs?${params.toString()}`);
       const data = await res.json();
       if (data.success && Array.isArray(data.logs)) setDetailedLogs(data.logs);
     } catch {}
@@ -147,9 +141,9 @@ export function SmartMessagingPanel({
 
   const handleApproveReply = async (id: string) => {
     try {
-      const res = await fetch(`/api/whatsapp/pending-replies/${id}/approve`, {
+      const res = await authedFetch(`/api/whatsapp/pending-replies/${id}/approve`, {
         method: 'POST',
-        headers: getAdminHeaders(),
+        headers: { 'Content-Type': 'application/json' },
       });
       const data = await res.json();
       if (data.success) {
@@ -164,9 +158,9 @@ export function SmartMessagingPanel({
 
   const handleRejectReply = async (id: string) => {
     try {
-      const res = await fetch(`/api/whatsapp/pending-replies/${id}/reject`, {
+      const res = await authedFetch(`/api/whatsapp/pending-replies/${id}/reject`, {
         method: 'POST',
-        headers: getAdminHeaders(),
+        headers: { 'Content-Type': 'application/json' },
       });
       const data = await res.json();
       if (data.success) {
@@ -180,9 +174,9 @@ export function SmartMessagingPanel({
     e.preventDefault();
     if (!schedPhone.trim() || !schedText.trim() || !schedDateTime) return;
     try {
-      const res = await fetch('/api/whatsapp/scheduled-messages', {
+      const res = await authedFetch('/api/whatsapp/scheduled-messages', {
         method: 'POST',
-        headers: getAdminHeaders(),
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           toPhone: schedPhone.trim(),
           text: schedText.trim(),
@@ -202,9 +196,8 @@ export function SmartMessagingPanel({
 
   const handleCancelScheduled = async (id: string) => {
     try {
-      const res = await fetch(`/api/whatsapp/scheduled-messages/${id}`, {
+      const res = await authedFetch(`/api/whatsapp/scheduled-messages/${id}`, {
         method: 'DELETE',
-        headers: getAdminHeaders(),
       });
       const data = await res.json();
       if (data.success) {
@@ -216,9 +209,8 @@ export function SmartMessagingPanel({
 
   const handleDeleteMemory = async (phone: string) => {
     try {
-      const res = await fetch(`/api/contacts/${encodeURIComponent(phone)}/memory`, {
+      const res = await authedFetch(`/api/contacts/${encodeURIComponent(phone)}/memory`, {
         method: 'DELETE',
-        headers: getAdminHeaders(),
       });
       const data = await res.json();
       if (data.success) {
@@ -235,9 +227,9 @@ export function SmartMessagingPanel({
     if (!transText.trim()) return;
     setTranslating(true);
     try {
-      const res = await fetch('/api/ai/translate', {
+      const res = await authedFetch('/api/ai/translate', {
         method: 'POST',
-        headers: getAdminHeaders(),
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: transText.trim(), targetLang: transTarget }),
       });
       const data = await res.json();
@@ -484,7 +476,7 @@ export function SmartMessagingPanel({
               type="text"
               value={schedPhone}
               onChange={(e) => setSchedPhone(e.target.value)}
-              placeholder="📱 Telefon (ex: 40751391684)"
+              placeholder="📱 Telefon (ex: 40700000000)"
               className="md:col-span-3 h-9 px-3 bg-[#0B0E14] border border-white/[0.1] rounded-xl text-xs text-white font-mono"
             />
             <input

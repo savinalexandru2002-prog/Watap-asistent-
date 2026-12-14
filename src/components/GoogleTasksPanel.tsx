@@ -130,17 +130,17 @@ export const GoogleTasksPanel: React.FC = () => {
         return t;
       })
     );
-    showNotice('success', 'Statusul sarcinii a fost actualizat!');
+    showNotice('info', 'Statusul local al sarcinii a fost actualizat (simulare).');
   };
 
   const handleDeleteTask = (id: string) => {
     setTasks((prev) => prev.filter((t) => t.id !== id));
-    showNotice('info', 'Sarcina a fost ștearsă.');
+    showNotice('info', 'Sarcina locală a fost ștearsă.');
   };
 
   const handleClearCompleted = () => {
     setTasks((prev) => prev.filter((t) => t.status !== 'completed'));
-    showNotice('success', 'Toate sarcinile finalizate au fost curățate.');
+    showNotice('info', 'Sarcinile marcate local au fost curățate (simulare).');
   };
 
   const categories = ['all', ...Array.from(new Set(tasks.map((t) => t.category)))];
@@ -223,8 +223,8 @@ export const GoogleTasksPanel: React.FC = () => {
             <span>•</span>
             <span className="text-slate-400">✓ Finalizate: <strong>{completedCount}</strong></span>
           </div>
-          <div className="text-[11px] text-purple-300 font-mono">
-            Echipa Globală AI monitorizează executarea automată
+          <div className="text-[11px] text-amber-300/90 font-mono">
+            Stocare locală în browser (simulare UI — nu rulează pe server)
           </div>
         </div>
       </section>
@@ -345,7 +345,7 @@ export const GoogleTasksPanel: React.FC = () => {
               type="submit"
               className="h-9 px-6 bg-purple-600 hover:bg-purple-500 text-white rounded-xl text-xs font-semibold cursor-pointer shadow-sm"
             >
-              Salvează și Execută cu AI
+              Salvează Sarcină (Simulare Locală)
             </button>
           </div>
         </form>

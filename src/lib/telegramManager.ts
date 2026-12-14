@@ -97,6 +97,8 @@ class TelegramManager {
   private isShuttingDown: boolean = false;
   private logs: TelegramLogEntry[] = [];
   private alertCooldowns: Map<string, { signature: string; sentAt: number }> = new Map();
+  private ownerPairingCode: string | null = null;
+  private ownerPairingExpiresAt: number = 0;
 
   private getToken(): string | null {
     const raw = process.env.TELEGRAM_BOT_TOKEN;
@@ -208,6 +210,20 @@ class TelegramManager {
       replyText: cleaned ? 'Chat ID proprietar salvat.' : 'Chat ID proprietar eliminat.',
     });
     return this.getStatus();
+  }
+
+  public generateOwnerPairingCode(ttlMs: number = 10 * 60_000): { code: string; expiresAt: string } {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let code = '';
+    for (let i = 0; i < 8; i++) {
+      code += alphabet[Math.floor(Math.random() * alphabet.length)];
+    }
+    this.ownerPairingCode = code;
+    this.ownerPairingExpiresAt = Date.now() + ttlMs;
+    return {
+      code,
+      expiresAt: new Date(this.ownerPairingExpiresAt).toISOString(),
+    };
   }
 
   public getStatus(): TelegramStatusSnapshot {
@@ -467,14 +483,27 @@ class TelegramManager {
       [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ') || msg.from?.username || 'Utilizator Telegram';
     const username = msg.from?.username;
 
-    const normalizedCmd = text.split(/\s+/)[0].split('@')[0].toLowerCase();
+    const parts = text.split(/\s+/);
+    const normalizedCmd = parts[0].split('@')[0].toLowerCase();
+    const cmdArg = (parts[1] || '').trim().toUpperCase();
     const isCommand = text.startsWith('/');
 
-    // Auto-pair first /start in private chat if no owner has been linked yet
+    // Pair owner in private chat ONLY via valid, unexpired one-time pairing code generated from dashboard
     let ownerInfo = this.getOwnerChatId();
     let justLinkedOwner = false;
-    if (normalizedCmd === '/start' && isPrivate && !ownerInfo.chatId && chatId) {
+    if (
+      normalizedCmd === '/start' &&
+      isPrivate &&
+      !ownerInfo.chatId &&
+      chatId &&
+      cmdArg &&
+      this.ownerPairingCode &&
+      Date.now() < this.ownerPairingExpiresAt &&
+      cmdArg === this.ownerPairingCode
+    ) {
       this.persistedOwnerChatId = chatId;
+      this.ownerPairingCode = null;
+      this.ownerPairingExpiresAt = 0;
       await setSetting('telegram_owner_chat_id', chatId);
       ownerInfo = { chatId, source: 'db' };
       justLinkedOwner = true;
@@ -486,7 +515,7 @@ class TelegramManager {
       if (normalizedCmd === '/start') {
         const reply = isOwner
           ? `${justLinkedOwner ? '✅ Cont asociat ca proprietar Alexandru!\n\n' : ''}Bună, Alexandru! Sunt Alexia pe Telegram.\nComenzi disponibile:\n• /status — sănătate reală WhatsApp / DB / AI / zrok\n• /echipa — scara ierarhică azi\n• /verdict — ultimul verdict Remy\n• /rezumat — rezumat zilnic\n• /stop / /porneste — control răspunsuri automate\nSau scrie-mi orice mesaj obișnuit.`
-          : 'Bună! Sunt Alexia. Poți vorbi cu mine aici prin mesaje obișnuite. Comenzile de administrare sunt rezervate proprietarului.';
+          : 'Acces rezervat proprietarului. Pentru asociere, generează un cod unic din panoul Telegram al aplicației și trimite /start COD.';
 
         await this.sendTextMessage(chatId, reply);
         this.addLog({
@@ -496,7 +525,7 @@ class TelegramManager {
           username,
           isOwner,
           direction: 'in',
-          action: 'command',
+          action: isOwner ? 'command' : 'command_denied',
           incomingText: text,
           replyText: reply,
         });
@@ -567,12 +596,30 @@ class TelegramManager {
       return;
     }
 
-    // Normal chat message: single AI call, short & warm Romanian Alexia style
+    if (!isOwner) {
+      const deniedMsg = 'Acces rezervat proprietarului.';
+      await this.sendTextMessage(chatId, deniedMsg);
+      this.addLog({
+        timestamp: new Date().toISOString(),
+        chatId: maskChatId(chatId) || 'anon',
+        senderName,
+        username,
+        isOwner: false,
+        direction: 'in',
+        action: 'command_denied',
+        incomingText: text,
+        replyText: deniedMsg,
+        reason: 'Mesaj ignorat fără apel AI: expeditorul nu este proprietarul.',
+      });
+      return;
+    }
+
+    // Normal chat message from owner: single AI call, short & warm Romanian Alexia style
     const aiRes = await this.hooks.onChatReply({ text, senderName, chatId, isOwner });
     await this.sendTextMessage(chatId, aiRes.text);
     this.addLog({
       timestamp: new Date().toISOString(),
-      chatId: maskChatId(chatId) || 'anon',
+      chatId: maskChatId(chatId) || 'owner',
       senderName,
       username,
       isOwner,
@@ -647,13 +694,14 @@ class TelegramManager {
     const ownerInfo = this.getOwnerChatId();
     if (!ownerInfo.chatId) return false;
 
+    const cleanDiff = (params.diffSnippet || '').trim();
     const lines = [
       `🤖 Ciclu zilnic Alexia terminat (Nivel ${params.level})`,
       `🩺 Sănătate reală: ${params.healthScore}/100`,
       `🧑‍⚖️ Verdict Remy: ${params.remyVerdict}`,
       `💬 ${params.remyExplanation.slice(0, 300)}`,
       `🧪 Teste pre-aprobare: ${params.testsPassed ? 'TRECUTE' : 'CĂZUTE'}`,
-      `📄 Diff scurt:\n${params.diffSnippet.slice(0, 450)}`,
+      cleanDiff ? `📄 Diff scurt:\n${cleanDiff.slice(0, 450)}` : '📄 Propunere analizată (fără diff de fișiere pe disc).',
     ];
 
     const canApproveWithButtons = params.needsUserButtonApproval && params.remyVerdict === 'APROB' && params.testsPassed;

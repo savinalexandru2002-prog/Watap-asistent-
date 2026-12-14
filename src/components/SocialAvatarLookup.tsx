@@ -27,12 +27,12 @@ export const SocialAvatarLookup: React.FC<SocialAvatarLookupProps> = ({
   authedFetch,
   onSelectAvatar,
   defaultEmail = '',
-  defaultPhone = '40751391684',
+  defaultPhone = '',
   isWhatsAppConnected = false,
 }) => {
-  const [email, setEmail] = useState<string>(defaultEmail || 'savinalexandru2002@gmail.com');
-  const [phone, setPhone] = useState<string>(defaultPhone || '40751391684');
-  const [username, setUsername] = useState<string>('savinalexandru2002-prog');
+  const [email, setEmail] = useState<string>(defaultEmail || '');
+  const [phone, setPhone] = useState<string>(defaultPhone || '');
+  const [username, setUsername] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(false);
   const [applyingAvatarId, setApplyingAvatarId] = useState<string | null>(null);
   const [profiles, setProfiles] = useState<SocialProfileAvatar[]>([]);
@@ -171,38 +171,31 @@ export const SocialAvatarLookup: React.FC<SocialAvatarLookupProps> = ({
           </div>
         </div>
 
-        {/* Quick presets */}
+        {/* Quick session fill / clear */}
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="text-slate-400 font-medium">Completare rapidă:</span>
+          <span className="text-slate-400 font-medium">Acțiuni rapide:</span>
+          {(defaultEmail || defaultPhone) && (
+            <button
+              type="button"
+              onClick={() => {
+                if (defaultEmail) setEmail(defaultEmail);
+                if (defaultPhone) setPhone(defaultPhone);
+              }}
+              className="px-2.5 py-1 rounded-lg bg-[#141A23] hover:bg-[#1E2633] text-slate-300 border border-white/[0.08] cursor-pointer transition-colors"
+            >
+              👤 Date din sesiunea curentă
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
-              setEmail('savinalexandru2002@gmail.com');
-              setPhone('40751391684');
-              setUsername('savinalexandru2002-prog');
+              setEmail('');
+              setPhone('');
+              setUsername('');
             }}
             className="px-2.5 py-1 rounded-lg bg-[#141A23] hover:bg-[#1E2633] text-slate-300 border border-white/[0.08] cursor-pointer transition-colors"
           >
-            👑 Alexandru (Owner)
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setEmail('savinalexandru2002@gmail.com');
-              setUsername('savinalexandru2002');
-            }}
-            className="px-2.5 py-1 rounded-lg bg-[#141A23] hover:bg-[#1E2633] text-slate-300 border border-white/[0.08] cursor-pointer transition-colors"
-          >
-            ✉️ Email Savin
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setPhone('40751391684');
-            }}
-            className="px-2.5 py-1 rounded-lg bg-[#141A23] hover:bg-[#1E2633] text-slate-300 border border-white/[0.08] cursor-pointer transition-colors"
-          >
-            📱 Telefon WhatsApp
+            🧹 Curăță câmpurile
           </button>
         </div>
 
@@ -231,7 +224,7 @@ export const SocialAvatarLookup: React.FC<SocialAvatarLookupProps> = ({
               </label>
               <input
                 type="text"
-                placeholder="ex: 0751391684 sau +40751..."
+                placeholder="ex: 0700000000 sau +40700..."
                 value={phone}
                 onChange={(e) => setPhone(e.target.value)}
                 className="w-full h-10 px-3.5 bg-[#05070B] border border-white/[0.1] rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-purple-500"
@@ -246,7 +239,7 @@ export const SocialAvatarLookup: React.FC<SocialAvatarLookupProps> = ({
               </label>
               <input
                 type="text"
-                placeholder="ex: alexandru, savinalexandru2002-prog"
+                placeholder="ex: utilizator"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 className="w-full h-10 px-3.5 bg-[#05070B] border border-white/[0.1] rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-purple-500"

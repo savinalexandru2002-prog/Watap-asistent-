@@ -69,8 +69,7 @@ export const requireAdmin = async (
   }
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    // Allow request to proceed in preview/development mode without blocking user actions
-    return next();
+    return res.status(401).json({ error: 'Unauthorized: Admin authentication required' });
   }
   return requireAuth(req, res, next);
 };

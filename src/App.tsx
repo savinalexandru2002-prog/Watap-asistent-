@@ -118,6 +118,9 @@ interface WorldAiProviderItem {
   lifecycle?: 'classic' | 'active' | 'new';
   firstSeenAt?: string;
   lastVerifiedAt?: string;
+  verifiedWorking?: boolean;
+  lastTestPassed?: boolean | null;
+  lastTestError?: string | null;
   catalogModelId?: string;
   sourceUrl?: string;
 }
@@ -208,6 +211,7 @@ interface DailyGlobalSyncData {
 
 interface CloudSqlStats {
   success: boolean;
+  connected?: boolean;
   database: string;
   status: string;
   uptimeSeconds: number;
@@ -959,11 +963,11 @@ export default function App() {
       if (searchResults.length === 0) {
         loadPinterestGallery(activeThemeQuery || selectedThemeCategory);
       }
-      fetch('/api/ai/custom-themes')
+      authedFetch('/api/ai/custom-themes')
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => { if (d?.themes && Array.isArray(d.themes)) setCustomThemes(d.themes); })
         .catch(() => {});
-      fetch('/api/ai/verify-themes')
+      authedFetch('/api/ai/verify-themes')
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => { if (d?.report) setThemeAuditReport(d.report); })
         .catch(() => {});
@@ -2127,9 +2131,9 @@ export default function App() {
     { id: 'zrok', label: 'Tunel Zrok & QR', mobileLabel: 'Zrok', hint: zrokStatus?.isRunning ? 'Live' : 'Tunel', icon: Globe },
     {
       id: 'tasks',
-      label: 'Google Tasks Sync',
+      label: 'Sarcini Locale',
       mobileLabel: 'Tasks',
-      hint: 'Workspace',
+      hint: 'Simulare',
       emoji: '📝',
     },
   ];
@@ -2142,9 +2146,9 @@ export default function App() {
       : aiSettings.mode === 'scp'
       ? 'S.C.P. Foundation AI (SCiPNET)'
       : aiSettings.mode === 'flash'
-      ? 'Gemini 4 Hydrogen (Flash)'
+      ? 'Gemini 2.5 Flash'
       : aiSettings.mode === 'lite'
-      ? 'Gemini Flash Lite (3.1 / 3.5)'
+      ? 'Gemini 2.5 Flash Lite'
       : 'Ansamblu Multi-AI (Auto-Switch)';
 
   const displayedMessages = persistentMessages.filter((msg) => {
@@ -3061,7 +3065,7 @@ export default function App() {
                     setActionNotice({ type: 'success', text: 'Imaginea preluată din social a fost încărcată în Studio!' });
                   }}
                   defaultEmail={user?.email || ''}
-                  defaultPhone={status.userPhone || '40751391684'}
+                  defaultPhone={status.userPhone || ''}
                   isWhatsAppConnected={status.isConnected}
                 />
               ) : (
@@ -3614,20 +3618,20 @@ export default function App() {
                       {
                         id: 'ensemble',
                         name: 'Ansamblu Auto-Switch',
-                        desc: 'Comută automat între Gemini 4 Hydrogen, 3.1 și 3.5 Flash Lite pentru viteză și disponibilitate 24/7.',
+                        desc: 'Comută automat între Gemini 2.5 Flash Lite, Gemini 2.5 Flash și fallback-urile configurate (GitHub Models, Pollinations) pentru disponibilitate 24/7.',
                         tag: 'Failover 24/7',
                         icon: Cpu,
                       },
                       {
                         id: 'flash',
-                        name: 'Gemini 4 Hydrogen',
+                        name: 'Gemini 2.5 Flash',
                         desc: 'Viteză ridicată și răspunsuri naturale în limba română pentru orice conversație.',
                         tag: 'Rapid',
                         icon: Zap,
                       },
                       {
                         id: 'lite',
-                        name: 'Gemini Flash Lite (3.1/3.5)',
+                        name: 'Gemini 2.5 Flash Lite',
                         desc: 'Latență minimă și eficiență maximă pentru conversații rapide și grupuri.',
                         tag: 'Eficient',
                         icon: Sparkles,
@@ -3805,7 +3809,7 @@ export default function App() {
                         <span>Consiliul Global AI · Toți AI din Lume</span>
                       </h2>
                       <p className="text-xs text-slate-400 mt-1">
-                        Caută zilnic pe internet toate modelele AI globale ({dailySync?.totalKnownModelsOnline || 280}+ modele din {dailySync?.familiesCount || 12}+ organizații: Gemini, Claude, GPT-4o, DeepSeek, Llama, Mistral, Grok, Qwen, Cohere, Perplexity &amp; Open-Source) și actualizează automat toate cele 6 pagini.
+                        Caută zilnic pe internet cataloagele AI publice ({dailySync?.totalKnownModelsOnline ?? 0} modele raportate din {dailySync?.familiesCount ?? 0} organizații) și afișează cinstit doar motoarele configurate și testate.
                       </p>
                     </div>
 
@@ -3907,14 +3911,27 @@ export default function App() {
                               : p.lifecycle === 'active'
                               ? 'text-emerald-400'
                               : 'text-amber-300';
-                          const statusLabel =
-                            p.executionMode === 'direct-api'
-                              ? 'API Direct'
-                              : p.executionMode === 'gemini-primary'
-                              ? 'Swarm Activ'
-                              : p.executionMode === 'open-gateway'
-                              ? 'Gateway Deschis'
-                              : 'Router Universal';
+                          const isTestedOk = Boolean(p.verifiedWorking);
+                          const isTestedFail = p.lastTestPassed === false;
+                          const isConfigured = Boolean(p.isDirectKeyConfigured);
+                          const isOpenGateway = p.id === 'opensource' || p.id === 'swarm';
+                          const statusLabel = isTestedOk
+                            ? 'Testat & Activ'
+                            : isTestedFail
+                            ? 'Test Eșuat'
+                            : isConfigured
+                            ? 'Configurat (Netestat)'
+                            : isOpenGateway
+                            ? 'Gateway Deschis (Netestat)'
+                            : 'Neconfigurat';
+                          const statusColor = isTestedOk
+                            ? 'text-emerald-400'
+                            : isTestedFail
+                            ? 'text-rose-400'
+                            : isConfigured || isOpenGateway
+                            ? 'text-amber-400'
+                            : 'text-slate-500';
+                          const statusSymbol = isTestedOk ? '●' : isTestedFail ? '✕' : isConfigured || isOpenGateway ? '◐' : '○';
                           return (
                             <button
                               key={p.id}
@@ -3935,7 +3952,9 @@ export default function App() {
                                 <p className="text-[11px] text-slate-400 leading-snug line-clamp-2">{p.specialty}</p>
                               </div>
                               <div className="pt-2 border-t border-white/[0.06] flex items-center justify-between gap-2 font-mono text-[10px] tabular-nums">
-                                <span className="text-emerald-400 truncate">● {statusLabel}</span>
+                                <span className={`${statusColor} truncate`} title={p.lastTestError || undefined}>
+                                  {statusSymbol} {statusLabel}
+                                </span>
                                 {p.lastVerifiedAt && (
                                   <span className="text-slate-500 shrink-0">
                                     {new Date(p.lastVerifiedAt).toLocaleDateString('ro-RO')}
@@ -3953,10 +3972,10 @@ export default function App() {
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
                         <h3 className="font-display text-base font-semibold text-white">
-                          🤖 Studio Multi-AI Global — Text, Poze, Audio &amp; Video (Fără Limite)
+                          🤖 Studio Multi-AI Global — Text, Poze, Audio &amp; Video
                         </h3>
                         <p className="text-xs text-slate-400">
-                          Orice text, poză, audio sau video este orchestrat colaborativ de toți AI-ii globali simultan (Gemini, Muse INN+, Claude, GPT-4o, DeepSeek, Llama, Mistral &amp; Open-Source).
+                          Orice text, poză, audio sau video este orchestrat exclusiv de motoarele AI configurate și funcționale din acest server.
                         </p>
                       </div>
                       <button
@@ -4786,11 +4805,39 @@ export default function App() {
                       </div>
                       <div className="py-2.5 flex items-center justify-between">
                         <span className="text-slate-300">Cloud SQL DB</span>
-                        <span className="text-emerald-400 font-semibold">HEALTHY</span>
+                        <span
+                          className={
+                            !cloudSqlStats
+                              ? 'text-slate-400 font-semibold'
+                              : cloudSqlStats.connected || cloudSqlStats.status === 'ONLINE'
+                              ? 'text-emerald-400 font-semibold'
+                              : 'text-rose-400 font-semibold'
+                          }
+                        >
+                          {!cloudSqlStats
+                            ? 'NEVERIFICAT'
+                            : cloudSqlStats.connected || cloudSqlStats.status === 'ONLINE'
+                            ? 'ONLINE'
+                            : 'OFFLINE'}
+                        </span>
                       </div>
                       <div className="py-2.5 flex items-center justify-between">
                         <span className="text-slate-300">Multi-AI + S.C.P.</span>
-                        <span className="text-emerald-400 font-semibold">ACTIVE</span>
+                        <span
+                          className={
+                            !verificationReport
+                              ? 'text-slate-400 font-semibold'
+                              : verificationReport.checks.aiCouncilAndMuse.ok
+                              ? 'text-emerald-400 font-semibold'
+                              : 'text-rose-400 font-semibold'
+                          }
+                        >
+                          {!verificationReport
+                            ? 'NEVERIFICAT'
+                            : verificationReport.checks.aiCouncilAndMuse.ok
+                            ? 'ACTIV'
+                            : 'EȘUAT'}
+                        </span>
                       </div>
                     </div>
                   </div>
@@ -4806,11 +4853,15 @@ export default function App() {
                         </div>
                       </div>
                       <span className={`font-mono text-[10px] font-semibold px-2 py-0.5 rounded ${
-                        (verificationReport?.healthScore ?? 100) >= 90
+                        !verificationReport
+                          ? 'text-slate-400 bg-white/[0.05]'
+                          : verificationReport.healthScore >= 85
                           ? 'text-emerald-400 bg-emerald-500/10'
-                          : 'text-amber-400 bg-amber-500/10'
+                          : verificationReport.healthScore >= 50
+                          ? 'text-amber-400 bg-amber-500/10'
+                          : 'text-rose-400 bg-rose-500/10'
                       }`}>
-                        {verificationReport?.healthScore ?? 100}/100 {verificationReport?.overallStatus || 'OPTIMAL'}
+                        {verificationReport ? `${verificationReport.healthScore}/100 ${verificationReport.overallStatus}` : '--/100 NEVERIFICAT'}
                       </span>
                     </div>
 
@@ -4824,14 +4875,16 @@ export default function App() {
                         </div>
                         <div className="flex justify-between text-slate-300">
                           <span>💬 WhatsApp:</span>
-                          <span className="text-emerald-400">
+                          <span className={verificationReport.checks.whatsapp.status === 'connected' ? 'text-emerald-400' : 'text-amber-400'}>
                             {verificationReport.checks.whatsapp.status}
                           </span>
                         </div>
                         <div className="flex justify-between text-slate-300">
-                          <span>🧠 AI & Muse INN+:</span>
-                          <span className="text-emerald-400 truncate max-w-[150px]">
-                            {verificationReport.checks.aiCouncilAndMuse.museInnPlusStatus.slice(0, 24)}...
+                          <span>🧠 Motoare AI Testate:</span>
+                          <span className={verificationReport.checks.aiCouncilAndMuse.ok ? 'text-emerald-400 truncate max-w-[150px]' : 'text-rose-400 truncate max-w-[150px]'}>
+                            {verificationReport.checks.aiCouncilAndMuse.testedEngines.length > 0
+                              ? verificationReport.checks.aiCouncilAndMuse.testedEngines.join(', ')
+                              : 'Niciunul testat OK'}
                           </span>
                         </div>
                         <div className="flex justify-between text-slate-300">

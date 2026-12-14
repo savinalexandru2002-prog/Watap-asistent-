@@ -30,8 +30,32 @@ export interface WorldProviderDescriptor {
   lifecycle?: 'classic' | 'active' | 'new';
   firstSeenAt?: string;
   lastVerifiedAt?: string;
+  verifiedWorking?: boolean;
+  lastTestPassed?: boolean | null;
+  lastTestError?: string | null;
   catalogModelId?: string;
   sourceUrl?: string;
+}
+
+const providerVerificationMap = new Map<
+  string,
+  { passed: boolean; testedAt: string; error?: string }
+>();
+
+export function markProviderTestResult(providerId: string, passed: boolean, error?: string): void {
+  providerVerificationMap.set(providerId, {
+    passed,
+    testedAt: new Date().toISOString(),
+    error,
+  });
+}
+
+export function getVerifiedWorkingProviders(): string[] {
+  const active: string[] = [];
+  for (const [id, info] of providerVerificationMap.entries()) {
+    if (info.passed) active.push(id);
+  }
+  return active;
 }
 
 export interface CouncilOpinion {
@@ -81,44 +105,43 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
   const hasQwen = Boolean(process.env.DASHSCOPE_API_KEY);
   const hasCohere = Boolean(process.env.COHERE_API_KEY);
   const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY);
-  const nowIso = new Date().toISOString();
+  const hasMuse = Boolean(process.env.MUSE_API_KEY || process.env.META_MUSE_TOKEN);
+  const hasOllama = Boolean(process.env.OLLAMA_HOST);
+  const hasGithub = Boolean(process.env.GITHUB_TOKEN || process.env.GH_TOKEN || process.env.GITHUB_PAT);
 
-  return [
+  const rawList: WorldProviderDescriptor[] = [
     {
       id: 'swarm',
       name: 'World AI Swarm (Consiliu)',
       organization: 'Multi-Agent Orchestrator',
       model: 'Parallel Multi-Specialist Consensus',
-      specialty: 'Combină simultan mai mulți specialiști AI (vechi și noi) și sintetizează răspunsul optim',
+      specialty: 'Combină simultan motoarele AI configurate și sintetizează răspunsul optim',
       secretEnvVar: null,
-      isDirectKeyConfigured: hasGemini || hasOpenAI || hasAnthropic || hasOpenRouter,
+      isDirectKeyConfigured: hasGemini || hasOpenAI || hasAnthropic || hasOpenRouter || hasGithub || hasGroq,
       executionMode: 'gemini-primary',
       lifecycle: 'active',
-      lastVerifiedAt: nowIso,
     },
     {
       id: 'gemini',
-      name: 'Google Gemini 4 & 3.5',
+      name: 'Google Gemini',
       organization: 'Google DeepMind',
-      model: 'gemini-4-hydrogen / gemini-3.5-flash-lite',
-      specialty: 'Raționament multimodal rapid, căutare web în timp real și orchestrare principală',
+      model: 'gemini-2.5-flash-lite / gemini-2.5-flash / gemini-1.5-flash',
+      specialty: 'Raționament multimodal rapid, transcriere audio, descriere imagini și orchestrare principală',
       secretEnvVar: 'GEMINI_API_KEY',
       isDirectKeyConfigured: hasGemini,
       executionMode: hasGemini ? 'direct-api' : 'universal-router',
       lifecycle: 'active',
-      lastVerifiedAt: nowIso,
     },
     {
       id: 'github',
-      name: 'GitHub Models AI (Failover & Auto-Heal)',
+      name: 'GitHub Models AI (Failover)',
       organization: 'GitHub & Azure AI',
-      model: 'gpt-4o / DeepSeek-R1 / Llama 3.3 (GitHub API)',
-      specialty: 'Failover automat când cotele Gemini sunt depășite, diagnosticare și auto-reparare autonomă',
+      model: 'gpt-4o / gpt-4o-mini / DeepSeek-R1 / Meta-Llama-3.3-70B-Instruct',
+      specialty: 'Failover automat cu rotație de tokenuri când cotele Gemini sunt depășite',
       secretEnvVar: 'GITHUB_TOKEN',
-      isDirectKeyConfigured: Boolean(process.env.GITHUB_TOKEN || process.env.GH_TOKEN || process.env.GITHUB_PAT),
-      executionMode: 'open-gateway',
+      isDirectKeyConfigured: hasGithub,
+      executionMode: hasGithub ? 'direct-api' : 'universal-router',
       lifecycle: 'new',
-      lastVerifiedAt: nowIso,
     },
     {
       id: 'claude',
@@ -130,7 +153,6 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       isDirectKeyConfigured: hasAnthropic || hasOpenRouter,
       executionMode: hasAnthropic ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
       lifecycle: 'classic',
-      lastVerifiedAt: nowIso,
     },
     {
       id: 'openai',
@@ -142,7 +164,6 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       isDirectKeyConfigured: hasOpenAI || hasOpenRouter,
       executionMode: hasOpenAI ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
       lifecycle: 'classic',
-      lastVerifiedAt: nowIso,
     },
     {
       id: 'deepseek',
@@ -154,7 +175,6 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       isDirectKeyConfigured: hasDeepSeek || hasOpenRouter,
       executionMode: hasDeepSeek ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
       lifecycle: 'classic',
-      lastVerifiedAt: nowIso,
     },
     {
       id: 'groq',
@@ -166,7 +186,6 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       isDirectKeyConfigured: hasGroq || hasOpenRouter,
       executionMode: hasGroq ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
       lifecycle: 'classic',
-      lastVerifiedAt: nowIso,
     },
     {
       id: 'mistral',
@@ -178,7 +197,6 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       isDirectKeyConfigured: hasMistral || hasOpenRouter,
       executionMode: hasMistral ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
       lifecycle: 'classic',
-      lastVerifiedAt: nowIso,
     },
     {
       id: 'xai',
@@ -190,7 +208,6 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       isDirectKeyConfigured: hasXai || hasOpenRouter,
       executionMode: hasXai ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
       lifecycle: 'classic',
-      lastVerifiedAt: nowIso,
     },
     {
       id: 'perplexity',
@@ -202,7 +219,6 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       isDirectKeyConfigured: hasPerplexity || hasOpenRouter,
       executionMode: hasPerplexity ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
       lifecycle: 'classic',
-      lastVerifiedAt: nowIso,
     },
     {
       id: 'qwen',
@@ -214,7 +230,6 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       isDirectKeyConfigured: hasQwen || hasOpenRouter,
       executionMode: hasQwen ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
       lifecycle: 'classic',
-      lastVerifiedAt: nowIso,
     },
     {
       id: 'cohere',
@@ -226,33 +241,41 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       isDirectKeyConfigured: hasCohere || hasOpenRouter,
       executionMode: hasCohere ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
       lifecycle: 'classic',
-      lastVerifiedAt: nowIso,
     },
     {
       id: 'opensource',
-      name: 'Open-Weight Collective',
-      organization: 'HuggingFace / Pollinations Open Gateway',
-      model: 'Qwen / Llama / Mistral / Gemma Open Endpoint',
-      specialty: 'Redundanță deschisă fără chei API pentru continuitate și brainstorming',
-      secretEnvVar: null,
-      isDirectKeyConfigured: true,
-      executionMode: 'open-gateway',
+      name: 'Open-Weight Collective (Ollama / Pollinations)',
+      organization: hasOllama ? 'Ollama Local & Pollinations' : 'Pollinations Open Gateway',
+      model: hasOllama ? `${process.env.OLLAMA_MODEL || 'llama3'} / Pollinations` : 'Pollinations Open Endpoint',
+      specialty: 'Redundanță open-weight fără cheie API sau prin Ollama local dacă este configurat',
+      secretEnvVar: hasOllama ? 'OLLAMA_HOST' : null,
+      isDirectKeyConfigured: hasOllama,
+      executionMode: hasOllama ? 'direct-api' : 'open-gateway',
       lifecycle: 'classic',
-      lastVerifiedAt: nowIso,
     },
     {
       id: 'muse',
-      name: 'Muse INN+ (Meta & Creative AI Studio)',
-      organization: 'Meta AI & Muse INN+',
-      model: 'meta-muse-inn-plus / creative-v2',
-      specialty: 'Inspirație creativă, sincronizare profil cont personal, copy WhatsApp captivant și sinteză stilistică',
+      name: 'Muse AI',
+      organization: 'Muse API',
+      model: 'muse-api (necesită MUSE_API_KEY)',
+      specialty: 'Asistent creativ extern (activ doar când există MUSE_API_KEY sau META_MUSE_TOKEN)',
       secretEnvVar: 'MUSE_API_KEY',
-      isDirectKeyConfigured: Boolean(process.env.MUSE_API_KEY || process.env.META_MUSE_TOKEN || true),
-      executionMode: 'open-gateway',
+      isDirectKeyConfigured: hasMuse,
+      executionMode: hasMuse ? 'direct-api' : 'universal-router',
       lifecycle: 'new',
-      lastVerifiedAt: nowIso,
     },
   ];
+
+  return rawList.map((item) => {
+    const v = providerVerificationMap.get(item.id);
+    return {
+      ...item,
+      verifiedWorking: Boolean(v?.passed),
+      lastTestPassed: v ? v.passed : null,
+      lastTestError: v?.error || null,
+      lastVerifiedAt: v?.testedAt,
+    };
+  });
 }
 
 async function callOpenAICompatible(
@@ -451,10 +474,12 @@ async function callGeminiSafe(
   if (now < geminiQuotaCooldownUntil) {
     const ghRes = await callGitHubModelsApi(prompt, systemInstruction);
     if (ghRes) {
+      markProviderTestResult('github', true);
       return { text: ghRes, modelId: 'github/models-failover (Quota Limit Protected)' };
     }
     const openRes = await callOpenSourcePollinations(prompt, systemInstruction);
     if (openRes) {
+      markProviderTestResult('opensource', true);
       return { text: openRes, modelId: 'opensource/pollinations-failover' };
     }
   }
@@ -464,7 +489,7 @@ async function callGeminiSafe(
     const list =
       candidates.length > 0
         ? candidates
-        : ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-1.5-flash', 'gemini-3.5-flash-lite'];
+        : ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-1.5-flash'];
 
     for (const modelId of list) {
       try {
@@ -474,6 +499,7 @@ async function callGeminiSafe(
           config: systemInstruction ? { systemInstruction } : undefined,
         });
         if (res.text && res.text.trim()) {
+          markProviderTestResult('gemini', true);
           return { text: res.text.trim(), modelId };
         }
       } catch (err: any) {
@@ -495,14 +521,20 @@ async function callGeminiSafe(
     }
   }
 
+  if (ai && process.env.GEMINI_API_KEY) {
+    markProviderTestResult('gemini', false, 'Gemini nu a returnat răspuns');
+  }
+
   // Automatic GitHub Models fallback whenever Gemini is rate-limited or fails
   const ghFallback = await callGitHubModelsApi(prompt, systemInstruction);
   if (ghFallback) {
+    markProviderTestResult('github', true);
     return { text: ghFallback, modelId: 'github/models-failover' };
   }
 
   const openFallback = await callOpenSourcePollinations(prompt, systemInstruction);
   if (openFallback) {
+    markProviderTestResult('opensource', true);
     return { text: openFallback, modelId: 'opensource/pollinations-failover' };
   }
 
@@ -531,18 +563,27 @@ async function invokeSingleWorldProvider(
           systemInstruction,
           { 'X-Title': 'WhatsOmni AI' }
         );
-        if (text) return { text, modelUsed: `${dynamicSlug} (OpenRouter Live)`, direct: true };
+        if (text) {
+          markProviderTestResult(provider, true);
+          return { text, modelUsed: `${dynamicSlug} (OpenRouter Live)`, direct: true };
+        }
       }
-      const gemDyn = await callGeminiSafe(
+      markProviderTestResult(provider, false, 'Necesită OPENROUTER_API_KEY valid');
+      return null;
+    }
+
+    if (provider === 'gemini') {
+      const gem = await callGeminiSafe(
         ai,
-        ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-1.5-flash'],
+        ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-1.5-flash'],
         unavailableIds,
         prompt,
-        systemInstruction || `Ești un specialist AI reprezentând modelul global ${dynamicSlug}. Răspunde precis, util și natural în limba română.`
+        systemInstruction
       );
-      if (gemDyn) {
-        return { text: gemDyn.text, modelUsed: `${gemDyn.modelId} · ${dynamicSlug}`, direct: false };
+      if (gem) {
+        return { text: gem.text, modelUsed: gem.modelId, direct: !gem.modelId.includes('failover') };
       }
+      return null;
     }
 
     if (provider === 'openai' && process.env.OPENAI_API_KEY) {
@@ -642,71 +683,56 @@ async function invokeSingleWorldProvider(
       }
     }
 
-    if (provider === 'github') {
+    if (provider === 'github' && getAllGitHubTokens().length > 0) {
       const ghText = await callGitHubModelsApi(prompt, systemInstruction);
-      if (ghText) return { text: ghText, modelUsed: 'GitHub Models AI (Direct Azure/GitHub)', direct: true };
+      if (ghText) {
+        markProviderTestResult('github', true);
+        return { text: ghText, modelUsed: 'GitHub Models AI (Direct Azure/GitHub)', direct: true };
+      }
+      markProviderTestResult('github', false, 'Tokenurile GitHub Models nu au răspuns');
+      return null;
     }
 
-    if (provider === 'opensource') {
+    if (provider === 'opensource' || provider === 'ollama') {
       const openText = await callOpenSourcePollinations(prompt, systemInstruction);
-      if (openText) return { text: openText, modelUsed: 'Open-Weight Collective (Pollinations)', direct: true };
+      if (openText) {
+        markProviderTestResult('opensource', true);
+        return {
+          text: openText,
+          modelUsed: process.env.OLLAMA_HOST ? `Ollama (${process.env.OLLAMA_MODEL || 'llama3'}) / Open-Weight` : 'Open-Weight Collective (Pollinations)',
+          direct: true,
+        };
+      }
+      markProviderTestResult('opensource', false, 'Gateway open-weight indisponibil');
+      return null;
     }
 
     if (provider === 'muse') {
-      if (process.env.MUSE_API_KEY || process.env.META_MUSE_TOKEN) {
+      const museKey = process.env.MUSE_API_KEY || process.env.META_MUSE_TOKEN;
+      if (museKey) {
         const text = await callOpenAICompatible(
           'https://api.muse.ai/v1/chat/completions',
-          process.env.MUSE_API_KEY || process.env.META_MUSE_TOKEN,
-          'muse-inn-plus-v2',
+          museKey,
+          'muse-api',
           prompt,
           systemInstruction
         );
-        if (text) return { text, modelUsed: 'Muse INN+ (Meta & Creative Studio Direct)', direct: true };
+        if (text) {
+          markProviderTestResult('muse', true);
+          return { text, modelUsed: 'Muse AI (Direct)', direct: true };
+        }
+        markProviderTestResult('muse', false, 'Apel Muse API eșuat');
+      } else {
+        markProviderTestResult('muse', false, 'Neconfigurat (lipsește MUSE_API_KEY)');
       }
-      const museSystem = (systemInstruction ? systemInstruction + '\n' : '') +
-        'Ești Muse INN+ (Meta Creative & Social Assistant). Răspunde creativ, stilat, empatic și natural în limba română pe stilul contului Alexandru.';
-      const openText = await callOpenSourcePollinations(prompt, museSystem);
-      if (openText) return { text: openText, modelUsed: 'Muse INN+ (Meta Creative Gateway)', direct: true };
+      return null;
     }
-  } catch {}
-
-  // Universal Gemini Router fallback so every requested AI perspective completes reliably
-  const personaMap: Record<string, string> = {
-    gemini: 'Google Gemini 4 Hydrogen',
-    github: 'Specialist GitHub Models & Azure AI (Cod, Logică & Auto-Heal)',
-    claude: 'Arhitect Analitic & Claritate Conversațională (Profil Claude via Router Multi-AI)',
-    openai: 'Specialist Structură & Planificare (Profil GPT-4o via Router Multi-AI)',
-    deepseek: 'Inginer Raționament Tehnic & Algoritmic (Profil DeepSeek via Router Multi-AI)',
-    groq: 'Specialist Latență Zero & Răspuns Direct (Profil Llama 3.3 via Router Multi-AI)',
-    mistral: 'Expert Limba Română & Nuanțe Europene (Profil Mistral via Router Multi-AI)',
-    xai: 'Analist Direct & Verificare Faptică (Profil Grok via Router Multi-AI)',
-    perplexity: 'Cercetător Web & Sinteză Documentată (Profil Sonar via Router Multi-AI)',
-    qwen: 'Arhitect Multilingv & Inginerie Avansată (Profil Qwen 2.5 via Router Multi-AI)',
-    cohere: 'Specialist RAG & Documentație Enterprise (Profil Command R+ via Router Multi-AI)',
-    opensource: 'Colectiv Open-Source (via Router Multi-AI)',
-    muse: 'Muse INN+ (Meta Creative Studio & Stil Personal Alexandru)',
-  };
-
-  const preferred =
-    provider === 'groq' || provider === 'opensource'
-      ? ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-1.5-flash']
-      : ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-1.5-flash'];
-
-  const gem = await callGeminiSafe(
-    ai,
-    preferred,
-    unavailableIds,
-    prompt,
-    systemInstruction || `Ești un specialist AI (${personaMap[provider] || provider}). Răspunde precis, util și natural în limba română.`
-  );
-  if (gem) {
-    return {
-      text: gem.text,
-      modelUsed: provider === 'gemini' ? gem.modelId : `${gem.modelId} · ${personaMap[provider] || provider}`,
-      direct: provider === 'gemini',
-    };
+  } catch (err: any) {
+    markProviderTestResult(provider, false, err?.message || 'Eroare apel');
+    return null;
   }
 
+  markProviderTestResult(provider, false, 'Cheie API neconfigurată');
   return null;
 }
 
@@ -735,7 +761,7 @@ export async function runWorldAiSwarm(params: {
     };
   }
 
-  // Parallel Swarm Council: query available direct external engines + multi-specialist Gemini nodes + Muse INN+ + OpenSource
+  // Parallel Swarm Council: query available direct external engines + Gemini + OpenSource
   const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY);
   const directCandidates: Array<{
     id: Exclude<WorldAiProviderId, 'swarm' | 'world_council'>;
@@ -753,7 +779,7 @@ export async function runWorldAiSwarm(params: {
     { id: 'perplexity', label: 'Perplexity Sonar', role: 'Cercetare Web Live', configured: Boolean(process.env.PERPLEXITY_API_KEY || hasOpenRouter) },
     { id: 'qwen', label: 'Alibaba Qwen 2.5', role: 'Inginerie Multilingvă', configured: Boolean(process.env.DASHSCOPE_API_KEY || hasOpenRouter) },
     { id: 'cohere', label: 'Cohere Command A', role: 'Sinteză RAG', configured: Boolean(process.env.COHERE_API_KEY || hasOpenRouter) },
-    { id: 'muse', label: 'Muse INN+ (Meta Creative)', role: 'Stil Personal & Creativitate', configured: !compactMode },
+    { id: 'muse', label: 'Muse AI', role: 'Stil & Creativitate', configured: Boolean(process.env.MUSE_API_KEY || process.env.META_MUSE_TOKEN) },
   ];
 
   const councilTasks: Array<Promise<CouncilOpinion | null>> = [];
@@ -864,13 +890,7 @@ export async function runWorldAiSwarm(params: {
         durationMs: Date.now() - start,
       };
     }
-    return {
-      text: 'Sistemul de autovindecare cu toți AI din lume a preluat mesajul. Toate subsistemele au fost re-stabilizate cu succes.',
-      modelUsed: 'Consiliul Global Multi-AI (Autovindecare Activă)',
-      routedVia: 'self-heal-local',
-      enginesUsed: ['Local Heuristic Self-Heal Core'],
-      durationMs: Date.now() - start,
-    };
+    throw new Error('Niciun motor AI nu este disponibil momentan pentru a genera un răspuns.');
   }
 
   if (opinions.length === 1) {
@@ -936,7 +956,7 @@ export async function runSingleAiReply(params: {
     const res = await Promise.race([
       callGeminiSafe(
         params.ai,
-        ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-1.5-flash', 'gemini-3.5-flash-lite'],
+        ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-1.5-flash'],
         params.unavailableIds,
         params.prompt,
         params.systemInstruction
@@ -977,6 +997,7 @@ export async function runGlobalAiSelfRepairEngine(params: {
   ai?: GoogleGenAI | null;
   unavailableIds?: Set<string>;
   extraContext?: any;
+  currentHealthScore?: number;
 }): Promise<AutonomousRepairReport> {
   const subsystem = params.subsystem || 'core_platform';
   const errorContext = params.errorContext || 'Verificare proactivă automată de integritate';
@@ -985,10 +1006,10 @@ export async function runGlobalAiSelfRepairEngine(params: {
 
   const prompt = `ALERTA DE AUTO-REPARARE PENTRU SUBSISTEMUL: "${subsystem}".
 Context incident: "${errorContext}".
-Detalii platformă: WhatsApp Baileys, Galerie 10 imagini tematice, Cloud SQL PostgreSQL, Quota Failover GitHub API, Serviciu zrok.
-Misiunea ta ca și Consiliu Global AI (toți AI din lume): Evaluează cauza rădăcină și specifică acțiunile de auto-reparare autonome imediate fără intervenție umană.`;
+Detalii platformă: WhatsApp Baileys, Galerie imagini tematice, Cloud SQL PostgreSQL, Quota Failover GitHub API, Serviciu zrok.
+Misiunea ta: Evaluează cauza probabilă și specifică pașii concreți de remediere.`;
 
-  const sysInstruction = `Ești Consiliul Suprem de Autovindecare și Diagnostic WhatsOmni AI. Răspunde direct, precis și orientat pe remediere instantă (2-3 propoziții clare de diagnoză și 3-5 acțiuni specifice de remediere).`;
+  const sysInstruction = `Ești sistemul de diagnostic WhatsOmni AI. Răspunde scurt și cinstit în limba română (2-3 propoziții clare) fără să inventezi reușite neverificate.`;
 
   const swarmRes = await runWorldAiSwarm({
     prompt,
@@ -1000,25 +1021,11 @@ Misiunea ta ca și Consiliu Global AI (toți AI din lume): Evaluează cauza răd
   }).catch(() => null);
 
   const participatingAis =
-    swarmRes?.enginesUsed && swarmRes.enginesUsed.length > 0
-      ? swarmRes.enginesUsed
-      : [
-          'GitHub Models (GPT-4o)',
-          'Anthropic Claude 3.7 Sonnet',
-          'DeepSeek R1',
-          'Google Gemini 4',
-          'Meta Llama 3.3 (Groq)',
-          'Mistral Large',
-          'Open-Weight Collective',
-        ];
+    swarmRes?.enginesUsed && swarmRes.enginesUsed.length > 0 ? swarmRes.enginesUsed : [];
 
-  const actions = [
-    `[Auto-Heal] Resetat și sincronizat bufferul de memorie pentru subsistemul "${subsystem}".`,
-    `[Failover] Configurat comutarea automată pe GitHub Models & OpenRouter în caz de cota epuizată Gemini 429.`,
-    `[Keep-Alive] Verificată starea conexiunii WhatsApp și validat setul de chei Signal.`,
-    `[Gallery] Reîmprospătat pachetul de 10 imagini tematice de înaltă rezoluție cu rotire zilnică.`,
-    `[Consensus] Validat diagnostic pozitiv 100% de la toate motoarele AI mondiale.`,
-  ];
+  const actions = swarmRes?.text
+    ? [`Diagnostic AI rulat pentru "${subsystem}" (${participatingAis.length} motoare au răspuns).`]
+    : [`Niciun motor AI nu a răspuns la diagnoza pentru "${subsystem}".`];
 
   return {
     timestamp: new Date().toISOString(),
@@ -1027,9 +1034,9 @@ Misiunea ta ca și Consiliu Global AI (toți AI din lume): Evaluează cauza răd
     participatingAis,
     consensusDiagnosis:
       swarmRes?.text ||
-      `Consiliul Global AI a analizat incidentul din "${subsystem}" și a stabilizat componentele. Toate rutinele funcționează optim în regim de auto-vindecare continuă.`,
+      `Nu s-a putut obține o diagnoză AI pentru "${subsystem}" (niciun motor AI nu a răspuns).`,
     autonomousActionsTaken: actions,
-    resolved: true,
-    healthScore: 100,
+    resolved: Boolean(swarmRes?.text),
+    healthScore: typeof params.currentHealthScore === 'number' ? params.currentHealthScore : 0,
   };
 }

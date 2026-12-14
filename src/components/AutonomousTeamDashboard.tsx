@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { authedFetch } from '../lib/authedFetch.ts';
 
 export interface HonestSubsystemHealth {
   whatsapp: { status: string; connected: boolean; points: number; max: number };
@@ -122,21 +123,14 @@ export function AutonomousTeamDashboard() {
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const backupFileInputRef = useRef<HTMLInputElement>(null);
 
-  const getAdminHeaders = (): Record<string, string> => {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    const token = localStorage.getItem('alexia_admin_token');
-    if (token) headers['x-admin-token'] = token;
-    return headers;
-  };
-
   const fetchAllTeamData = async () => {
     try {
       const [statusRes, ladderRes, quotaRes, weeklyRes, backupRes] = await Promise.all([
-        fetch('/api/autonomous/status', { headers: getAdminHeaders() }).then((r) => r.json()).catch(() => null),
-        fetch('/api/hierarchy/team-ladder', { headers: getAdminHeaders() }).then((r) => r.json()).catch(() => null),
-        fetch('/api/ai/daily-quota', { headers: getAdminHeaders() }).then((r) => r.json()).catch(() => null),
-        fetch('/api/system/weekly-report', { headers: getAdminHeaders() }).then((r) => r.json()).catch(() => null),
-        fetch('/api/backup/auto-snapshot', { headers: getAdminHeaders() }).then((r) => r.json()).catch(() => null),
+        authedFetch('/api/autonomous/status').then((r) => r.json()).catch(() => null),
+        authedFetch('/api/hierarchy/team-ladder').then((r) => r.json()).catch(() => null),
+        authedFetch('/api/ai/daily-quota').then((r) => r.json()).catch(() => null),
+        authedFetch('/api/system/weekly-report').then((r) => r.json()).catch(() => null),
+        authedFetch('/api/backup/auto-snapshot').then((r) => r.json()).catch(() => null),
       ]);
 
       if (statusRes?.success) {
@@ -176,9 +170,9 @@ export function AutonomousTeamDashboard() {
     setLoading(true);
     setActionNotice('⏳ Rulare ciclu zilnic real cu echipa de AI și Remy...');
     try {
-      const res = await fetch('/api/autonomous/run-daily', {
+      const res = await authedFetch('/api/autonomous/run-daily', {
         method: 'POST',
-        headers: getAdminHeaders(),
+        headers: { 'Content-Type': 'application/json' },
       });
       const data = await res.json();
       if (data.success && data.cycle) {
@@ -198,9 +192,9 @@ export function AutonomousTeamDashboard() {
 
   const handleSetLevel = async (targetLevel: number) => {
     try {
-      const res = await fetch('/api/autonomous/set-level', {
+      const res = await authedFetch('/api/autonomous/set-level', {
         method: 'POST',
-        headers: getAdminHeaders(),
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ level: targetLevel }),
       });
       const data = await res.json();
@@ -216,17 +210,17 @@ export function AutonomousTeamDashboard() {
   const handleApproveProposal = async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/autonomous/approve-proposal', {
+      const res = await authedFetch('/api/autonomous/approve-proposal', {
         method: 'POST',
-        headers: getAdminHeaders(),
+        headers: { 'Content-Type': 'application/json' },
       });
       const data = await res.json();
       if (data.success && data.cycle) {
         setCycle(data.cycle);
-        setActionNotice('✅ Modificarea a fost aprobată manual și aplicată cu succes!');
+        setActionNotice('✅ Propunerea a fost marcată aprobată în baza de date (cu backup salvat).');
         fetchAllTeamData();
       } else {
-        setActionNotice(`❌ ${data.error || 'Nu s-a putut aproba modificarea.'}`);
+        setActionNotice(`❌ ${data.error || 'Nu s-a putut marca propunerea ca aprobată.'}`);
       }
     } catch {
       setActionNotice('❌ Eroare la aprobare.');
@@ -238,9 +232,9 @@ export function AutonomousTeamDashboard() {
   const handleRollback = async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/autonomous/rollback', {
+      const res = await authedFetch('/api/autonomous/rollback', {
         method: 'POST',
-        headers: getAdminHeaders(),
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reason: 'Rollback solicitat manual de Alexandru din pagina Echipa.' }),
       });
       const data = await res.json();
@@ -262,9 +256,9 @@ export function AutonomousTeamDashboard() {
   const handleSetEngineQuotaLimit = async (engine: string, currentMax: number) => {
     const nextLimit = currentMax >= 100 ? 50 : currentMax + 20;
     try {
-      const res = await fetch('/api/ai/daily-quota/set-limit', {
+      const res = await authedFetch('/api/ai/daily-quota/set-limit', {
         method: 'POST',
-        headers: getAdminHeaders(),
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ engine, limit: nextLimit }),
       });
       const data = await res.json();
@@ -277,7 +271,7 @@ export function AutonomousTeamDashboard() {
 
   const handleDownloadBackup = async () => {
     try {
-      const res = await fetch('/api/backup/download', { headers: getAdminHeaders() });
+      const res = await authedFetch('/api/backup/download');
       if (!res.ok) {
         setActionNotice('❌ Descărcarea backup-ului necesită autentificare admin.');
         return;
@@ -298,9 +292,9 @@ export function AutonomousTeamDashboard() {
 
   const handleSaveSnapshotDb = async () => {
     try {
-      const res = await fetch('/api/backup/create-auto', {
+      const res = await authedFetch('/api/backup/create-auto', {
         method: 'POST',
-        headers: getAdminHeaders(),
+        headers: { 'Content-Type': 'application/json' },
       });
       const data = await res.json();
       if (data.success) {
@@ -314,9 +308,9 @@ export function AutonomousTeamDashboard() {
 
   const handleRestoreFromLatestDb = async () => {
     try {
-      const res = await fetch('/api/backup/restore', {
+      const res = await authedFetch('/api/backup/restore', {
         method: 'POST',
-        headers: getAdminHeaders(),
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ fromLatestAuto: true }),
       });
       const data = await res.json();
@@ -335,9 +329,9 @@ export function AutonomousTeamDashboard() {
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
-      const res = await fetch('/api/backup/restore', {
+      const res = await authedFetch('/api/backup/restore', {
         method: 'POST',
-        headers: getAdminHeaders(),
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ backupData: parsed }),
       });
       const data = await res.json();
@@ -601,7 +595,7 @@ export function AutonomousTeamDashboard() {
                   Ultimul ciclu rulat la: <strong className="text-white">{new Date(cycle.runAt).toLocaleString('ro-RO')}</strong>
                 </span>
                 <div className="flex items-center gap-2">
-                  <span className="text-slate-400">Status Aplicare:</span>
+                  <span className="text-slate-400">Status Aprobare:</span>
                   <span
                     className={`font-semibold px-2 py-0.5 rounded text-[11px] ${
                       cycle.applied
@@ -611,7 +605,7 @@ export function AutonomousTeamDashboard() {
                         : 'bg-red-500/20 text-red-300 border border-red-500/30'
                     }`}
                   >
-                    {cycle.applied ? '✅ Aplicat' : cycle.rolledBack ? '⟲ Rollback' : '⏳ În Așteptare'}
+                    {cycle.applied ? '✅ Marcat aprobat' : cycle.rolledBack ? '⟲ Rollback' : '⏳ În Așteptare'}
                   </span>
                 </div>
               </div>
@@ -664,12 +658,21 @@ export function AutonomousTeamDashboard() {
                 </div>
               </div>
 
-              {/* PROPOSED DIFF */}
+              {/* PROPOSED DIFF (ONLY WHEN REAL DIFF EXISTS) */}
               <div>
-                <div className="text-xs font-semibold text-slate-300 mb-1.5">Propunere &amp; Diff Cod:</div>
-                <pre className="text-xs font-mono bg-[#05070B] p-3.5 rounded-lg border border-white/[0.08] text-emerald-300 overflow-x-auto leading-relaxed">
-                  {cycle.teamProposal.diffSnippet}
-                </pre>
+                <div className="text-xs font-semibold text-slate-300 mb-1.5">Propunere Echipă ({cycle.teamProposal.targetFile}):</div>
+                <p className="text-xs text-slate-300 bg-[#05070B] p-3 rounded-lg border border-white/[0.08] mb-2 leading-relaxed">
+                  {cycle.teamProposal.taskSummary}
+                </p>
+                {cycle.teamProposal.diffSnippet?.trim() ? (
+                  <pre className="text-xs font-mono bg-[#05070B] p-3.5 rounded-lg border border-white/[0.08] text-emerald-300 overflow-x-auto leading-relaxed">
+                    {cycle.teamProposal.diffSnippet}
+                  </pre>
+                ) : (
+                  <div className="text-[11px] font-mono text-slate-500 bg-[#05070B] px-3 py-2 rounded-lg border border-white/[0.06]">
+                    Niciun diff de cod generat (nu s-au modificat fișiere pe disc).
+                  </div>
+                )}
               </div>
 
               {/* ACTIONS: APPROVE / ROLLBACK */}
@@ -687,7 +690,7 @@ export function AutonomousTeamDashboard() {
                       className="h-8 px-3.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold rounded-lg text-xs flex items-center gap-1.5 cursor-pointer"
                     >
                       <span>✅</span>
-                      <span>Aprobă și Aplică Modificarea</span>
+                      <span>Marchează aprobat</span>
                     </button>
                   )}
 

@@ -15,6 +15,7 @@ export const AuthGate2027: React.FC<AuthGate2027Props> = ({
   onGoogleLogin,
   onDirectAdminLogin,
 }) => {
+  const [adminTokenInput, setAdminTokenInput] = React.useState('');
   return (
     <div className="min-h-screen bg-[#05070B] text-slate-100 grid grid-cols-1 lg:grid-cols-12">
       {/* Left Architectural Showcase (Desktop Split Canvas) */}
@@ -126,9 +127,22 @@ export const AuthGate2027: React.FC<AuthGate2027Props> = ({
           </div>
 
           <div className="space-y-3">
+            <div>
+              <label className="block text-[11px] font-mono text-slate-400 mb-1">
+                🔑 Token Admin (ADMIN_API_TOKEN pentru login direct)
+              </label>
+              <input
+                type="password"
+                value={adminTokenInput}
+                onChange={(e) => setAdminTokenInput(e.target.value)}
+                placeholder="Introdu ADMIN_API_TOKEN din .env..."
+                className="w-full h-10 px-3 bg-[#0B0E14] border border-white/[0.12] rounded-xl text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500/60"
+              />
+            </div>
+
             <button
               type="button"
-              onClick={() => onDirectAdminLogin()}
+              onClick={() => onDirectAdminLogin(adminTokenInput.trim() || undefined)}
               className="w-full h-12 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold rounded-xl transition-colors flex items-center justify-center gap-2 cursor-pointer text-sm"
             >
               <Crown className="w-4 h-4" />

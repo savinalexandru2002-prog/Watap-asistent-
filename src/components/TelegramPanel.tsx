@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { auth } from '../lib/firebase.ts';
+import { authedFetch } from '../lib/authedFetch.ts';
 
 interface TelegramCommandDoc {
   command: string;
@@ -53,22 +53,9 @@ export function TelegramPanel() {
   const [ownerChatIdInput, setOwnerChatIdInput] = useState('');
   const [loadingToggle, setLoadingToggle] = useState(false);
   const [savingOwner, setSavingOwner] = useState(false);
+  const [pairingCodeInfo, setPairingCodeInfo] = useState<{ code: string; expiresAt: string } | null>(null);
+  const [generatingPairing, setGeneratingPairing] = useState(false);
   const [notice, setNotice] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
-
-  const authedFetch = async (url: string, options?: RequestInit): Promise<Response> => {
-    const headers = new Headers(options?.headers || {});
-    try {
-      const token = await auth.currentUser?.getIdToken();
-      if (token) headers.set('Authorization', `Bearer ${token}`);
-    } catch {}
-    if (!headers.has('Authorization')) {
-      try {
-        const adminToken = localStorage.getItem('alexia_admin_token');
-        if (adminToken) headers.set('X-Admin-Token', adminToken);
-      } catch {}
-    }
-    return fetch(url, { ...options, headers });
-  };
 
   const fetchTelegramData = async () => {
     try {
@@ -152,6 +139,28 @@ export function TelegramPanel() {
       setNotice({ type: 'error', text: e?.message || 'Eroare la salvarea Chat ID.' });
     } finally {
       setSavingOwner(false);
+    }
+  };
+
+  const handleGeneratePairingCode = async () => {
+    if (generatingPairing) return;
+    setGeneratingPairing(true);
+    setNotice(null);
+    try {
+      const res = await authedFetch('/api/telegram/pairing-code', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok || !data.success || !data.code) {
+        throw new Error(data.error || 'Nu s-a putut genera codul de asociere.');
+      }
+      setPairingCodeInfo({ code: data.code, expiresAt: data.expiresAt });
+      setNotice({
+        type: 'info',
+        text: `Trimite botului pe Telegram: /start ${data.code} (valabil 10 minute).`,
+      });
+    } catch (e: any) {
+      setNotice({ type: 'error', text: e?.message || 'Eroare generare cod Telegram.' });
+    } finally {
+      setGeneratingPairing(false);
     }
   };
 
@@ -246,9 +255,26 @@ export function TelegramPanel() {
             </div>
             <div className="text-[11px] text-slate-400">
               {tgStatus?.ownerLinked
-                ? `Sursă: ${tgStatus.ownerSource === 'env' ? 'TELEGRAM_OWNER_CHAT_ID (.env)' : 'Bază de date (/start)'}`
-                : 'Trimite /start din contul tău Telegram în privat sau setează Chat ID mai jos.'}
+                ? `Sursă: ${tgStatus.ownerSource === 'env' ? 'TELEGRAM_OWNER_CHAT_ID (.env)' : 'Bază de date (asociat cu cod)'}`
+                : 'Generează un cod unic și trimite /start COD din Telegram, sau setează Chat ID.'}
             </div>
+            {!tgStatus?.ownerLinked && (
+              <div className="pt-1 space-y-1.5">
+                <button
+                  type="button"
+                  onClick={handleGeneratePairingCode}
+                  disabled={generatingPairing}
+                  className="h-7 px-2.5 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 rounded-lg text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {generatingPairing ? '⏳ Se generează...' : '🎟️ Generează cod asociere'}
+                </button>
+                {pairingCodeInfo && (
+                  <div className="text-[11px] font-mono text-emerald-300 bg-[#0B0E14] px-2 py-1 rounded border border-emerald-500/30">
+                    /start {pairingCodeInfo.code} (expiră la {new Date(pairingCodeInfo.expiresAt).toLocaleTimeString('ro-RO')})
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="p-4 rounded-xl bg-[#05070B] border border-white/[0.08] space-y-1.5">
