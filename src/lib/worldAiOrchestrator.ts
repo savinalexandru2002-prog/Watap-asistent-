@@ -33,6 +33,7 @@ export interface WorldProviderDescriptor {
   verifiedWorking?: boolean;
   lastTestPassed?: boolean | null;
   lastTestError?: string | null;
+  cooldownUntil?: string | null;
   catalogModelId?: string;
   sourceUrl?: string;
 }
@@ -42,12 +43,93 @@ const providerVerificationMap = new Map<
   { passed: boolean; testedAt: string; error?: string }
 >();
 
+const providerCooldownMap = new Map<
+  string,
+  { until: number; code: string; reason: string }
+>();
+
+export function sanitizeProviderError(raw: string): string {
+  let safe = String(raw || '');
+  const tokens = getAllGitHubTokens();
+  for (const t of tokens) {
+    if (t && t.length >= 6) {
+      safe = safe.split(t).join('[TOKEN_ASCUNS]');
+    }
+  }
+  const secretKeys = [
+    process.env.GEMINI_API_KEY,
+    process.env.OPENAI_API_KEY,
+    process.env.ANTHROPIC_API_KEY,
+    process.env.OPENROUTER_API_KEY,
+    process.env.GROQ_API_KEY,
+    process.env.DEEPSEEK_API_KEY,
+    process.env.MISTRAL_API_KEY,
+    process.env.XAI_API_KEY,
+    process.env.PERPLEXITY_API_KEY,
+    process.env.DASHSCOPE_API_KEY,
+    process.env.COHERE_API_KEY,
+    process.env.TELEGRAM_BOT_TOKEN,
+  ];
+  for (const s of secretKeys) {
+    if (s && s.trim().length >= 6) {
+      safe = safe.split(s.trim()).join('[SECRET_ASCUNS]');
+    }
+  }
+  return safe.replace(
+    /(AIza[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{15,}|gho_[A-Za-z0-9]{15,}|github_pat_[A-Za-z0-9_]{15,}|sk-[A-Za-z0-9_-]{15,}|gsk_[A-Za-z0-9]{15,})/g,
+    '[SECRET_ASCUNS]'
+  );
+}
+
+export function setProviderCooldown(providerId: string, code: string, reason: string, durationMs: number = 60_000): void {
+  providerCooldownMap.set(providerId, {
+    until: Date.now() + durationMs,
+    code,
+    reason: sanitizeProviderError(reason),
+  });
+}
+
+export function isProviderInCooldown(providerId: string, nowMs: number = Date.now()): boolean {
+  const entry = providerCooldownMap.get(providerId);
+  if (!entry) return false;
+  if (nowMs >= entry.until) {
+    providerCooldownMap.delete(providerId);
+    return false;
+  }
+  return true;
+}
+
+export function getProviderCooldownInfo(providerId: string, nowMs: number = Date.now()): { until: number; code: string; reason: string } | null {
+  if (!isProviderInCooldown(providerId, nowMs)) return null;
+  return providerCooldownMap.get(providerId) || null;
+}
+
+export function clearExpiredProviderCooldowns(nowMs: number = Date.now()): number {
+  let cleared = 0;
+  for (const [id, entry] of providerCooldownMap.entries()) {
+    if (nowMs >= entry.until) {
+      providerCooldownMap.delete(id);
+      cleared++;
+    }
+  }
+  return cleared;
+}
+
+export function resetAllProviderCooldownsForTest(): void {
+  providerCooldownMap.clear();
+  geminiQuotaCooldownUntil = 0;
+}
+
 export function markProviderTestResult(providerId: string, passed: boolean, error?: string): void {
+  const cleanErr = error ? sanitizeProviderError(error) : undefined;
   providerVerificationMap.set(providerId, {
     passed,
     testedAt: new Date().toISOString(),
-    error,
+    error: cleanErr,
   });
+  if (passed) {
+    providerCooldownMap.delete(providerId);
+  }
 }
 
 export function getVerifiedWorkingProviders(): string[] {
@@ -106,8 +188,9 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
   const hasCohere = Boolean(process.env.COHERE_API_KEY);
   const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY);
   const hasMuse = Boolean(process.env.MUSE_API_KEY || process.env.META_MUSE_TOKEN);
-  const hasOllama = Boolean(process.env.OLLAMA_HOST);
-  const hasGithub = Boolean(process.env.GITHUB_TOKEN || process.env.GH_TOKEN || process.env.GITHUB_PAT);
+  const hasOllama = Boolean(process.env.OLLAMA_HOST && process.env.OLLAMA_HOST.trim());
+  const githubTokensCount = getAllGitHubTokens().length;
+  const hasGithub = githubTokensCount > 0;
 
   const rawList: WorldProviderDescriptor[] = [
     {
@@ -117,7 +200,7 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       model: 'Parallel Multi-Specialist Consensus',
       specialty: 'Combină simultan motoarele AI configurate și sintetizează răspunsul optim',
       secretEnvVar: null,
-      isDirectKeyConfigured: hasGemini || hasOpenAI || hasAnthropic || hasOpenRouter || hasGithub || hasGroq,
+      isDirectKeyConfigured: hasGemini || hasOpenAI || hasAnthropic || hasOpenRouter || hasGithub || hasGroq || hasOllama,
       executionMode: 'gemini-primary',
       lifecycle: 'active',
     },
@@ -134,14 +217,36 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
     },
     {
       id: 'github',
-      name: 'GitHub Models AI (Failover)',
+      name: `GitHub Models AI${hasGithub ? ` (${githubTokensCount} tokenuri)` : ''}`,
       organization: 'GitHub & Azure AI',
       model: 'gpt-4o / gpt-4o-mini / DeepSeek-R1 / Meta-Llama-3.3-70B-Instruct',
-      specialty: 'Failover automat cu rotație de tokenuri când cotele Gemini sunt depășite',
+      specialty: 'Catalog GitHub Models cu rotație automată a tokenurilor secret (scope models:read)',
       secretEnvVar: 'GITHUB_TOKEN',
       isDirectKeyConfigured: hasGithub,
       executionMode: hasGithub ? 'direct-api' : 'universal-router',
       lifecycle: 'new',
+    },
+    {
+      id: 'openrouter',
+      name: 'OpenRouter Gateway',
+      organization: 'OpenRouter',
+      model: 'openai/gpt-4o-mini / meta-llama/llama-3.3-70b-instruct',
+      specialty: 'Router multi-model cu acces direct prin OPENROUTER_API_KEY',
+      secretEnvVar: 'OPENROUTER_API_KEY',
+      isDirectKeyConfigured: hasOpenRouter,
+      executionMode: hasOpenRouter ? 'open-gateway' : 'universal-router',
+      lifecycle: 'active',
+    },
+    {
+      id: 'ollama',
+      name: 'Ollama Local',
+      organization: 'Local Self-Hosted LLM',
+      model: process.env.OLLAMA_MODEL || 'llama3',
+      specialty: 'Inferență locală privată dacă OLLAMA_HOST este configurat în secrete',
+      secretEnvVar: 'OLLAMA_HOST',
+      isDirectKeyConfigured: hasOllama,
+      executionMode: hasOllama ? 'direct-api' : 'universal-router',
+      lifecycle: 'classic',
     },
     {
       id: 'claude',
@@ -244,13 +349,13 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
     },
     {
       id: 'opensource',
-      name: 'Open-Weight Collective (Ollama / Pollinations)',
-      organization: hasOllama ? 'Ollama Local & Pollinations' : 'Pollinations Open Gateway',
-      model: hasOllama ? `${process.env.OLLAMA_MODEL || 'llama3'} / Pollinations` : 'Pollinations Open Endpoint',
-      specialty: 'Redundanță open-weight fără cheie API sau prin Ollama local dacă este configurat',
-      secretEnvVar: hasOllama ? 'OLLAMA_HOST' : null,
-      isDirectKeyConfigured: hasOllama,
-      executionMode: hasOllama ? 'direct-api' : 'open-gateway',
+      name: 'Pollinations Text (Fără cheie)',
+      organization: 'Pollinations Open Endpoint',
+      model: 'text.pollinations.ai/openai',
+      specialty: 'Redundanță text open-weight fără cheie API necesară',
+      secretEnvVar: null,
+      isDirectKeyConfigured: true,
+      executionMode: 'open-gateway',
       lifecycle: 'classic',
     },
     {
@@ -268,24 +373,32 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
 
   return rawList.map((item) => {
     const v = providerVerificationMap.get(item.id);
+    const cd = getProviderCooldownInfo(item.id);
     return {
       ...item,
       verifiedWorking: Boolean(v?.passed),
       lastTestPassed: v ? v.passed : null,
-      lastTestError: v?.error || null,
+      lastTestError: v?.error || cd?.reason || null,
+      cooldownUntil: cd ? new Date(cd.until).toISOString() : null,
       lastVerifiedAt: v?.testedAt,
     };
   });
 }
 
-async function callOpenAICompatible(
+interface OpenAICallOutcome {
+  text: string | null;
+  status?: number;
+  error?: string;
+}
+
+async function callOpenAICompatibleDetailed(
   endpoint: string,
   apiKey: string | undefined,
   model: string,
   prompt: string,
   systemInstruction?: string,
   extraHeaders?: Record<string, string>
-): Promise<string | null> {
+): Promise<OpenAICallOutcome> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...extraHeaders,
@@ -299,57 +412,87 @@ async function callOpenAICompatible(
   }
   messages.push({ role: 'user', content: prompt });
 
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      model,
-      messages,
-      temperature: 0.65,
-    }),
-    signal: AbortSignal.timeout(9000),
-  });
-  if (!res.ok) return null;
-  const json: any = await res.json().catch(() => null);
-  const content = json?.choices?.[0]?.message?.content;
-  return typeof content === 'string' && content.trim() ? content.trim() : null;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model,
+        messages,
+        temperature: 0.65,
+      }),
+      signal: AbortSignal.timeout(9000),
+    });
+    if (!res.ok) {
+      return { text: null, status: res.status, error: `HTTP ${res.status}` };
+    }
+    const json: any = await res.json().catch(() => null);
+    const content = json?.choices?.[0]?.message?.content;
+    if (typeof content === 'string' && content.trim()) {
+      return { text: content.trim(), status: res.status };
+    }
+    return { text: null, status: res.status, error: 'Răspuns gol' };
+  } catch (err: any) {
+    const msg = String(err?.name === 'TimeoutError' ? 'timeout' : err?.message || 'Eroare rețea');
+    return { text: null, error: sanitizeProviderError(msg) };
+  }
 }
 
-async function callAnthropicDirect(
+async function callOpenAICompatible(
+  endpoint: string,
+  apiKey: string | undefined,
+  model: string,
+  prompt: string,
+  systemInstruction?: string,
+  extraHeaders?: Record<string, string>
+): Promise<string | null> {
+  const out = await callOpenAICompatibleDetailed(endpoint, apiKey, model, prompt, systemInstruction, extraHeaders);
+  return out.text;
+}
+
+async function callAnthropicDirectDetailed(
   apiKey: string,
   prompt: string,
   systemInstruction?: string
-): Promise<string | null> {
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': apiKey,
-      'anthropic-version': '2023-06-01',
-    },
-    body: JSON.stringify({
-      model: 'claude-3-7-sonnet-latest',
-      max_tokens: 800,
-      ...(systemInstruction ? { system: systemInstruction } : {}),
-      messages: [{ role: 'user', content: prompt }],
-    }),
-    signal: AbortSignal.timeout(9000),
-  });
-  if (!res.ok) return null;
-  const json: any = await res.json().catch(() => null);
-  const textPart = Array.isArray(json?.content)
-    ? json.content.find((c: any) => c?.type === 'text')?.text
-    : null;
-  return typeof textPart === 'string' && textPart.trim() ? textPart.trim() : null;
+): Promise<OpenAICallOutcome> {
+  try {
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model: 'claude-3-7-sonnet-latest',
+        max_tokens: 800,
+        ...(systemInstruction ? { system: systemInstruction } : {}),
+        messages: [{ role: 'user', content: prompt }],
+      }),
+      signal: AbortSignal.timeout(9000),
+    });
+    if (!res.ok) return { text: null, status: res.status, error: `HTTP ${res.status}` };
+    const json: any = await res.json().catch(() => null);
+    const textPart = Array.isArray(json?.content)
+      ? json.content.find((c: any) => c?.type === 'text')?.text
+      : null;
+    if (typeof textPart === 'string' && textPart.trim()) {
+      return { text: textPart.trim(), status: res.status };
+    }
+    return { text: null, status: res.status, error: 'Răspuns gol' };
+  } catch (err: any) {
+    const msg = String(err?.name === 'TimeoutError' ? 'timeout' : err?.message || 'Eroare rețea');
+    return { text: null, error: sanitizeProviderError(msg) };
+  }
 }
 
-export async function callOllamaApi(
+export async function callOllamaApiDetailed(
   prompt: string,
   systemInstruction?: string,
   model?: string
-): Promise<string | null> {
+): Promise<OpenAICallOutcome> {
   const host = process.env.OLLAMA_HOST;
-  if (!host) return null;
+  if (!host) return { text: null, error: 'OLLAMA_HOST neconfigurat' };
   const targetModel = model || process.env.OLLAMA_MODEL || 'llama3';
   try {
     const res = await fetch(`${host.replace(/\/$/, '')}/api/generate`, {
@@ -362,33 +505,49 @@ export async function callOllamaApi(
       }),
       signal: AbortSignal.timeout(10000),
     });
-    if (!res.ok) return null;
+    if (!res.ok) return { text: null, status: res.status, error: `HTTP ${res.status}` };
     const json: any = await res.json();
-    return typeof json?.response === 'string' && json.response.trim() ? json.response.trim() : null;
-  } catch {
-    return null;
+    if (typeof json?.response === 'string' && json.response.trim()) {
+      return { text: json.response.trim(), status: res.status };
+    }
+    return { text: null, status: res.status, error: 'Răspuns gol' };
+  } catch (err: any) {
+    const msg = String(err?.name === 'TimeoutError' ? 'timeout' : err?.message || 'Eroare rețea');
+    return { text: null, error: sanitizeProviderError(msg) };
   }
+}
+
+export async function callOllamaApi(
+  prompt: string,
+  systemInstruction?: string,
+  model?: string
+): Promise<string | null> {
+  const out = await callOllamaApiDetailed(prompt, systemInstruction, model);
+  return out.text;
+}
+
+async function callPollinationsDirectDetailed(
+  prompt: string,
+  systemInstruction?: string
+): Promise<OpenAICallOutcome> {
+  return await callOpenAICompatibleDetailed(
+    'https://text.pollinations.ai/openai',
+    undefined,
+    'openai',
+    prompt,
+    systemInstruction
+  );
 }
 
 async function callOpenSourcePollinations(
   prompt: string,
   systemInstruction?: string
 ): Promise<string | null> {
-  // If user configured local Ollama, prioritize it before external Pollinations
   const ollama = await callOllamaApi(prompt, systemInstruction);
   if (ollama) return ollama;
 
-  try {
-    return await callOpenAICompatible(
-      'https://text.pollinations.ai/openai',
-      undefined,
-      'openai',
-      prompt,
-      systemInstruction
-    );
-  } catch {
-    return null;
-  }
+  const poll = await callPollinationsDirectDetailed(prompt, systemInstruction);
+  return poll.text;
 }
 
 let geminiQuotaCooldownUntil = 0;
@@ -396,9 +555,9 @@ let geminiQuotaCooldownUntil = 0;
 export function getAllGitHubTokens(): string[] {
   const set = new Set<string>();
 
-  // 1. GITHUB_TOKENS comma separated
+  // 1. GITHUB_TOKENS comma or whitespace separated
   const rawList = process.env.GITHUB_TOKENS || '';
-  for (const t of rawList.split(',')) {
+  for (const t of rawList.split(/[,\s]+/)) {
     const clean = t.trim();
     if (clean) set.add(clean);
   }
@@ -412,10 +571,63 @@ export function getAllGitHubTokens(): string[] {
   }
 
   // 3. Single standard tokens
-  const single = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || process.env.GITHUB_PAT || '';
-  if (single.trim()) set.add(single.trim());
+  const singleCandidates = [process.env.GITHUB_TOKEN, process.env.GH_TOKEN, process.env.GITHUB_PAT];
+  for (const s of singleCandidates) {
+    if (s && s.trim()) set.add(s.trim());
+  }
 
   return Array.from(set);
+}
+
+export async function callGitHubModelsDirectOnly(
+  prompt: string,
+  systemInstruction?: string,
+  preferredModel: string = 'gpt-4o'
+): Promise<{ text: string | null; modelUsed?: string; errorCode?: string }> {
+  const tokens = getAllGitHubTokens();
+  if (tokens.length === 0) {
+    return { text: null, errorCode: 'neconfigurat' };
+  }
+
+  const endpoints = [
+    'https://models.inference.ai.azure.com/chat/completions',
+    'https://models.github.ai/inference/chat/completions',
+  ];
+  const candidates = Array.from(
+    new Set([preferredModel, 'gpt-4o', 'gpt-4o-mini', 'DeepSeek-R1', 'Meta-Llama-3.3-70B-Instruct', 'Phi-4'])
+  );
+
+  let lastCode = 'error';
+  for (const token of tokens) {
+    let tokenDead = false;
+    for (const endpoint of endpoints) {
+      if (tokenDead) break;
+      for (const m of candidates) {
+        const out = await callOpenAICompatibleDetailed(
+          endpoint,
+          token,
+          m,
+          prompt,
+          systemInstruction,
+          { Authorization: `Bearer ${token}` }
+        );
+        if (out.text) {
+          return { text: out.text, modelUsed: `github/${m}` };
+        }
+        const status = out.status;
+        if (status) lastCode = `HTTP ${status}`;
+        else if (out.error) lastCode = out.error;
+
+        // Immediately rotate to the next token on 429 rate-limit or 401/403 rejected token
+        if (status === 429 || status === 401 || status === 403) {
+          tokenDead = true;
+          break;
+        }
+      }
+    }
+  }
+
+  return { text: null, errorCode: lastCode };
 }
 
 export async function callGitHubModelsApi(
@@ -423,40 +635,8 @@ export async function callGitHubModelsApi(
   systemInstruction?: string,
   preferredModel: string = 'gpt-4o'
 ): Promise<string | null> {
-  const tokens = getAllGitHubTokens();
-  if (tokens.length === 0) {
-    return await callOpenSourcePollinations(prompt, systemInstruction);
-  }
-
-  const endpoints = [
-    'https://models.inference.ai.azure.com/chat/completions',
-    'https://models.github.ai/inference/chat/completions',
-  ];
-  const candidates = [preferredModel, 'gpt-4o', 'gpt-4o-mini', 'DeepSeek-R1', 'Meta-Llama-3.3-70B-Instruct', 'Phi-4'];
-
-  for (const token of tokens) {
-    for (const endpoint of endpoints) {
-      for (const m of candidates) {
-        try {
-          const text = await callOpenAICompatible(
-            endpoint,
-            token,
-            m,
-            prompt,
-            systemInstruction,
-            { Authorization: `Bearer ${token}` }
-          );
-          if (text) return text;
-        } catch (err: any) {
-          const msg = err?.message || String(err);
-          // If 429 or token rejected / unauthorized, rotate to next token/endpoint immediately
-          if (msg.includes('429') || msg.includes('401') || msg.includes('403') || msg.includes('rate-limits')) {
-            break; // break endpoint/model loop for this token and try next token
-          }
-        }
-      }
-    }
-  }
+  const gh = await callGitHubModelsDirectOnly(prompt, systemInstruction, preferredModel);
+  if (gh.text) return gh.text;
 
   // Fallback to Open-Weight collective if all GitHub tokens fail
   return await callOpenSourcePollinations(prompt, systemInstruction);
@@ -598,8 +778,8 @@ async function invokeSingleWorldProvider(
     }
 
     if (provider === 'claude' && process.env.ANTHROPIC_API_KEY) {
-      const text = await callAnthropicDirect(process.env.ANTHROPIC_API_KEY, prompt, systemInstruction);
-      if (text) return { text, modelUsed: 'Anthropic Claude 3.7 Sonnet', direct: true };
+      const out = await callAnthropicDirectDetailed(process.env.ANTHROPIC_API_KEY, prompt, systemInstruction);
+      if (out.text) return { text: out.text, modelUsed: 'Anthropic Claude 3.7 Sonnet', direct: true };
     }
 
     if (provider === 'deepseek' && process.env.DEEPSEEK_API_KEY) {
@@ -683,27 +863,54 @@ async function invokeSingleWorldProvider(
       }
     }
 
-    if (provider === 'github' && getAllGitHubTokens().length > 0) {
-      const ghText = await callGitHubModelsApi(prompt, systemInstruction);
-      if (ghText) {
-        markProviderTestResult('github', true);
-        return { text: ghText, modelUsed: 'GitHub Models AI (Direct Azure/GitHub)', direct: true };
+    if (provider === 'openrouter' && openRouterKey) {
+      const text = await callOpenAICompatible(
+        'https://openrouter.ai/api/v1/chat/completions',
+        openRouterKey,
+        'openai/gpt-4o-mini',
+        prompt,
+        systemInstruction,
+        { 'X-Title': 'Alexia AI' }
+      );
+      if (text) {
+        markProviderTestResult('openrouter', true);
+        return { text, modelUsed: 'OpenRouter (openai/gpt-4o-mini)', direct: true };
       }
-      markProviderTestResult('github', false, 'Tokenurile GitHub Models nu au răspuns');
+      markProviderTestResult('openrouter', false, 'OpenRouter nu a răspuns');
       return null;
     }
 
-    if (provider === 'opensource' || provider === 'ollama') {
+    if (provider === 'github' && getAllGitHubTokens().length > 0) {
+      const gh = await callGitHubModelsDirectOnly(prompt, systemInstruction);
+      if (gh.text) {
+        markProviderTestResult('github', true);
+        return { text: gh.text, modelUsed: gh.modelUsed || 'GitHub Models AI', direct: true };
+      }
+      markProviderTestResult('github', false, gh.errorCode || 'Tokenurile GitHub Models nu au răspuns');
+      return null;
+    }
+
+    if (provider === 'ollama') {
+      const ol = await callOllamaApiDetailed(prompt, systemInstruction);
+      if (ol.text) {
+        markProviderTestResult('ollama', true);
+        return { text: ol.text, modelUsed: `Ollama (${process.env.OLLAMA_MODEL || 'llama3'})`, direct: true };
+      }
+      markProviderTestResult('ollama', false, ol.error || 'Ollama indisponibil');
+      return null;
+    }
+
+    if (provider === 'opensource') {
       const openText = await callOpenSourcePollinations(prompt, systemInstruction);
       if (openText) {
         markProviderTestResult('opensource', true);
         return {
           text: openText,
-          modelUsed: process.env.OLLAMA_HOST ? `Ollama (${process.env.OLLAMA_MODEL || 'llama3'}) / Open-Weight` : 'Open-Weight Collective (Pollinations)',
+          modelUsed: 'Pollinations Text (Fără cheie)',
           direct: true,
         };
       }
-      markProviderTestResult('opensource', false, 'Gateway open-weight indisponibil');
+      markProviderTestResult('opensource', false, 'Pollinations indisponibil');
       return null;
     }
 
@@ -934,12 +1141,90 @@ export async function runWorldAiSwarm(params: {
   };
 }
 
+export interface RotationCandidate {
+  id: string;
+  configured: boolean;
+  execute: () => Promise<{ text: string | null; modelUsed: string; status?: number; error?: string }>;
+}
+
 /**
- * Răspuns normal cu UN SINGUR apel AI (regula proiectului).
- * Un singur apel Gemini, în ordinea gemini-2.5-flash-lite ->
- * gemini-2.5-flash -> gemini-1.5-flash. La 429 / quota, callGeminiSafe
- * face cooldown 60s și fallback la GitHub Models, apoi Pollinations.
- * Nu pornește niciodată modul swarm / consiliu.
+ * Pure rotation engine: executes at most ONE successful AI call across configured candidates.
+ * On 429, 401, 404, or timeout, marks temporary cooldown for that provider and moves immediately
+ * to the next configured AI provider without exposing secrets.
+ */
+export async function executeAiRotationChain(
+  candidates: RotationCandidate[],
+  cooldownDurationMs: number = 60_000
+): Promise<{
+  ok: true;
+  text: string;
+  modelUsed: string;
+  providerId: string;
+  attemptsLog: Array<{ providerId: string; status?: number; error?: string }>;
+} | {
+  ok: false;
+  attemptsLog: Array<{ providerId: string; status?: number; error?: string }>;
+}> {
+  const attemptsLog: Array<{ providerId: string; status?: number; error?: string }> = [];
+
+  for (const cand of candidates) {
+    if (!cand.configured) continue;
+    if (isProviderInCooldown(cand.id)) {
+      const info = getProviderCooldownInfo(cand.id);
+      attemptsLog.push({
+        providerId: cand.id,
+        error: `blocat temporar (${info?.code || 'cooldown'})`,
+      });
+      continue;
+    }
+
+    try {
+      const out = await cand.execute();
+      if (out.text && out.text.trim()) {
+        markProviderTestResult(cand.id, true);
+        return {
+          ok: true,
+          text: out.text.trim(),
+          modelUsed: out.modelUsed,
+          providerId: cand.id,
+          attemptsLog,
+        };
+      }
+
+      const codeNum = out.status;
+      const errText = sanitizeProviderError(out.error || (codeNum ? `HTTP ${codeNum}` : 'fără răspuns'));
+      const isTimeout = errText.toLowerCase().includes('timeout');
+      const isCooldownCode = codeNum === 429 || codeNum === 401 || codeNum === 403 || codeNum === 404 || isTimeout;
+      if (isCooldownCode) {
+        const blockMs = codeNum === 401 || codeNum === 403 ? 5 * 60_000 : cooldownDurationMs;
+        setProviderCooldown(cand.id, codeNum ? `HTTP ${codeNum}` : 'timeout', errText, blockMs);
+      }
+      markProviderTestResult(cand.id, false, errText);
+      attemptsLog.push({ providerId: cand.id, status: codeNum, error: errText });
+    } catch (err: any) {
+      const msg = sanitizeProviderError(err?.message || String(err));
+      const isCooldownErr =
+        msg.includes('429') ||
+        msg.includes('401') ||
+        msg.includes('403') ||
+        msg.includes('404') ||
+        msg.toLowerCase().includes('timeout');
+      if (isCooldownErr) {
+        setProviderCooldown(cand.id, 'err', msg, cooldownDurationMs);
+      }
+      markProviderTestResult(cand.id, false, msg);
+      attemptsLog.push({ providerId: cand.id, error: msg });
+    }
+  }
+
+  return { ok: false, attemptsLog };
+}
+
+/**
+ * Răspuns normal cu UN SINGUR apel AI reușit (regula proiectului).
+ * Rotație automată între toate motoarele configurate real:
+ * Gemini -> GitHub Models (cu rotație tokenuri) -> OpenRouter -> Ollama -> Groq / OpenAI / Claude / DeepSeek / Mistral / xAI -> Pollinations text (fără cheie).
+ * La 429, 401, 404 sau timeout, blochează temporar motorul și trece automat la următorul.
  */
 export async function runSingleAiReply(params: {
   prompt: string;
@@ -948,31 +1233,239 @@ export async function runSingleAiReply(params: {
   unavailableIds: Set<string>;
 }): Promise<WorldAiResult> {
   const start = Date.now();
-  // Limită totală 45s: fără chei, lanțul de fallback-uri secvențiale
-  // (GitHub Models × 2 endpointuri × 6 modele) poate dura minute întregi,
-  // iar handlerul WhatsApp nu trebuie să rămână blocat atât.
+  const { prompt, systemInstruction, ai, unavailableIds } = params;
+
+  const candidates: RotationCandidate[] = [
+    {
+      id: 'gemini',
+      configured: Boolean(ai && process.env.GEMINI_API_KEY),
+      execute: async () => {
+        if (!ai) return { text: null, modelUsed: 'gemini', error: 'GEMINI_API_KEY neconfigurat' };
+        if (Date.now() < geminiQuotaCooldownUntil) {
+          return { text: null, modelUsed: 'gemini', status: 429, error: 'HTTP 429 cooldown activ' };
+        }
+        const preferred = ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-1.5-flash'];
+        const list = preferred.filter((m) => !unavailableIds.has(m));
+        const modelsToTry = list.length > 0 ? list : preferred;
+        let lastStatus: number | undefined;
+        let lastError = 'Gemini nu a returnat răspuns';
+
+        for (const modelId of modelsToTry) {
+          try {
+            const res = await ai.models.generateContent({
+              model: modelId,
+              contents: prompt,
+              config: systemInstruction ? { systemInstruction } : undefined,
+            });
+            if (res.text && res.text.trim()) {
+              return { text: res.text.trim(), modelUsed: modelId };
+            }
+          } catch (err: any) {
+            const msg = String(err?.message || err);
+            if (
+              msg.includes('429') ||
+              msg.includes('RESOURCE_EXHAUSTED') ||
+              msg.includes('rate-limits') ||
+              msg.includes('Quota limits exceeded')
+            ) {
+              unavailableIds.add(modelId);
+              geminiQuotaCooldownUntil = Date.now() + 60_000;
+              return { text: null, modelUsed: modelId, status: 429, error: 'HTTP 429 quota depășită' };
+            }
+            if (msg.includes('401') || msg.includes('403') || msg.includes('API_KEY_INVALID')) {
+              return { text: null, modelUsed: modelId, status: 401, error: 'HTTP 401 cheie respinsă' };
+            }
+            if (msg.includes('NOT_FOUND') || msg.includes('"code":404') || msg.includes('404') || msg.includes('no longer available')) {
+              unavailableIds.add(modelId);
+              lastStatus = 404;
+              lastError = 'HTTP 404 model indisponibil';
+              continue;
+            }
+            if (msg.toLowerCase().includes('timeout')) {
+              lastError = 'timeout';
+            } else {
+              lastError = sanitizeProviderError(msg);
+            }
+          }
+        }
+        return { text: null, modelUsed: modelsToTry[0] || 'gemini', status: lastStatus, error: lastError };
+      },
+    },
+    {
+      id: 'github',
+      configured: getAllGitHubTokens().length > 0,
+      execute: async () => {
+        const gh = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'gpt-4o');
+        if (gh.text) {
+          return { text: gh.text, modelUsed: gh.modelUsed || 'GitHub Models AI' };
+        }
+        const statusNum = gh.errorCode?.startsWith('HTTP ') ? Number(gh.errorCode.slice(5)) : undefined;
+        return {
+          text: null,
+          modelUsed: 'GitHub Models AI',
+          status: statusNum,
+          error: gh.errorCode || 'GitHub Models indisponibil',
+        };
+      },
+    },
+    {
+      id: 'openrouter',
+      configured: Boolean(process.env.OPENROUTER_API_KEY),
+      execute: async () => {
+        const out = await callOpenAICompatibleDetailed(
+          'https://openrouter.ai/api/v1/chat/completions',
+          process.env.OPENROUTER_API_KEY,
+          'openai/gpt-4o-mini',
+          prompt,
+          systemInstruction,
+          { 'X-Title': 'Alexia AI' }
+        );
+        return {
+          text: out.text,
+          modelUsed: 'OpenRouter (openai/gpt-4o-mini)',
+          status: out.status,
+          error: out.error,
+        };
+      },
+    },
+    {
+      id: 'ollama',
+      configured: Boolean(process.env.OLLAMA_HOST && process.env.OLLAMA_HOST.trim()),
+      execute: async () => {
+        const out = await callOllamaApiDetailed(prompt, systemInstruction);
+        return {
+          text: out.text,
+          modelUsed: `Ollama (${process.env.OLLAMA_MODEL || 'llama3'})`,
+          status: out.status,
+          error: out.error,
+        };
+      },
+    },
+    {
+      id: 'groq',
+      configured: Boolean(process.env.GROQ_API_KEY),
+      execute: async () => {
+        const out = await callOpenAICompatibleDetailed(
+          'https://api.groq.com/openai/v1/chat/completions',
+          process.env.GROQ_API_KEY,
+          'llama-3.3-70b-versatile',
+          prompt,
+          systemInstruction
+        );
+        return {
+          text: out.text,
+          modelUsed: 'Meta Llama 3.3 70B (Groq)',
+          status: out.status,
+          error: out.error,
+        };
+      },
+    },
+    {
+      id: 'openai',
+      configured: Boolean(process.env.OPENAI_API_KEY),
+      execute: async () => {
+        const out = await callOpenAICompatibleDetailed(
+          'https://api.openai.com/v1/chat/completions',
+          process.env.OPENAI_API_KEY,
+          'gpt-4o-mini',
+          prompt,
+          systemInstruction
+        );
+        return { text: out.text, modelUsed: 'OpenAI GPT-4o-mini', status: out.status, error: out.error };
+      },
+    },
+    {
+      id: 'claude',
+      configured: Boolean(process.env.ANTHROPIC_API_KEY),
+      execute: async () => {
+        const out = await callAnthropicDirectDetailed(process.env.ANTHROPIC_API_KEY!, prompt, systemInstruction);
+        return {
+          text: out.text,
+          modelUsed: 'Anthropic Claude 3.7 Sonnet',
+          status: out.status,
+          error: out.error,
+        };
+      },
+    },
+    {
+      id: 'deepseek',
+      configured: Boolean(process.env.DEEPSEEK_API_KEY),
+      execute: async () => {
+        const out = await callOpenAICompatibleDetailed(
+          'https://api.deepseek.com/chat/completions',
+          process.env.DEEPSEEK_API_KEY,
+          'deepseek-chat',
+          prompt,
+          systemInstruction
+        );
+        return { text: out.text, modelUsed: 'DeepSeek Chat', status: out.status, error: out.error };
+      },
+    },
+    {
+      id: 'mistral',
+      configured: Boolean(process.env.MISTRAL_API_KEY),
+      execute: async () => {
+        const out = await callOpenAICompatibleDetailed(
+          'https://api.mistral.ai/v1/chat/completions',
+          process.env.MISTRAL_API_KEY,
+          'mistral-large-latest',
+          prompt,
+          systemInstruction
+        );
+        return { text: out.text, modelUsed: 'Mistral Large', status: out.status, error: out.error };
+      },
+    },
+    {
+      id: 'xai',
+      configured: Boolean(process.env.XAI_API_KEY),
+      execute: async () => {
+        const out = await callOpenAICompatibleDetailed(
+          'https://api.x.ai/v1/chat/completions',
+          process.env.XAI_API_KEY,
+          'grok-3-mini',
+          prompt,
+          systemInstruction
+        );
+        return { text: out.text, modelUsed: 'xAI Grok 3 Mini', status: out.status, error: out.error };
+      },
+    },
+    {
+      id: 'opensource',
+      configured: true,
+      execute: async () => {
+        const out = await callPollinationsDirectDetailed(prompt, systemInstruction);
+        return {
+          text: out.text,
+          modelUsed: 'Pollinations Text (Fără cheie)',
+          status: out.status,
+          error: out.error,
+        };
+      },
+    },
+  ];
+
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const res = await Promise.race([
-      callGeminiSafe(
-        params.ai,
-        ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-1.5-flash'],
-        params.unavailableIds,
-        params.prompt,
-        params.systemInstruction
-      ),
+      executeAiRotationChain(candidates, 60_000),
       new Promise<null>((resolve) => {
         timer = setTimeout(() => resolve(null), 45_000);
       }),
     ]);
-    if (!res) {
-      throw new Error('Niciun motor AI nu a putut genera un răspuns momentan.');
+
+    if (!res || !res.ok) {
+      const summaryErr =
+        res && !res.ok && res.attemptsLog.length > 0
+          ? res.attemptsLog.map((a) => `${a.providerId}: ${a.error || a.status || 'eșuat'}`).join('; ')
+          : 'timeout global 45s';
+      throw new Error(`Motorul AI este indisponibil momentan (${sanitizeProviderError(summaryErr)}).`);
     }
+
     return {
       text: res.text,
-      modelUsed: res.modelId,
+      modelUsed: res.modelUsed,
       routedVia: 'single-call',
-      enginesUsed: [res.modelId],
+      enginesUsed: [res.modelUsed],
       durationMs: Date.now() - start,
     };
   } finally {

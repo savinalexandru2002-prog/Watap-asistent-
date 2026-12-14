@@ -30,8 +30,21 @@ interface ContactMemoryItem {
   name: string;
   tone: string;
   keyTopics: string[];
+  summary?: string;
+  recentMessages?: { role: 'user' | 'assistant'; text: string; timestamp: string }[];
   lastInteractionAt: string;
   interactionCount: number;
+}
+
+interface SystemReminderUiItem {
+  id: string;
+  channel: 'whatsapp' | 'telegram';
+  targetJidOrChatId: string;
+  senderName: string;
+  taskText: string;
+  remindAt: string;
+  sent: boolean;
+  cancelled?: boolean;
 }
 
 interface DetailedWaLogItem {
@@ -58,9 +71,12 @@ export function SmartMessagingPanel({
   requireNonVipApproval,
   onToggleRequireNonVipApproval,
 }: SmartMessagingPanelProps) {
-  const [subTab, setSubTab] = useState<'logs' | 'approvals' | 'scheduled' | 'memory' | 'translate'>('logs');
+  const [subTab, setSubTab] = useState<'logs' | 'approvals' | 'scheduled' | 'reminders' | 'memory' | 'translate'>('logs');
   const [pendingReplies, setPendingReplies] = useState<PendingReplyItem[]>([]);
   const [scheduledMsgs, setScheduledMsgs] = useState<ScheduledMessageItem[]>([]);
+  const [reminders, setReminders] = useState<SystemReminderUiItem[]>([]);
+  const [remText, setRemText] = useState('');
+  const [remChannel, setRemChannel] = useState<'whatsapp' | 'telegram'>('telegram');
   const [memories, setMemories] = useState<ContactMemoryItem[]>([]);
   const [detailedLogs, setDetailedLogs] = useState<DetailedWaLogItem[]>([]);
 
@@ -107,6 +123,14 @@ export function SmartMessagingPanel({
     } catch {}
   };
 
+  const fetchReminders = async () => {
+    try {
+      const res = await authedFetch('/api/reminders');
+      const data = await res.json();
+      if (data.success && Array.isArray(data.reminders)) setReminders(data.reminders);
+    } catch {}
+  };
+
   const fetchDetailedLogs = async () => {
     try {
       const params = new URLSearchParams();
@@ -125,11 +149,13 @@ export function SmartMessagingPanel({
   useEffect(() => {
     fetchPending();
     fetchScheduled();
+    fetchReminders();
     fetchMemories();
     fetchDetailedLogs();
     const timer = setInterval(() => {
       fetchPending();
       fetchScheduled();
+      fetchReminders();
       fetchDetailedLogs();
     }, 10000);
     return () => clearInterval(timer);
@@ -203,6 +229,37 @@ export function SmartMessagingPanel({
       if (data.success) {
         setNotice('🚫 Mesaj programat anulat.');
         fetchScheduled();
+      }
+    } catch {}
+  };
+
+  const handleCreateReminder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!remText.trim()) return;
+    try {
+      const res = await authedFetch('/api/reminders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: remText.trim(), channel: remChannel }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        setNotice('⏰ Memento salvat în ora României (Europe/Bucharest)!');
+        setRemText('');
+        fetchReminders();
+      } else {
+        setNotice(`❌ ${data.error || 'Format memento nerecunoscut.'}`);
+      }
+    } catch {}
+  };
+
+  const handleCancelReminder = async (id: string) => {
+    try {
+      const res = await authedFetch(`/api/reminders/${id}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (data.success) {
+        setNotice('🚫 Memento anulat.');
+        fetchReminders();
       }
     } catch {}
   };
@@ -318,6 +375,15 @@ export function SmartMessagingPanel({
           }`}
         >
           📅 Programate ({scheduledMsgs.filter((m) => !m.sent && !m.cancelled).length})
+        </button>
+        <button
+          type="button"
+          onClick={() => { setSubTab('reminders'); fetchReminders(); }}
+          className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+            subTab === 'reminders' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400 hover:text-white'
+          }`}
+        >
+          ⏰ Mementouri ({reminders.filter((r) => !r.sent && !r.cancelled).length})
         </button>
         <button
           type="button"
@@ -538,7 +604,69 @@ export function SmartMessagingPanel({
         </div>
       )}
 
-      {/* 4. CONTACT MEMORY */}
+      {/* 3B. REMINDERS (EUROPE/BUCHAREST) */}
+      {subTab === 'reminders' && (
+        <div className="space-y-4">
+          <form onSubmit={handleCreateReminder} className="grid grid-cols-1 md:grid-cols-12 gap-2.5 bg-[#05070B] p-4 rounded-xl border border-white/[0.08]">
+            <select
+              value={remChannel}
+              onChange={(e) => setRemChannel(e.target.value as 'whatsapp' | 'telegram')}
+              className="md:col-span-3 h-9 px-3 bg-[#0B0E14] border border-white/[0.1] rounded-xl text-xs text-white"
+            >
+              <option value="telegram">✈️ Trimite pe Telegram</option>
+              <option value="whatsapp">💬 Trimite pe WhatsApp</option>
+            </select>
+            <input
+              type="text"
+              value={remText}
+              onChange={(e) => setRemText(e.target.value)}
+              placeholder='Ex: "amintește-mi peste 20 minute să sun la client"'
+              className="md:col-span-7 h-9 px-3 bg-[#0B0E14] border border-white/[0.1] rounded-xl text-xs text-white"
+            />
+            <button
+              type="submit"
+              className="md:col-span-2 h-9 px-3 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold rounded-xl text-xs cursor-pointer"
+            >
+              ⏰ Adaugă
+            </button>
+          </form>
+
+          <div className="space-y-2">
+            {reminders.length === 0 ? (
+              <div className="py-6 text-center text-xs text-slate-500 bg-[#05070B] rounded-xl">Niciun memento creat încă.</div>
+            ) : (
+              reminders.map((r) => (
+                <div key={r.id} className="p-3 rounded-xl bg-[#05070B] border border-white/[0.07] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                  <div className="space-y-0.5">
+                    <div className="font-mono text-white">
+                      {r.channel === 'telegram' ? '✈️ Telegram' : '💬 WhatsApp'} · ⏰{' '}
+                      {new Date(r.remindAt).toLocaleString('ro-RO', { timeZone: 'Europe/Bucharest' })}
+                    </div>
+                    <div className="text-slate-300">{r.taskText}</div>
+                  </div>
+                  <div className="shrink-0">
+                    {r.sent ? (
+                      <span className="text-emerald-400 font-mono">✅ Trimis</span>
+                    ) : r.cancelled ? (
+                      <span className="text-slate-500 font-mono">🚫 Anulat</span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleCancelReminder(r.id)}
+                        className="h-8 px-3 bg-red-950/60 hover:bg-red-900 border border-red-500/40 text-red-200 rounded-lg text-xs cursor-pointer"
+                      >
+                        🚫 Anulează
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 4. CONTACT MEMORY (ISOLATED PER CONTACT) */}
       {subTab === 'memory' && (
         <div className="space-y-2.5">
           {memories.length === 0 ? (
@@ -547,14 +675,31 @@ export function SmartMessagingPanel({
             </div>
           ) : (
             memories.map((mem) => (
-              <div key={mem.phone} className="p-3.5 rounded-xl bg-[#05070B] border border-white/[0.07] flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-                <div className="space-y-1">
+              <div key={mem.phone} className="p-3.5 rounded-xl bg-[#05070B] border border-white/[0.07] flex flex-col sm:flex-row sm:items-start justify-between gap-3 text-xs">
+                <div className="space-y-1.5 min-w-0 flex-1">
                   <div className="font-semibold text-white">
                     👤 {mem.name} <span className="font-mono text-slate-400">(+{mem.phone})</span> · {mem.interactionCount} interacțiuni
                   </div>
                   <div className="text-slate-300">
-                    Ton: <span className="text-emerald-400">{mem.tone}</span> · Subiecte: <span className="text-amber-300">{mem.keyTopics.join(', ') || 'generale'}</span>
+                    Ton: <span className="text-emerald-400">{mem.tone}</span> · Subiecte: <span className="text-amber-300">{(mem.keyTopics || []).join(', ') || 'generale'}</span>
                   </div>
+                  {mem.summary && (
+                    <div className="text-[11px] text-slate-400 bg-[#0B0E14] p-2 rounded border border-white/[0.05]">
+                      📝 Rezumat compactat: {mem.summary}
+                    </div>
+                  )}
+                  {mem.recentMessages && mem.recentMessages.length > 0 && (
+                    <div className="text-[11px] font-mono text-slate-400 space-y-0.5">
+                      {mem.recentMessages.slice(-4).map((rm, idx) => (
+                        <div key={idx} className="truncate">
+                          <span className={rm.role === 'assistant' ? 'text-emerald-400' : 'text-slate-300'}>
+                            {rm.role === 'assistant' ? 'Alexia' : mem.name}:
+                          </span>{' '}
+                          {rm.text}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
                 <button
                   type="button"

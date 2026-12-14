@@ -1,5 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
-import { getWorldAiProvidersStatus, runWorldAiSwarm, WorldProviderDescriptor } from './worldAiOrchestrator.ts';
+import { getAllGitHubTokens, getWorldAiProvidersStatus, runWorldAiSwarm, WorldProviderDescriptor } from './worldAiOrchestrator.ts';
 import { getBucharestDateKey } from './whatsappTrigger.ts';
 
 export type AppPageId = 'connect' | 'avatar' | 'ai' | 'scp' | 'cd' | 'zrok';
@@ -118,6 +118,7 @@ export async function discoverGlobalAiCatalog(): Promise<{
   liveSummaryText: string;
 }> {
   const sources: Array<{ title: string; uri: string }> = [
+    { title: 'GitHub Models Catalog', uri: 'https://github.com/marketplace/models' },
     { title: 'OpenRouter Global AI Models Index', uri: 'https://openrouter.ai/models' },
   ];
   let totalKnownModelsOnline = 0;
@@ -125,6 +126,44 @@ export async function discoverGlobalAiCatalog(): Promise<{
   const newestDiscoveredModels: DiscoveredGlobalModel[] = [];
   const classicDiscoveredModels: DiscoveredGlobalModel[] = [];
   const discoveredOrgs = new Set<string>();
+
+  // 0. Live query to GitHub Models catalog API (primary source)
+  try {
+    const ghTokens = getAllGitHubTokens();
+    const ghHeaders: Record<string, string> = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'Alexia-WhatsApp-Assistant/1.0',
+    };
+    if (ghTokens[0]) {
+      ghHeaders.Authorization = `Bearer ${ghTokens[0]}`;
+    }
+    const ghRes = await fetch('https://models.github.ai/catalog/models', {
+      headers: ghHeaders,
+      signal: AbortSignal.timeout(7000),
+    });
+    if (ghRes.ok) {
+      const ghRows: any = await ghRes.json().catch(() => null);
+      if (Array.isArray(ghRows)) {
+        totalKnownModelsOnline += ghRows.length;
+        for (const item of ghRows.slice(0, 12)) {
+          const id = String(item?.id || item?.name || '').trim();
+          const publisher = String(item?.publisher || 'GitHub Models').trim();
+          if (publisher) discoveredOrgs.add(publisher);
+          if (id && !featured.some((f) => f.id === id)) {
+            const ghModel: DiscoveredGlobalModel = {
+              id,
+              name: String(item?.name || id),
+              org: publisher,
+              contextLength: typeof item?.limits?.max_input_tokens === 'number' ? item.limits.max_input_tokens : undefined,
+              era: 'new',
+            };
+            featured.push(ghModel);
+            newestDiscoveredModels.push(ghModel);
+          }
+        }
+      }
+    }
+  } catch {}
 
   // 1. Live query to OpenRouter public global AI directory (no API key needed for model catalog)
   try {
@@ -135,7 +174,7 @@ export async function discoverGlobalAiCatalog(): Promise<{
     if (res.ok) {
       const json: any = await res.json();
       const rows: any[] = Array.isArray(json?.data) ? json.data : [];
-      totalKnownModelsOnline = rows.length;
+      totalKnownModelsOnline += rows.length;
 
       for (const row of rows) {
         const id = String(row?.id || '');

@@ -45,6 +45,7 @@ export interface TelegramHooks {
     modelUsed: string;
     durationMs: number;
   }>;
+  onCreateReminder?: (params: { text: string; senderName: string; chatId: string }) => Promise<string | null>;
   onStopCommand: (senderName: string) => Promise<string>;
   onStartCommand: (senderName: string) => Promise<string>;
   onStatusCommand: () => Promise<string>;
@@ -63,6 +64,7 @@ const TELEGRAM_COMMANDS_LIST = [
   { command: '/echipa', description: 'Scara ierarhică și activitatea echipei azi', ownerOnly: true },
   { command: '/verdict', description: 'Ultimul verdict Remy și justificarea', ownerOnly: true },
   { command: '/rezumat', description: 'Rezumatul zilnic complet în română', ownerOnly: true },
+  { command: '/memento', description: 'Creează un memento (ex: /memento mâine la 9 să sun...)', ownerOnly: true },
 ];
 
 function sanitizeForLogs(raw: string): string {
@@ -97,6 +99,7 @@ class TelegramManager {
   private isShuttingDown: boolean = false;
   private logs: TelegramLogEntry[] = [];
   private alertCooldowns: Map<string, { signature: string; sentAt: number }> = new Map();
+  private activeIncidents: Set<string> = new Set();
   private ownerPairingCode: string | null = null;
   private ownerPairingExpiresAt: number = 0;
 
@@ -143,6 +146,14 @@ class TelegramManager {
       if (logsRaw) {
         const parsed = JSON.parse(logsRaw);
         if (Array.isArray(parsed)) this.logs = parsed;
+      }
+
+      const incRaw = await getSetting('telegram_active_incidents');
+      if (incRaw) {
+        const parsedInc = JSON.parse(incRaw);
+        if (Array.isArray(parsedInc)) {
+          this.activeIncidents = new Set(parsedInc.map((x) => String(x)));
+        }
       }
     } catch {}
 
@@ -532,7 +543,7 @@ class TelegramManager {
         return;
       }
 
-      const controlCommands = ['/stop', '/porneste', '/pornește', '/status', '/echipa', '/verdict', '/rezumat'];
+      const controlCommands = ['/stop', '/porneste', '/pornește', '/status', '/echipa', '/verdict', '/rezumat', '/memento'];
       if (controlCommands.includes(normalizedCmd)) {
         if (!isOwner) {
           const deniedMsg = 'Comenzile de control sunt disponibile doar pentru contul proprietarului.';
@@ -560,6 +571,12 @@ class TelegramManager {
         else if (normalizedCmd === '/echipa') reply = await this.hooks.onTeamCommand();
         else if (normalizedCmd === '/verdict') reply = await this.hooks.onVerdictCommand();
         else if (normalizedCmd === '/rezumat') reply = await this.hooks.onSummaryCommand();
+        else if (normalizedCmd === '/memento') {
+          const remReply = this.hooks.onCreateReminder
+            ? await this.hooks.onCreateReminder({ text, senderName, chatId })
+            : null;
+          reply = remReply || 'Folosește formatul: /memento mâine la 9 să sun la contabil (sau peste 30 minute ...)';
+        }
 
         await this.sendTextMessage(chatId, reply);
         this.addLog({
@@ -579,7 +596,7 @@ class TelegramManager {
 
       // Unknown slash command
       const unknownMsg = isOwner
-        ? 'Comandă necunoscută. Folosește: /status, /echipa, /verdict, /rezumat, /stop sau /porneste.'
+        ? 'Comandă necunoscută. Folosește: /status, /echipa, /verdict, /rezumat, /memento, /stop sau /porneste.'
         : 'Îmi poți scrie direct fără comenzi cu /.';
       await this.sendTextMessage(chatId, unknownMsg);
       this.addLog({
@@ -612,6 +629,26 @@ class TelegramManager {
         reason: 'Mesaj ignorat fără apel AI: expeditorul nu este proprietarul.',
       });
       return;
+    }
+
+    // Natural reminder creation from owner on Telegram ("amintește-mi mâine la 9 ...")
+    if (this.hooks.onCreateReminder) {
+      const reminderReply = await this.hooks.onCreateReminder({ text, senderName, chatId }).catch(() => null);
+      if (reminderReply) {
+        await this.sendTextMessage(chatId, reminderReply);
+        this.addLog({
+          timestamp: new Date().toISOString(),
+          chatId: maskChatId(chatId) || 'owner',
+          senderName,
+          username,
+          isOwner,
+          direction: 'in',
+          action: 'command',
+          incomingText: text,
+          replyText: reminderReply,
+        });
+        return;
+      }
     }
 
     // Normal chat message from owner: single AI call, short & warm Romanian Alexia style
@@ -680,11 +717,85 @@ class TelegramManager {
     return ok;
   }
 
+  /**
+   * Persistent deduplicated incident alerts:
+   * Sends an immediate alert ONCE when an incident transitions from inactive -> active.
+   * Clears the incident when it recovers so it does not spam the owner.
+   */
+  public async syncIncidentAlerts(
+    incidents: Array<{ key: string; active: boolean; text: string }>
+  ): Promise<{ sentKeys: string[]; clearedKeys: string[] }> {
+    const sentKeys: string[] = [];
+    const clearedKeys: string[] = [];
+    let changed = false;
+
+    const ownerInfo = this.getOwnerChatId();
+    const canSend = Boolean(this.getToken() && this.enabledByAdmin && ownerInfo.chatId);
+
+    for (const inc of incidents) {
+      const wasActive = this.activeIncidents.has(inc.key);
+      if (inc.active && !wasActive) {
+        if (canSend && ownerInfo.chatId) {
+          const ok = await this.sendTextMessage(ownerInfo.chatId, inc.text);
+          if (ok) {
+            this.activeIncidents.add(inc.key);
+            sentKeys.push(inc.key);
+            changed = true;
+            this.addLog({
+              timestamp: new Date().toISOString(),
+              chatId: maskChatId(ownerInfo.chatId) || 'owner',
+              senderName: 'Alertă Incident',
+              isOwner: true,
+              direction: 'alert',
+              action: 'alert',
+              incomingText: inc.key,
+              replyText: inc.text,
+            });
+          }
+        }
+      } else if (!inc.active && wasActive) {
+        this.activeIncidents.delete(inc.key);
+        clearedKeys.push(inc.key);
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      await setSetting('telegram_active_incidents', JSON.stringify(Array.from(this.activeIncidents))).catch(() => {});
+    }
+    return { sentKeys, clearedKeys };
+  }
+
+  public async sendMorningBriefing(text: string): Promise<boolean> {
+    if (!this.getToken() || !this.enabledByAdmin) return false;
+    const ownerInfo = this.getOwnerChatId();
+    if (!ownerInfo.chatId) return false;
+    const ok = await this.sendTextMessage(ownerInfo.chatId, text);
+    if (ok) {
+      this.addLog({
+        timestamp: new Date().toISOString(),
+        chatId: maskChatId(ownerInfo.chatId) || 'owner',
+        senderName: 'Raport Dimineață 07:00',
+        isOwner: true,
+        direction: 'alert',
+        action: 'alert',
+        incomingText: 'Morning Briefing 07:00',
+        replyText: text,
+      });
+    }
+    return ok;
+  }
+
   public async sendCycleApprovalNotification(params: {
     cycleId: string;
     level: number;
     remyVerdict: 'APROB' | 'RESPING' | 'NEVERIFICAT';
     remyExplanation: string;
+    whatChanges?: string;
+    why?: string;
+    filesTouched?: string[];
+    riskLevel?: 'low' | 'medium' | 'high';
+    githubSummary?: string;
     diffSnippet: string;
     testsPassed: boolean;
     needsUserButtonApproval: boolean;
@@ -695,14 +806,19 @@ class TelegramManager {
     if (!ownerInfo.chatId) return false;
 
     const cleanDiff = (params.diffSnippet || '').trim();
+    const filesLabel = params.filesTouched && params.filesTouched.length > 0 ? params.filesTouched.join(', ') : 'niciun fișier pe disc';
     const lines = [
-      `🤖 Ciclu zilnic Alexia terminat (Nivel ${params.level})`,
+      `🤖 Propunere zilnică Alexia (Nivel ${params.level})`,
       `🩺 Sănătate reală: ${params.healthScore}/100`,
       `🧑‍⚖️ Verdict Remy: ${params.remyVerdict}`,
-      `💬 ${params.remyExplanation.slice(0, 300)}`,
+      params.whatChanges ? `🔧 Ce schimbă: ${params.whatChanges.slice(0, 250)}` : '',
+      params.why ? `🎯 De ce: ${params.why.slice(0, 220)}` : '',
+      `📁 Fișiere: ${filesLabel} · Risc: ${(params.riskLevel || 'low').toUpperCase()}`,
+      params.githubSummary ? `🐙 GitHub: ${params.githubSummary}` : '',
+      `💬 Remy: ${params.remyExplanation.slice(0, 260)}`,
       `🧪 Teste pre-aprobare: ${params.testsPassed ? 'TRECUTE' : 'CĂZUTE'}`,
-      cleanDiff ? `📄 Diff scurt:\n${cleanDiff.slice(0, 450)}` : '📄 Propunere analizată (fără diff de fișiere pe disc).',
-    ];
+      cleanDiff ? `📄 Diff scurt:\n${cleanDiff.slice(0, 400)}` : '',
+    ].filter(Boolean);
 
     const canApproveWithButtons = params.needsUserButtonApproval && params.remyVerdict === 'APROB' && params.testsPassed;
     const replyMarkup = canApproveWithButtons

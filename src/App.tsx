@@ -4017,7 +4017,7 @@ export default function App() {
                             : isConfigured || isOpenGateway
                             ? 'text-amber-400'
                             : 'text-slate-500';
-                          const statusSymbol = isTestedOk ? '●' : isTestedFail ? '✕' : isConfigured || isOpenGateway ? '◐' : '○';
+                          const statusSymbol = isTestedOk ? '🟢' : isTestedFail ? '🔴' : isConfigured || isOpenGateway ? '🟡' : '⚪';
                           return (
                             <button
                               key={p.id}

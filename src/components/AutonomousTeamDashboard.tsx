@@ -1,11 +1,16 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { authedFetch } from '../lib/authedFetch.ts';
 
+export interface SubsystemLight {
+  light?: 'green' | 'yellow' | 'red';
+  trafficEmoji?: '🟢' | '🟡' | '🔴';
+}
+
 export interface HonestSubsystemHealth {
-  whatsapp: { status: string; connected: boolean; points: number; max: number };
-  database: { status: string; ok: boolean; latencyMs: number | null; points: number; max: number };
-  ai: { status: string; ready: boolean; configuredCount: number; points: number; max: number };
-  zrok: { status: string; isRunning: boolean; url: string | null; points: number; max: number };
+  whatsapp: SubsystemLight & { status: string; connected: boolean; points: number; max: number };
+  database: SubsystemLight & { status: string; ok: boolean; latencyMs: number | null; points: number; max: number };
+  ai: SubsystemLight & { status: string; ready: boolean; configuredCount: number; points: number; max: number };
+  zrok: SubsystemLight & { status: string; isRunning: boolean; url: string | null; points: number; max: number };
 }
 
 export interface HonestHealthReport {
@@ -14,6 +19,39 @@ export interface HonestHealthReport {
   subsystems: HonestSubsystemHealth;
   reallyConfiguredAis: string[];
   checkedAt: string;
+}
+
+export interface DailyJournalEntry {
+  dateKey: string;
+  runAt: string;
+  cycleId: string;
+  healthScore: number;
+  overallStatus: 'OPTIMAL' | 'DEGRADED' | 'CRITICAL';
+  githubChecked: boolean;
+  githubCommitSha?: string;
+  githubHasUpdate: boolean;
+  proposalSummary: string;
+  whatChanges: string;
+  why: string;
+  filesTouched: string[];
+  riskLevel: 'low' | 'medium' | 'high';
+  remyVerdict: 'APROB' | 'RESPING' | 'NEVERIFICAT';
+  testsRun: string[];
+  testsPassed: boolean;
+  approvalStatus: string;
+  consecutiveGoodDays: number;
+  notes?: string;
+}
+
+export interface AutoHealHistoryItem {
+  id: string;
+  timestamp: string;
+  subsystem: string;
+  trigger: string;
+  diagnosis: string;
+  attempts?: number;
+  verifiedAfter?: boolean;
+  status: 'REPAIRED' | 'OPTIMAL' | 'FAILED';
 }
 
 export interface AutonomousDailyCycle {
@@ -29,12 +67,25 @@ export interface AutonomousDailyCycle {
     success: boolean;
     details: string;
   }[];
+  githubCheck?: {
+    ok: boolean;
+    repo: string;
+    sha?: string;
+    message?: string;
+    date?: string;
+    isNewer: boolean;
+    error?: string;
+  };
   teamProposal: {
     proposer: { engine: string; role: string; output: string; durationMs: number };
     reviewer: { engine: string; role: string; output: string; durationMs: number };
     safetyChecker: { engine: string; role: string; output: string; durationMs: number };
     langChecker: { engine: string; role: string; output: string; durationMs: number };
     taskSummary: string;
+    whatChanges?: string;
+    why?: string;
+    filesTouched?: string[];
+    riskLevel?: 'low' | 'medium' | 'high';
     targetFile: string;
     diffSnippet: string;
   };
@@ -52,13 +103,14 @@ export interface AutonomousDailyCycle {
     durationMs: number;
   };
   testsPassed: boolean;
+  realVerificationResults?: { check: string; passed: boolean; output: string }[];
   preApprovalTests?: {
     syntaxSafe: boolean;
     noSecretsExposed: boolean;
     noBannedPaths: boolean;
     typescriptTypesValid: boolean;
   };
-  approvalStatus: 'auto_applied' | 'pending_user_approval' | 'user_approved' | 'rejected_by_remy' | 'rolled_back';
+  approvalStatus: 'auto_applied' | 'pending_user_approval' | 'user_approved' | 'rejected_by_remy' | 'rejected_by_owner' | 'rolled_back';
   applied: boolean;
   appliedAt?: string;
   rolledBack: boolean;
@@ -106,9 +158,11 @@ interface WeeklyReportData {
 }
 
 export function AutonomousTeamDashboard() {
-  const [subTab, setSubTab] = useState<'ladder' | 'team' | 'quota_backup'>('ladder');
+  const [subTab, setSubTab] = useState<'ladder' | 'team' | 'journal' | 'quota_backup'>('ladder');
   const [cycle, setCycle] = useState<AutonomousDailyCycle | null>(null);
   const [history, setHistory] = useState<AutonomousDailyCycle[]>([]);
+  const [dailyJournal, setDailyJournal] = useState<DailyJournalEntry[]>([]);
+  const [repairHistory, setRepairHistory] = useState<AutoHealHistoryItem[]>([]);
   const [health, setHealth] = useState<HonestHealthReport | null>(null);
   const [ladder, setLadder] = useState<LadderStep[]>([]);
   const [quotas, setQuotas] = useState<DailyQuotaItem[]>([]);
@@ -117,6 +171,7 @@ export function AutonomousTeamDashboard() {
   const [autoBackupInfo, setAutoBackupInfo] = useState<{ createdAt?: string; vipCount?: number } | null>(null);
 
   const [level, setLevel] = useState<number>(1);
+  const [consecutiveGoodDays, setConsecutiveGoodDays] = useState<number>(0);
   const [budgetLimit, setBudgetLimit] = useState<number>(5);
   const [budgetUsed, setBudgetUsed] = useState<number>(0);
   const [loading, setLoading] = useState(false);
@@ -136,8 +191,11 @@ export function AutonomousTeamDashboard() {
       if (statusRes?.success) {
         if (statusRes.latestCycle) setCycle(statusRes.latestCycle);
         if (Array.isArray(statusRes.history)) setHistory(statusRes.history);
+        if (Array.isArray(statusRes.dailyJournal)) setDailyJournal(statusRes.dailyJournal);
+        if (Array.isArray(statusRes.repairHistory)) setRepairHistory(statusRes.repairHistory);
         if (statusRes.health) setHealth(statusRes.health);
         setLevel(statusRes.level || 1);
+        setConsecutiveGoodDays(Number(statusRes.consecutiveGoodDays || 0));
         setBudgetLimit(statusRes.budgetLimit || 5);
         setBudgetUsed(statusRes.budgetUsed || 0);
       }
@@ -209,21 +267,50 @@ export function AutonomousTeamDashboard() {
 
   const handleApproveProposal = async () => {
     setLoading(true);
+    setActionNotice('⏳ Rulez backup + verificările reale (teste, tsc, vite build)...');
     try {
       const res = await authedFetch('/api/autonomous/approve-proposal', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cycleId: cycle?.id }),
       });
       const data = await res.json();
       if (data.success && data.cycle) {
         setCycle(data.cycle);
-        setActionNotice('✅ Propunerea a fost marcată aprobată în baza de date (cu backup salvat).');
+        setActionNotice(data.message || '✅ Propunerea a fost aprobată și verificată real (cu backup salvat).');
         fetchAllTeamData();
       } else {
-        setActionNotice(`❌ ${data.error || 'Nu s-a putut marca propunerea ca aprobată.'}`);
+        setActionNotice(`❌ ${data.error || 'Nu s-a putut aproba propunerea.'}`);
+        fetchAllTeamData();
       }
     } catch {
       setActionNotice('❌ Eroare la aprobare.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRejectProposal = async () => {
+    setLoading(true);
+    try {
+      const res = await authedFetch('/api/autonomous/reject-proposal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cycleId: cycle?.id,
+          reason: 'Respins manual de Alexandru din dashboard.',
+        }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        if (data.cycle) setCycle(data.cycle);
+        setActionNotice(data.message || '👎 Propunerea a fost respinsă; codul nu a fost modificat.');
+        fetchAllTeamData();
+      } else {
+        setActionNotice(`❌ ${data.error || 'Nu s-a putut respinge propunerea.'}`);
+      }
+    } catch {
+      setActionNotice('❌ Eroare la respingere.');
     } finally {
       setLoading(false);
     }
@@ -366,6 +453,9 @@ export function AutonomousTeamDashboard() {
 
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="bg-[#05070B] px-3 py-1.5 rounded-xl border border-white/[0.1] text-xs font-mono">
+            Zile OK: <strong className="text-amber-300">{consecutiveGoodDays}/7</strong>
+          </div>
+          <div className="bg-[#05070B] px-3 py-1.5 rounded-xl border border-white/[0.1] text-xs font-mono">
             Nivel Cod: <strong className="text-emerald-400">Nivel {level}</strong>
           </div>
           <button
@@ -398,7 +488,16 @@ export function AutonomousTeamDashboard() {
             subTab === 'team' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400 hover:text-white'
           }`}
         >
-          🤖 Echipa AI, Remy &amp; Raport Săptămânal
+          🤖 Echipa AI, Remy &amp; GitHub
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubTab('journal')}
+          className={`h-9 px-3.5 rounded-lg text-xs font-semibold cursor-pointer ${
+            subTab === 'journal' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400 hover:text-white'
+          }`}
+        >
+          📓 Jurnal Zilnic &amp; Reparații ({dailyJournal.length})
         </button>
         <button
           type="button"
@@ -418,16 +517,16 @@ export function AutonomousTeamDashboard() {
         </div>
       )}
 
-      {/* HONEST HEALTH REALITY CHECK */}
+      {/* HONEST HEALTH REALITY CHECK (TRAFFIC LIGHTS: GREEN / YELLOW / RED) */}
       {health && (
         <div className="bg-[#05070B] p-4 rounded-xl border border-white/[0.08] space-y-3">
           <div className="flex justify-between items-center text-xs">
             <span className="font-semibold text-white flex items-center gap-2">
-              <span>🛡️</span> Sănătate Sistem Calculată Cinstit (Verificări Reale)
+              <span>🚦</span> Sănătate Sistem Semafor (Verificări Reale)
             </span>
             <span
               className={`font-mono font-bold text-sm ${
-                health.score >= 85 ? 'text-emerald-400' : health.score >= 60 ? 'text-amber-400' : 'text-red-400'
+                health.score >= 85 ? 'text-emerald-400' : health.score >= 50 ? 'text-amber-400' : 'text-red-400'
               }`}
             >
               {health.score}/100 · {health.overallStatus}
@@ -435,35 +534,54 @@ export function AutonomousTeamDashboard() {
           </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
-            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-white/[0.06] space-y-1">
-              <div className="text-slate-400 text-[10px]">WhatsApp ({health.subsystems.whatsapp.points}/25)</div>
-              <div className={health.subsystems.whatsapp.connected ? 'text-emerald-400 font-semibold' : 'text-amber-400 font-semibold'}>
-                {health.subsystems.whatsapp.connected ? '🟢 Conectat' : '🟡 Standby / Off'}
+            {([
+              {
+                label: `WhatsApp (${health.subsystems.whatsapp.points}/25)`,
+                light: health.subsystems.whatsapp.light || (health.subsystems.whatsapp.connected ? 'green' : 'red'),
+                emoji: health.subsystems.whatsapp.trafficEmoji || (health.subsystems.whatsapp.connected ? '🟢' : '🔴'),
+                title: health.subsystems.whatsapp.connected ? 'Conectat' : (health.subsystems.whatsapp.light === 'yellow' ? 'Așteaptă QR / Cod' : 'Deconectat'),
+                detail: health.subsystems.whatsapp.status,
+              },
+              {
+                label: `Cloud SQL (${health.subsystems.database.points}/30)`,
+                light: health.subsystems.database.light || (health.subsystems.database.ok ? 'green' : 'red'),
+                emoji: health.subsystems.database.trafficEmoji || (health.subsystems.database.ok ? '🟢' : '🔴'),
+                title: health.subsystems.database.ok ? 'Online' : 'Offline',
+                detail: health.subsystems.database.status,
+              },
+              {
+                label: `Motoare AI (${health.subsystems.ai.points}/25)`,
+                light: health.subsystems.ai.light || (health.subsystems.ai.ready ? 'green' : health.reallyConfiguredAis.length > 0 ? 'yellow' : 'red'),
+                emoji: health.subsystems.ai.trafficEmoji || (health.subsystems.ai.ready ? '🟢' : health.reallyConfiguredAis.length > 0 ? '🟡' : '🔴'),
+                title: health.subsystems.ai.ready
+                  ? `${health.subsystems.ai.configuredCount} Verificate OK`
+                  : health.reallyConfiguredAis.length > 0
+                  ? `${health.reallyConfiguredAis.length} Netestate`
+                  : 'Niciun AI Activ',
+                detail: health.subsystems.ai.status,
+              },
+              {
+                label: `Tunel Public (${health.subsystems.zrok.points}/20)`,
+                light: health.subsystems.zrok.light || (health.subsystems.zrok.isRunning ? 'green' : 'yellow'),
+                emoji: health.subsystems.zrok.trafficEmoji || (health.subsystems.zrok.isRunning ? '🟢' : '🟡'),
+                title: health.subsystems.zrok.isRunning ? 'Activ' : (health.subsystems.zrok.light === 'red' ? 'Eroare Tunel' : 'Standby / Oprit'),
+                detail: health.subsystems.zrok.status,
+              },
+            ] as const).map((card) => (
+              <div key={card.label} className="p-2.5 rounded-lg bg-[#0B0E14] border border-white/[0.06] space-y-1">
+                <div className="text-slate-400 text-[10px]">{card.label}</div>
+                <div
+                  className={`font-semibold truncate ${
+                    card.light === 'green' ? 'text-emerald-400' : card.light === 'yellow' ? 'text-amber-400' : 'text-red-400'
+                  }`}
+                >
+                  {card.emoji} {card.title}
+                </div>
+                <div className="text-[10px] text-slate-500 truncate" title={card.detail}>
+                  {card.detail}
+                </div>
               </div>
-              <div className="text-[10px] text-slate-500 truncate">{health.subsystems.whatsapp.status}</div>
-            </div>
-
-            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-white/[0.06] space-y-1">
-              <div className="text-slate-400 text-[10px]">Cloud SQL ({health.subsystems.database.points}/30)</div>
-              <div className={health.subsystems.database.ok ? 'text-emerald-400 font-semibold' : 'text-red-400 font-semibold'}>
-                {health.subsystems.database.ok ? '🟢 Online' : '🔴 Deconectat'}
-              </div>
-              <div className="text-[10px] text-slate-500 truncate">{health.subsystems.database.status}</div>
-            </div>
-
-            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-white/[0.06] space-y-1">
-              <div className="text-slate-400 text-[10px]">Motoare AI ({health.subsystems.ai.points}/25)</div>
-              <div className="text-emerald-400 font-semibold truncate">🟢 {health.reallyConfiguredAis.length} Active</div>
-              <div className="text-[10px] text-slate-500 truncate">{health.reallyConfiguredAis.join(', ')}</div>
-            </div>
-
-            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-white/[0.06] space-y-1">
-              <div className="text-slate-400 text-[10px]">Zrok Tunel ({health.subsystems.zrok.points}/20)</div>
-              <div className={health.subsystems.zrok.isRunning ? 'text-emerald-400 font-semibold' : 'text-amber-400 font-semibold'}>
-                {health.subsystems.zrok.isRunning ? '🟢 Live' : '🟡 Standby'}
-              </div>
-              <div className="text-[10px] text-slate-500 truncate">{health.subsystems.zrok.status}</div>
-            </div>
+            ))}
           </div>
         </div>
       )}
@@ -658,41 +776,96 @@ export function AutonomousTeamDashboard() {
                 </div>
               </div>
 
-              {/* PROPOSED DIFF (ONLY WHEN REAL DIFF EXISTS) */}
-              <div>
-                <div className="text-xs font-semibold text-slate-300 mb-1.5">Propunere Echipă ({cycle.teamProposal.targetFile}):</div>
-                <p className="text-xs text-slate-300 bg-[#05070B] p-3 rounded-lg border border-white/[0.08] mb-2 leading-relaxed">
-                  {cycle.teamProposal.taskSummary}
-                </p>
+              {/* GITHUB & STRUCTURED PROPOSAL */}
+              <div className="space-y-2.5">
+                {cycle.githubCheck && (
+                  <div className="text-[11px] font-mono bg-[#05070B] px-3 py-2 rounded-lg border border-white/[0.08] flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-slate-300">
+                      🐙 GitHub ({cycle.githubCheck.repo}):{' '}
+                      {cycle.githubCheck.ok
+                        ? `${cycle.githubCheck.sha?.slice(0, 7)} — ${cycle.githubCheck.message?.slice(0, 80)}`
+                        : `Indisponibil (${cycle.githubCheck.error})`}
+                    </span>
+                    {cycle.githubCheck.ok && (
+                      <span className={cycle.githubCheck.isNewer ? 'text-amber-300 font-semibold' : 'text-emerald-400'}>
+                        {cycle.githubCheck.isNewer ? '🆕 Commit nou pe GitHub' : '✓ Sincronizat'}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                <div className="text-xs font-semibold text-slate-300">
+                  Propunere Echipă ({cycle.teamProposal.riskLevel ? `Risc: ${cycle.teamProposal.riskLevel.toUpperCase()}` : cycle.teamProposal.targetFile}):
+                </div>
+                <div className="bg-[#05070B] p-3.5 rounded-lg border border-white/[0.08] space-y-2 text-xs">
+                  <div>
+                    <span className="text-slate-400 font-semibold">Ce schimbă: </span>
+                    <span className="text-slate-200">{cycle.teamProposal.whatChanges || cycle.teamProposal.taskSummary}</span>
+                  </div>
+                  {cycle.teamProposal.why && (
+                    <div>
+                      <span className="text-slate-400 font-semibold">De ce: </span>
+                      <span className="text-slate-300">{cycle.teamProposal.why}</span>
+                    </div>
+                  )}
+                  <div className="font-mono text-[11px] text-slate-400">
+                    Fișiere atinse:{' '}
+                    <span className="text-emerald-300">
+                      {cycle.teamProposal.filesTouched && cycle.teamProposal.filesTouched.length > 0
+                        ? cycle.teamProposal.filesTouched.join(', ')
+                        : cycle.teamProposal.targetFile}
+                    </span>
+                  </div>
+                </div>
+
+                {cycle.realVerificationResults && cycle.realVerificationResults.length > 0 && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono">
+                    {cycle.realVerificationResults.map((r) => (
+                      <div key={r.check} className="p-2 rounded bg-[#05070B] border border-white/[0.08] truncate" title={r.output}>
+                        {r.passed ? '🟢' : '🔴'} {r.check}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 {cycle.teamProposal.diffSnippet?.trim() ? (
                   <pre className="text-xs font-mono bg-[#05070B] p-3.5 rounded-lg border border-white/[0.08] text-emerald-300 overflow-x-auto leading-relaxed">
                     {cycle.teamProposal.diffSnippet}
                   </pre>
-                ) : (
-                  <div className="text-[11px] font-mono text-slate-500 bg-[#05070B] px-3 py-2 rounded-lg border border-white/[0.06]">
-                    Niciun diff de cod generat (nu s-au modificat fișiere pe disc).
-                  </div>
-                )}
+                ) : null}
               </div>
 
-              {/* ACTIONS: APPROVE / ROLLBACK */}
+              {/* ACTIONS: APPROVE & VERIFY / REJECT / ROLLBACK */}
               <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.07]">
                 <div className="text-xs text-slate-400">
                   Buget consumat astăzi: <strong className="text-white">{cycle.budgetUsed}/{cycle.budgetLimit}</strong> apeluri AI
                 </div>
 
-                <div className="flex items-center gap-2">
-                  {!cycle.applied && cycle.remyVerdict.verdict === 'APROB' && (
-                    <button
-                      type="button"
-                      onClick={handleApproveProposal}
-                      disabled={loading}
-                      className="h-8 px-3.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold rounded-lg text-xs flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <span>✅</span>
-                      <span>Marchează aprobat</span>
-                    </button>
-                  )}
+                <div className="flex flex-wrap items-center gap-2">
+                  {!cycle.applied &&
+                    cycle.approvalStatus !== 'rejected_by_owner' &&
+                    cycle.remyVerdict.verdict !== 'RESPING' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={handleApproveProposal}
+                          disabled={loading}
+                          className="h-8 px-3.5 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold rounded-lg text-xs flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <span>✅</span>
+                          <span>Aprobă &amp; Verifică</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleRejectProposal}
+                          disabled={loading}
+                          className="h-8 px-3 bg-white/[0.06] hover:bg-red-950/60 border border-white/[0.1] text-slate-200 font-medium rounded-lg text-xs flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <span>👎</span>
+                          <span>Respinge</span>
+                        </button>
+                      </>
+                    )}
 
                   {cycle.applied && !cycle.rolledBack && (
                     <button
@@ -734,6 +907,65 @@ export function AutonomousTeamDashboard() {
               )}
             </div>
           )}
+        </div>
+      )}
+
+      {/* ==================== TAB 2B: JURNAL ZILNIC & AUTO-REPARARE ==================== */}
+      {subTab === 'journal' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="bg-[#05070B] p-5 rounded-xl border border-white/[0.08] space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-white">📓 Jurnal Zilnic Autonom</span>
+              <span className="font-mono text-[11px] text-amber-300">Streak: {consecutiveGoodDays}/7 zile bune</span>
+            </div>
+            {dailyJournal.length === 0 ? (
+              <div className="py-6 text-center text-xs text-slate-500">Nicio intrare în jurnal încă.</div>
+            ) : (
+              <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1 custom-scrollbar">
+                {dailyJournal.map((j) => (
+                  <div key={j.cycleId} className="p-3 rounded-lg bg-[#0B0E14] border border-white/[0.06] text-xs space-y-1">
+                    <div className="flex justify-between font-mono text-[10px]">
+                      <span className="text-emerald-400">{j.dateKey} · Sănătate {j.healthScore}/100</span>
+                      <span className="text-slate-400">{j.approvalStatus}</span>
+                    </div>
+                    <div className="text-slate-200 font-medium">{j.whatChanges || j.proposalSummary}</div>
+                    <div className="text-[10px] font-mono text-slate-400">
+                      Remy: {j.remyVerdict} · GitHub nou: {j.githubHasUpdate ? 'DA' : 'NU'} · Streak: {j.consecutiveGoodDays}/7
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="bg-[#05070B] p-5 rounded-xl border border-white/[0.08] space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-white">🛠️ Istoric Auto-Verificare Watchdog (max 3 încercări)</span>
+              <span className="font-mono text-[11px] text-slate-400">{repairHistory.length} înregistrări</span>
+            </div>
+            {repairHistory.length === 0 ? (
+              <div className="py-6 text-center text-xs text-slate-500">Nicio intervenție watchdog înregistrată încă.</div>
+            ) : (
+              <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1 custom-scrollbar">
+                {repairHistory.map((h) => (
+                  <div key={h.id} className="p-3 rounded-lg bg-[#0B0E14] border border-white/[0.06] text-xs space-y-1">
+                    <div className="flex justify-between font-mono text-[10px]">
+                      <span className={h.status === 'REPAIRED' ? 'text-emerald-400' : 'text-red-400'}>
+                        {h.status === 'REPAIRED' ? '🟢 REPAIRED' : '🔴 FAILED'} · {h.subsystem}
+                      </span>
+                      <span className="text-slate-500">{new Date(h.timestamp).toLocaleString('ro-RO')}</span>
+                    </div>
+                    <div className="text-slate-300">{h.diagnosis}</div>
+                    {h.attempts !== undefined && (
+                      <div className="text-[10px] font-mono text-slate-500">
+                        Încercări: {h.attempts}/3 · Verificat post-reparare: {h.verifiedAfter ? 'DA' : 'NU'}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 

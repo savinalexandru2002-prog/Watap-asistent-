@@ -25,7 +25,24 @@ import {
   getVerifiedWorkingProviders,
   runWorldAiSwarm,
   runGlobalAiSelfRepairEngine,
+  getAllGitHubTokens,
+  setProviderCooldown,
+  isProviderInCooldown,
+  clearExpiredProviderCooldowns,
+  resetAllProviderCooldownsForTest,
+  sanitizeProviderError,
 } from '../src/lib/worldAiOrchestrator.ts';
+import {
+  ContactMemoryRecord,
+  TelegramOwnerMemoryRecord,
+  appendContactConversationTurn,
+  appendTelegramOwnerTurn,
+  formatContactMemoryContext,
+  formatTelegramMemoryContext,
+  makeBucharestWallClockDate,
+  parseRomanianReminderRequest,
+  isConfinedSafeWorkspaceFile,
+} from '../src/lib/memoryManager.ts';
 import { discoverGlobalAiCatalog } from '../src/lib/globalAiRegistry.ts';
 import { requireAdmin, verifyAdminRequest } from '../src/middleware/auth.ts';
 import { telegramManager } from '../src/lib/telegramManager.ts';
@@ -602,4 +619,159 @@ test('Gentle WhatsApp session cleanup: only wipes credentials on confirmed 401 l
   }
   assert.equal(shouldCleanWhatsAppSessionOnClose(401), true);
 });
+
+test('GitHub tokens rotation deduplicates formats & sanitizeProviderError masks tokens/API keys', () => {
+  const prevTokens = process.env.GITHUB_TOKENS;
+  const prevT1 = process.env.GITHUB_TOKEN_1;
+  const prevT2 = process.env.GITHUB_TOKEN_2;
+  const prevSingle = process.env.GITHUB_TOKEN;
+  try {
+    process.env.GITHUB_TOKENS = 'ghp_TestAlphaToken123456, ghp_TestBetaToken789012';
+    process.env.GITHUB_TOKEN_1 = 'ghp_TestAlphaToken123456'; // duplicate across vars
+    process.env.GITHUB_TOKEN_2 = 'github_pat_TestGamma999999999';
+    process.env.GITHUB_TOKEN = 'ghp_TestSingleToken000111';
+
+    const list = getAllGitHubTokens();
+    assert.equal(list.length, 4);
+    assert.equal(new Set(list).size, 4);
+
+    const dirty = `Eroare cu ghp_TestAlphaToken123456 și AIzaSyFakeKey12345678901234567890`;
+    const clean = sanitizeProviderError(dirty);
+    assert.ok(!clean.includes('ghp_TestAlphaToken123456'));
+    assert.ok(!clean.includes('AIzaSyFakeKey'));
+    assert.ok(clean.includes('[TOKEN_ASCUNS]'));
+    assert.ok(clean.includes('[SECRET_ASCUNS]'));
+  } finally {
+    if (prevTokens === undefined) delete process.env.GITHUB_TOKENS;
+    else process.env.GITHUB_TOKENS = prevTokens;
+    if (prevT1 === undefined) delete process.env.GITHUB_TOKEN_1;
+    else process.env.GITHUB_TOKEN_1 = prevT1;
+    if (prevT2 === undefined) delete process.env.GITHUB_TOKEN_2;
+    else process.env.GITHUB_TOKEN_2 = prevT2;
+    if (prevSingle === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = prevSingle;
+  }
+});
+
+test('Provider cooldown tracking activates block and clears cleanly upon expiry', () => {
+  resetAllProviderCooldownsForTest();
+  setProviderCooldown('openrouter', '429', 'Rate limit 429 test', 5000);
+  assert.equal(isProviderInCooldown('openrouter', Date.now()), true);
+  assert.equal(isProviderInCooldown('openrouter', Date.now() + 10_000), false);
+
+  setProviderCooldown('groq', '401', 'Invalid key', 1000);
+  const cleared = clearExpiredProviderCooldowns(Date.now() + 2000);
+  assert.ok(cleared >= 1);
+  assert.equal(isProviderInCooldown('groq', Date.now() + 2000), false);
+  resetAllProviderCooldownsForTest();
+});
+
+test('Isolated contact memory & separate Telegram owner memory compact older turns deterministically', () => {
+  const map = new Map<string, ContactMemoryRecord>();
+  for (let i = 1; i <= 12; i++) {
+    appendContactConversationTurn(map, '40700000111', 'Maria', 'user', `Mesaj Maria ${i}`);
+  }
+  appendContactConversationTurn(map, '40700000222', 'Ion', 'user', 'Salut de la Ion');
+
+  const mariaMem = map.get('40700000111');
+  const ionMem = map.get('40700000222');
+  assert.ok(mariaMem && ionMem);
+  assert.equal(mariaMem.recentMessages.length, 10);
+  assert.match(mariaMem.summary, /Mesaj Maria 1/);
+  assert.equal(ionMem.recentMessages.length, 1);
+
+  const mariaCtx = formatContactMemoryContext(mariaMem, 'Maria');
+  const ionCtx = formatContactMemoryContext(ionMem, 'Ion');
+  assert.ok(!mariaCtx.includes('Salut de la Ion'));
+  assert.ok(!ionCtx.includes('Mesaj Maria'));
+
+  let tgMem: TelegramOwnerMemoryRecord = {
+    chatId: '12345',
+    summary: '',
+    recentMessages: [],
+    lastInteractionAt: '',
+    interactionCount: 0,
+  };
+  tgMem = appendTelegramOwnerTurn(tgMem, '12345', 'user', 'Discutie privata pe Telegram');
+  const tgCtx = formatTelegramMemoryContext(tgMem);
+  assert.ok(tgCtx.includes('Discutie privata pe Telegram'));
+  assert.ok(!tgCtx.includes('Salut de la Ion'));
+});
+
+test('Romanian reminder parser & DST-safe Europe/Bucharest wall clock dates', () => {
+  const summer = makeBucharestWallClockDate(2026, 7, 15, 9, 30);
+  assert.equal(getBucharestHour(summer), 9);
+
+  const now = new Date('2026-07-15T07:00:00Z'); // 10:00 Bucharest
+  const rel = parseRomanianReminderRequest('Amintește-mi peste 20 minute să sun la contabil', now);
+  assert.ok(rel);
+  assert.equal(rel.taskText, 'să sun la contabil'.replace(/^să\s+/, ''));
+  assert.equal(new Date(rel.remindAtIso).getTime() - now.getTime(), 20 * 60_000);
+
+  const tmw = parseRomanianReminderRequest('/memento mâine la 08:15 verifică factura', now);
+  assert.ok(tmw);
+  assert.equal(getBucharestDateKey(new Date(tmw.remindAtIso)), '2026-07-16');
+  assert.equal(getBucharestHour(new Date(tmw.remindAtIso)), 8);
+});
+
+test('Confined workspace file guard blocks secrets and path traversal', () => {
+  const root = process.cwd();
+  assert.equal(isConfinedSafeWorkspaceFile(root, 'src/App.tsx').ok, true);
+  assert.equal(isConfinedSafeWorkspaceFile(root, 'server.ts').ok, true);
+  assert.equal(isConfinedSafeWorkspaceFile(root, '.env').ok, false);
+  assert.equal(isConfinedSafeWorkspaceFile(root, 'baileys_auth/creds.json').ok, false);
+  assert.equal(isConfinedSafeWorkspaceFile(root, '../secrets.txt').ok, false);
+  assert.equal(isConfinedSafeWorkspaceFile(root, '/etc/passwd').ok, false);
+});
+
+test('Telegram syncIncidentAlerts sends once per incident until resolved', async () => {
+  let sentMessages: string[] = [];
+  const origSend = telegramManager.sendTextMessage.bind(telegramManager);
+  const origToken = process.env.TELEGRAM_BOT_TOKEN;
+  const origOwner = process.env.TELEGRAM_OWNER_CHAT_ID;
+  process.env.TELEGRAM_BOT_TOKEN = '123456789:FakeTelegramTestTokenForUnitTestsOnly';
+  process.env.TELEGRAM_OWNER_CHAT_ID = '777888999';
+  (telegramManager as any).activeIncidents = new Set<string>();
+  telegramManager.sendTextMessage = async (_chatId: string, text: string) => {
+    sentMessages.push(text);
+    return true;
+  };
+
+  try {
+    // 1st detection: active -> sends once
+    const first = await telegramManager.syncIncidentAlerts([
+      { key: 'wa-disconnected', active: true, text: 'WA down test' },
+    ]);
+    assert.deepEqual(first.sentKeys, ['wa-disconnected']);
+    assert.equal(sentMessages.length, 1);
+
+    // 2nd poll still active -> does NOT spam again
+    const second = await telegramManager.syncIncidentAlerts([
+      { key: 'wa-disconnected', active: true, text: 'WA down test' },
+    ]);
+    assert.deepEqual(second.sentKeys, []);
+    assert.equal(sentMessages.length, 1);
+
+    // Recovery -> clears incident
+    const cleared = await telegramManager.syncIncidentAlerts([
+      { key: 'wa-disconnected', active: false, text: 'WA down test' },
+    ]);
+    assert.deepEqual(cleared.clearedKeys, ['wa-disconnected']);
+
+    // Re-occurrence -> sends once again
+    const reoccur = await telegramManager.syncIncidentAlerts([
+      { key: 'wa-disconnected', active: true, text: 'WA down test' },
+    ]);
+    assert.deepEqual(reoccur.sentKeys, ['wa-disconnected']);
+    assert.equal(sentMessages.length, 2);
+  } finally {
+    telegramManager.sendTextMessage = origSend;
+    (telegramManager as any).activeIncidents = new Set<string>();
+    if (origToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+    else process.env.TELEGRAM_BOT_TOKEN = origToken;
+    if (origOwner === undefined) delete process.env.TELEGRAM_OWNER_CHAT_ID;
+    else process.env.TELEGRAM_OWNER_CHAT_ID = origOwner;
+  }
+});
+
 
