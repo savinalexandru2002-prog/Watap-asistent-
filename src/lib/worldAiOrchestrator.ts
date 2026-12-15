@@ -176,7 +176,9 @@ export interface AiEvolutionRecord {
 }
 
 export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
-  const hasGemini = Boolean(process.env.GEMINI_API_KEY);
+  const geminiKeys = getAllGeminiKeys();
+  const geminiKeysCount = geminiKeys.length;
+  const hasGemini = geminiKeysCount > 0;
   const hasOpenAI = Boolean(process.env.OPENAI_API_KEY);
   const hasAnthropic = Boolean(process.env.ANTHROPIC_API_KEY);
   const hasDeepSeek = Boolean(process.env.DEEPSEEK_API_KEY);
@@ -206,10 +208,10 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
     },
     {
       id: 'gemini',
-      name: 'Google Gemini',
+      name: `Google Gemini${geminiKeysCount > 1 ? ` (${geminiKeysCount} chei)` : ''}`,
       organization: 'Google DeepMind',
       model: 'gemini-2.5-flash-lite / gemini-2.5-flash / gemini-1.5-flash',
-      specialty: 'Raționament multimodal rapid, transcriere audio, descriere imagini și orchestrare principală',
+      specialty: 'Raționament multimodal rapid cu rotație automată între cheile Gemini multiple',
       secretEnvVar: 'GEMINI_API_KEY',
       isDirectKeyConfigured: hasGemini,
       executionMode: hasGemini ? 'direct-api' : 'universal-router',
