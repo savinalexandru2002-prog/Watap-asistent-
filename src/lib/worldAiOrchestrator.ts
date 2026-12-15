@@ -532,8 +532,6 @@ async function callPollinationsDirectDetailed(
 ): Promise<OpenAICallOutcome> {
   const fullPrompt = systemInstruction ? `${systemInstruction}\n\n${prompt}` : prompt;
   const candidates = [
-    { url: 'https://text.pollinations.ai/openai', body: { model: 'gpt-4o-mini', messages: [{ role: 'user', content: fullPrompt }] } },
-    { url: 'https://text.pollinations.ai/', body: { prompt: fullPrompt, model: 'openai' } },
     { url: 'https://text.pollinations.ai/openai', body: { model: 'openai', messages: [{ role: 'user', content: fullPrompt }] } },
   ];
 
@@ -555,9 +553,10 @@ async function callPollinationsDirectDetailed(
     } catch {}
   }
 
+  // Last reserve GET endpoint
   try {
     const encoded = encodeURIComponent(fullPrompt);
-    const getRes = await fetch(`https://text.pollinations.ai/${encoded}?model=gpt-4o-mini`, {
+    const getRes = await fetch(`https://text.pollinations.ai/${encoded}?model=openai`, {
       method: 'GET',
       signal: AbortSignal.timeout(8000),
     });
@@ -569,7 +568,7 @@ async function callPollinationsDirectDetailed(
     }
   } catch {}
 
-  return { text: null, status: 402, error: 'Pollinations endpoint indisponibil (limită 402 sau model invalid)' };
+  return { text: null, status: 402, error: 'Pollinations endpoint indisponibil (limită sau model invalid)' };
 }
 
 async function callOpenSourcePollinations(
@@ -612,10 +611,28 @@ export function getAllGitHubTokens(): string[] {
   return Array.from(set);
 }
 
+export function getAllGeminiKeys(): string[] {
+  const set = new Set<string>();
+  const rawList = process.env.GEMINI_API_KEYS || '';
+  for (const t of rawList.split(/[,\s]+/)) {
+    const clean = t.trim();
+    if (clean) set.add(clean);
+  }
+  for (let i = 1; i <= 10; i++) {
+    const val = process.env[`GEMINI_API_KEY_${i}`];
+    if (val && typeof val === 'string' && val.trim()) {
+      set.add(val.trim());
+    }
+  }
+  const single = process.env.GEMINI_API_KEY;
+  if (single && single.trim()) set.add(single.trim());
+  return Array.from(set);
+}
+
 export async function callGitHubModelsDirectOnly(
   prompt: string,
   systemInstruction?: string,
-  preferredModel: string = 'gpt-4o'
+  preferredModel: string = 'openai/gpt-4o'
 ): Promise<{ text: string | null; modelUsed?: string; errorCode?: string }> {
   const tokens = getAllGitHubTokens();
   if (tokens.length === 0) {
@@ -626,8 +643,16 @@ export async function callGitHubModelsDirectOnly(
     'https://models.inference.ai.azure.com/chat/completions',
     'https://models.github.ai/inference/chat/completions',
   ];
+  const formattedPreferred = preferredModel.includes('/') ? preferredModel : `openai/${preferredModel}`;
   const candidates = Array.from(
-    new Set([preferredModel, 'gpt-4o', 'gpt-4o-mini', 'DeepSeek-R1', 'Meta-Llama-3.3-70B-Instruct', 'Phi-4'])
+    new Set([
+      formattedPreferred,
+      'openai/gpt-4o-mini',
+      'openai/gpt-4o',
+      'deepseek/DeepSeek-R1',
+      'meta/Meta-Llama-3.3-70B-Instruct',
+      'microsoft/Phi-4',
+    ])
   );
 
   let lastCode = 'error';
@@ -683,7 +708,6 @@ async function callGeminiSafe(
   systemInstruction?: string
 ): Promise<{ text: string; modelId: string } | null> {
   const now = Date.now();
-  // If Gemini is currently in quota rate-limit cool-down, switch directly to GitHub Models
   if (now < geminiQuotaCooldownUntil) {
     const ghRes = await callGitHubModelsApi(prompt, systemInstruction);
     if (ghRes) {
@@ -697,16 +721,23 @@ async function callGeminiSafe(
     }
   }
 
-  if (ai) {
-    const candidates = preferredModels.filter((m) => !unavailableIds.has(m));
-    const list =
-      candidates.length > 0
-        ? candidates
-        : ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-1.5-flash'];
+  const keys = getAllGeminiKeys();
+  const clients: GoogleGenAI[] = [];
+  if (keys.length > 0) {
+    for (const k of keys) {
+      clients.push(new GoogleGenAI({ apiKey: k, httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } }));
+    }
+  } else if (ai) {
+    clients.push(ai);
+  }
 
+  const candidates = preferredModels.filter((m) => !unavailableIds.has(m));
+  const list = candidates.length > 0 ? candidates : ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-1.5-flash'];
+
+  for (const client of clients) {
     for (const modelId of list) {
       try {
-        const res = await ai.models.generateContent({
+        const res = await client.models.generateContent({
           model: modelId,
           contents: prompt,
           config: systemInstruction ? { systemInstruction } : undefined,
@@ -716,7 +747,7 @@ async function callGeminiSafe(
           return { text: res.text.trim(), modelId };
         }
       } catch (err: any) {
-        const msg = err?.message || String(err);
+        const msg = String(err?.message || err);
         if (
           msg.includes('429') ||
           msg.includes('RESOURCE_EXHAUSTED') ||
@@ -727,18 +758,20 @@ async function callGeminiSafe(
           geminiQuotaCooldownUntil = Date.now() + 60_000;
           break;
         }
-        if (msg.includes('NOT_FOUND') || msg.includes('"code":404') || msg.includes('no longer available')) {
+        if (msg.includes('401') || msg.includes('403') || msg.includes('API_KEY_INVALID')) {
+          break;
+        }
+        if (msg.includes('NOT_FOUND') || msg.includes('"code":404') || msg.includes('404') || msg.includes('no longer available')) {
           unavailableIds.add(modelId);
         }
       }
     }
   }
 
-  if (ai && process.env.GEMINI_API_KEY) {
+  if (keys.length > 0 || ai) {
     markProviderTestResult('gemini', false, 'Gemini nu a returnat răspuns');
   }
 
-  // Automatic GitHub Models fallback whenever Gemini is rate-limited or fails
   const ghFallback = await callGitHubModelsApi(prompt, systemInstruction);
   if (ghFallback) {
     markProviderTestResult('github', true);
