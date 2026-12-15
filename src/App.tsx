@@ -4025,7 +4025,7 @@ export default function App() {
                           const isConfigured = Boolean(p.isDirectKeyConfigured);
                           const isOpenGateway = p.id === 'opensource' || p.id === 'swarm';
                           const isUnconfigured = p.trafficState === 'grey' || (!isConfigured && !isOpenGateway && !isTestedOk);
-                          const isTestedFail = !isUnconfigured && (p.trafficState === 'yellow' || p.lastTestPassed === false || Boolean(p.errorCode));
+                          const isTestedFail = !isUnconfigured && (p.lastTestPassed === false || Boolean(p.errorCode));
                           const statusLabel = isTestedOk
                             ? 'Activ & Răspunde'
                             : isUnconfigured

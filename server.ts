@@ -1312,7 +1312,12 @@ async function initWhatsAppSocket() {
               sent: false,
             };
             systemReminders.unshift(remItem);
-            await setSetting('system_reminders', JSON.stringify(systemReminders.slice(0, 100))).catch(() => {});
+            await persistSettingWithLocalFallback(
+              'system_reminders',
+              JSON.stringify(systemReminders.slice(0, 100)),
+              systemReminders.slice(0, 100),
+              'system_reminders'
+            );
             const remConfirm = `⏰ Memento salvat pentru ${parsedRem.displayBucharest} (ora României): "${parsedRem.taskText}".`;
             const sentRem = await sock.sendMessage(remoteJid, { text: remConfirm });
             trackBotMessageId(sentRem?.key?.id, remConfirm);
@@ -1525,7 +1530,12 @@ async function initWhatsAppSocket() {
 function recordAutoHealEvent(event: AutoHealEvent) {
   autoHealHistory.unshift(event);
   if (autoHealHistory.length > 50) autoHealHistory.pop();
-  setSetting('autonomous_repair_history', JSON.stringify(autoHealHistory)).catch(() => {});
+  void persistSettingWithLocalFallback(
+    'autonomous_repair_history',
+    JSON.stringify(autoHealHistory),
+    autoHealHistory,
+    'autonomous_repair_history'
+  );
 }
 
 // Autonomous 30-Second Self-Check & Repair Watchdog (mutex prevents overlapping runs; max 3 attempts per incident)
@@ -1885,8 +1895,9 @@ async function runHourlyTotalSystemVerificationAndTest(): Promise<SystemVerifica
     if (aiOk) {
       const m = testResult.modelUsed.toLowerCase();
       if (m.includes('github')) markProviderTestResult('github', true);
-      else if (m.includes('pollinations') || m.includes('ollama')) markProviderTestResult('opensource', true);
-      else markProviderTestResult('gemini', true);
+      else if (m.includes('ollama')) markProviderTestResult('ollama', true);
+      else if (m.includes('pollinations')) markProviderTestResult('opensource', true);
+      else if (m.includes('gemini')) markProviderTestResult('gemini', true);
     }
   } catch {
     const ghFallback = await callGitHubModelsApi('Verificare failover orar 1h-1h').catch(() => null);
@@ -1900,7 +1911,10 @@ async function runHourlyTotalSystemVerificationAndTest(): Promise<SystemVerifica
       aiOk = false;
       testedEngines = [];
       sampleReply = '';
-      if (getAllGeminiKeys().length > 0) markProviderTestResult('gemini', false, 'Apel de verificare eșuat');
+      const currentGem = getWorldAiProvidersStatus().find((p) => p.id === 'gemini');
+      if (getAllGeminiKeys().length > 0 && !(currentGem?.lastTestPassed === false && currentGem?.errorCode)) {
+        markProviderTestResult('gemini', false, 'Apel de verificare eșuat');
+      }
     }
   }
 
@@ -2292,37 +2306,80 @@ let autonomousLastRollbackAt: string | null = null;
 async function loadAutonomousPersistedState() {
   try {
     const rawLevel = await getSetting('autonomous_code_level');
-    if (rawLevel) autonomousCurrentLevel = Number(rawLevel) || 1;
+    if (rawLevel) {
+      autonomousCurrentLevel = Number(rawLevel) || 1;
+    } else {
+      const localLevel = loadSafeLocalFallbackSnapshot<number | string>(__dirname, 'autonomous_code_level');
+      if (localLevel.ok && localLevel.payload !== undefined) autonomousCurrentLevel = Number(localLevel.payload) || 1;
+    }
 
     const rawStart = await getSetting('autonomous_tracking_started_at');
     if (rawStart && !isNaN(Date.parse(rawStart))) {
       autonomousTrackingStartedAt = rawStart;
     } else {
-      await setSetting('autonomous_tracking_started_at', autonomousTrackingStartedAt).catch(() => {});
+      const localStart = loadSafeLocalFallbackSnapshot<string>(__dirname, 'autonomous_tracking_started_at');
+      if (localStart.ok && typeof localStart.payload === 'string' && !isNaN(Date.parse(localStart.payload))) {
+        autonomousTrackingStartedAt = localStart.payload;
+      } else {
+        await persistSettingWithLocalFallback(
+          'autonomous_tracking_started_at',
+          autonomousTrackingStartedAt,
+          autonomousTrackingStartedAt,
+          'autonomous_tracking_started_at'
+        );
+      }
     }
 
     const rawLastRb = await getSetting('autonomous_last_rollback_at');
     if (rawLastRb && !isNaN(Date.parse(rawLastRb))) {
       autonomousLastRollbackAt = rawLastRb;
+    } else {
+      const localLastRb = loadSafeLocalFallbackSnapshot<string>(__dirname, 'autonomous_last_rollback_at');
+      if (localLastRb.ok && typeof localLastRb.payload === 'string' && !isNaN(Date.parse(localLastRb.payload))) {
+        autonomousLastRollbackAt = localLastRb.payload;
+      }
     }
 
     const rawStreak = await getSetting('autonomous_consecutive_good_days');
-    if (rawStreak) consecutiveGoodDays = Math.max(0, Number(rawStreak) || 0);
+    if (rawStreak) {
+      consecutiveGoodDays = Math.max(0, Number(rawStreak) || 0);
+    } else {
+      const localStreak = loadSafeLocalFallbackSnapshot<number | string>(__dirname, 'autonomous_consecutive_good_days');
+      if (localStreak.ok && localStreak.payload !== undefined) consecutiveGoodDays = Math.max(0, Number(localStreak.payload) || 0);
+    }
 
     const rawStreakDate = await getSetting('autonomous_last_streak_date');
-    if (rawStreakDate) lastGoodStreakDate = rawStreakDate;
+    if (rawStreakDate) {
+      lastGoodStreakDate = rawStreakDate;
+    } else {
+      const localStreakDate = loadSafeLocalFallbackSnapshot<string>(__dirname, 'autonomous_last_streak_date');
+      if (localStreakDate.ok && typeof localStreakDate.payload === 'string') lastGoodStreakDate = localStreakDate.payload;
+    }
 
     const rawGhSha = await getSetting('last_known_github_sha');
-    if (rawGhSha) lastKnownGithubSha = rawGhSha;
+    if (rawGhSha) {
+      lastKnownGithubSha = rawGhSha;
+    } else {
+      const localGhSha = loadSafeLocalFallbackSnapshot<string>(__dirname, 'last_known_github_sha');
+      if (localGhSha.ok && typeof localGhSha.payload === 'string') lastKnownGithubSha = localGhSha.payload;
+    }
 
     const rawAnnouncedGhSha = await getSetting('last_announced_github_sha');
-    if (rawAnnouncedGhSha) lastAnnouncedGithubSha = rawAnnouncedGhSha;
+    if (rawAnnouncedGhSha) {
+      lastAnnouncedGithubSha = rawAnnouncedGhSha;
+    } else {
+      const localAnnounced = loadSafeLocalFallbackSnapshot<string>(__dirname, 'last_announced_github_sha');
+      if (localAnnounced.ok && typeof localAnnounced.payload === 'string') lastAnnouncedGithubSha = localAnnounced.payload;
+    }
 
     const rawPendingGh = await getSetting('pending_github_update');
     if (rawPendingGh) {
       try {
         pendingGithubUpdate = JSON.parse(rawPendingGh);
       } catch {}
+    } else {
+      const localPendingGh = loadSafeLocalFallbackSnapshot<PendingGithubUpdateRecord>(__dirname, 'pending_github_update');
+      if (localPendingGh.ok && localPendingGh.payload) pendingGithubUpdate = localPendingGh.payload;
     }
 
     const rawTgBackups = await getSetting('telegram_code_backups_history');
@@ -2342,10 +2399,18 @@ async function loadAutonomousPersistedState() {
         const parsed = JSON.parse(rawCycleBackups);
         if (parsed && typeof parsed === 'object') autonomousCycleFileBackups = parsed;
       } catch {}
+    } else {
+      const localCb = loadSafeLocalFallbackSnapshot<typeof autonomousCycleFileBackups>(__dirname, 'autonomous_cycle_backups_map');
+      if (localCb.ok && localCb.payload && typeof localCb.payload === 'object') autonomousCycleFileBackups = localCb.payload;
     }
 
     const rawBriefingDate = await getSetting('last_morning_briefing_date');
-    if (rawBriefingDate) lastMorningBriefingDate = rawBriefingDate;
+    if (rawBriefingDate) {
+      lastMorningBriefingDate = rawBriefingDate;
+    } else {
+      const localBrief = loadSafeLocalFallbackSnapshot<string>(__dirname, 'last_morning_briefing_date');
+      if (localBrief.ok && typeof localBrief.payload === 'string') lastMorningBriefingDate = localBrief.payload;
+    }
 
     const rawJournal = await getSetting('autonomous_daily_journal');
     if (rawJournal) {
@@ -2357,11 +2422,13 @@ async function loadAutonomousPersistedState() {
     }
 
     const rawBudget = await getSetting('autonomous_daily_budget');
-    if (rawBudget) {
-      const parsedBudget = JSON.parse(rawBudget);
+    const budgetObj = rawBudget
+      ? JSON.parse(rawBudget)
+      : loadSafeLocalFallbackSnapshot<{ dateKey?: string; used?: number }>(__dirname, 'autonomous_daily_budget').payload;
+    if (budgetObj) {
       const todayKey = getBucharestDateKey();
-      if (parsedBudget?.dateKey === todayKey) {
-        autonomousBudgetUsedToday = Number(parsedBudget.used || 0);
+      if (budgetObj?.dateKey === todayKey) {
+        autonomousBudgetUsedToday = Number(budgetObj.used || 0);
         lastAutonomousRunDate = todayKey;
       } else {
         autonomousBudgetUsedToday = 0;
@@ -2411,30 +2478,30 @@ async function loadAutonomousPersistedState() {
     }
 
     const rawReminders = await getSetting('system_reminders');
-    if (rawReminders) {
-      const arr = JSON.parse(rawReminders);
-      if (Array.isArray(arr)) {
-        systemReminders.length = 0;
-        systemReminders.push(...arr);
-      }
+    const remArr = rawReminders
+      ? JSON.parse(rawReminders)
+      : loadSafeLocalFallbackSnapshot<SystemReminderItem[]>(__dirname, 'system_reminders').payload;
+    if (Array.isArray(remArr)) {
+      systemReminders.length = 0;
+      systemReminders.push(...remArr);
     }
 
     const rawRepairHistory = await getSetting('autonomous_repair_history');
-    if (rawRepairHistory) {
-      const arr = JSON.parse(rawRepairHistory);
-      if (Array.isArray(arr)) {
-        autoHealHistory.length = 0;
-        autoHealHistory.push(...arr.slice(0, 50));
-      }
+    const repairArr = rawRepairHistory
+      ? JSON.parse(rawRepairHistory)
+      : loadSafeLocalFallbackSnapshot<AutoHealEvent[]>(__dirname, 'autonomous_repair_history').payload;
+    if (Array.isArray(repairArr)) {
+      autoHealHistory.length = 0;
+      autoHealHistory.push(...repairArr.slice(0, 50));
     }
 
     const rawSched = await getSetting('scheduled_messages');
-    if (rawSched) {
-      const arr = JSON.parse(rawSched);
-      if (Array.isArray(arr)) {
-        scheduledMessages.length = 0;
-        scheduledMessages.push(...arr);
-      }
+    const schedArr = rawSched
+      ? JSON.parse(rawSched)
+      : loadSafeLocalFallbackSnapshot<ScheduledMessage[]>(__dirname, 'scheduled_messages').payload;
+    if (Array.isArray(schedArr)) {
+      scheduledMessages.length = 0;
+      scheduledMessages.push(...schedArr);
     }
 
     const rawQuota = await getSetting('ai_daily_quota_limits');
@@ -2446,10 +2513,10 @@ async function loadAutonomousPersistedState() {
     }
 
     const rawRej = await getSetting('past_rejected_proposals');
-    if (rawRej) {
-      const arr = JSON.parse(rawRej);
-      if (Array.isArray(arr)) pastRejectedProposals = arr;
-    }
+    const rejArr = rawRej
+      ? JSON.parse(rawRej)
+      : loadSafeLocalFallbackSnapshot<string[]>(__dirname, 'past_rejected_proposals').payload;
+    if (Array.isArray(rejArr)) pastRejectedProposals = rejArr;
 
     const rawDetailed = await getSetting('detailed_wa_logs');
     if (rawDetailed) {
@@ -2882,7 +2949,12 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
 
   if (remyVerdictType === 'RESPING' && parsedProp.summary && !pastRejectedProposals.includes(parsedProp.summary)) {
     pastRejectedProposals.unshift(parsedProp.summary);
-    await persistSettingWithLocalFallback('past_rejected_proposals', JSON.stringify(pastRejectedProposals.slice(0, 20))).catch(() => {});
+    await persistSettingWithLocalFallback(
+      'past_rejected_proposals',
+      JSON.stringify(pastRejectedProposals.slice(0, 20)),
+      pastRejectedProposals.slice(0, 20),
+      'past_rejected_proposals'
+    );
   }
 
   await persistSettingWithLocalFallback(
@@ -3082,7 +3154,12 @@ async function approveAutonomousProposalShared(
   const fileBackups = backupRes.backups;
   if (fileBackups.length > 0) {
     autonomousCycleFileBackups[targetCycle.id] = fileBackups;
-    await persistSettingWithLocalFallback('autonomous_cycle_backups_map', JSON.stringify(autonomousCycleFileBackups));
+    await persistSettingWithLocalFallback(
+      'autonomous_cycle_backups_map',
+      JSON.stringify(autonomousCycleFileBackups),
+      autonomousCycleFileBackups,
+      'autonomous_cycle_backups_map'
+    );
   }
 
   // 2. Aplicare safePatch doar dacă există concret un patch valid de aplicat
@@ -3138,7 +3215,7 @@ async function approveAutonomousProposalShared(
   // 4. Salvează SHA-ul GitHub cunoscut și marchează sincer dacă a existat sau nu modificare pe disc
   if (targetCycle.githubCheck?.sha) {
     lastKnownGithubSha = targetCycle.githubCheck.sha;
-    await persistSettingWithLocalFallback('last_known_github_sha', lastKnownGithubSha);
+    await persistSettingWithLocalFallback('last_known_github_sha', lastKnownGithubSha, lastKnownGithubSha, 'last_known_github_sha');
   }
 
   targetCycle.applied = patchActuallyApplied;
@@ -3149,8 +3226,18 @@ async function approveAutonomousProposalShared(
     if (lastGoodStreakDate !== todayKey) {
       lastGoodStreakDate = todayKey;
       consecutiveGoodDays += 1;
-      await persistSettingWithLocalFallback('autonomous_consecutive_good_days', String(consecutiveGoodDays));
-      await persistSettingWithLocalFallback('autonomous_last_streak_date', lastGoodStreakDate);
+      await persistSettingWithLocalFallback(
+        'autonomous_consecutive_good_days',
+        String(consecutiveGoodDays),
+        consecutiveGoodDays,
+        'autonomous_consecutive_good_days'
+      );
+      await persistSettingWithLocalFallback(
+        'autonomous_last_streak_date',
+        lastGoodStreakDate,
+        lastGoodStreakDate,
+        'autonomous_last_streak_date'
+      );
     }
   }
   latestAutonomousCycle = targetCycle;
@@ -3182,10 +3269,11 @@ async function approveAutonomousProposalShared(
 async function rejectAutonomousProposalShared(
   reason: string,
   cycleId?: string
-): Promise<{ ok: boolean; message: string; cycle: AutonomousDailyCycle | null }> {
+): Promise<{ ok: boolean; message: string; cycle: AutonomousDailyCycle | null; dbSynced?: boolean }> {
   const targetCycle =
     (cycleId && autonomousCyclesHistory.find((c) => c.id === cycleId)) || latestAutonomousCycle;
 
+  let allDbSynced = true;
   if (targetCycle) {
     targetCycle.approvalStatus = 'rejected_by_owner';
     targetCycle.applied = false;
@@ -3193,7 +3281,13 @@ async function rejectAutonomousProposalShared(
 
     if (targetCycle.teamProposal?.taskSummary && !pastRejectedProposals.includes(targetCycle.teamProposal.taskSummary)) {
       pastRejectedProposals.unshift(targetCycle.teamProposal.taskSummary);
-      setSetting('past_rejected_proposals', JSON.stringify(pastRejectedProposals.slice(0, 20))).catch(() => {});
+      const pRej = await persistSettingWithLocalFallback(
+        'past_rejected_proposals',
+        JSON.stringify(pastRejectedProposals.slice(0, 20)),
+        pastRejectedProposals.slice(0, 20),
+        'past_rejected_proposals'
+      );
+      if (!pRej.dbOk) allDbSynced = false;
     }
 
     const jEntry = dailyJournal.find((j) => j.cycleId === targetCycle.id);
@@ -3202,28 +3296,39 @@ async function rejectAutonomousProposalShared(
       jEntry.notes = reason;
     }
 
-    await setSetting('autonomous_daily_cycle', JSON.stringify(targetCycle)).catch(() => {});
-    await setSetting('autonomous_cycles_history', JSON.stringify(autonomousCyclesHistory)).catch(() => {});
-    await setSetting('autonomous_daily_journal', JSON.stringify(dailyJournal)).catch(() => {});
+    const [pC, pH, pJ] = await Promise.all([
+      persistSettingWithLocalFallback('autonomous_daily_cycle', JSON.stringify(targetCycle), targetCycle, 'autonomous_daily_cycle'),
+      persistSettingWithLocalFallback('autonomous_cycles_history', JSON.stringify(autonomousCyclesHistory), autonomousCyclesHistory, 'autonomous_cycles_history'),
+      persistSettingWithLocalFallback('autonomous_daily_journal', JSON.stringify(dailyJournal), dailyJournal, 'autonomous_daily_journal'),
+    ]);
+    if (!pC.dbOk || !pH.dbOk || !pJ.dbOk) {
+      allDbSynced = false;
+      targetCycle.dbPersistenceWarning = 'Baza de date nu a confirmat salvarea respingerii; păstrat în backup local sanitarizat cu reîncercare.';
+    }
   }
 
-  const msg = `👎 Propunerea a fost respinsă de Alexandru (${reason}). Nicio modificare nu a fost aplicată.`;
+  const dbNote = allDbSynced ? '' : ' (⚠️ DB indisponibilă — salvat în copie locală sanitarizată + cache cu reîncercare)';
+  const msg = `👎 Propunerea a fost respinsă de Alexandru (${reason}). Nicio modificare nu a fost aplicată.${dbNote}`;
   addWaLog(msg);
-  return { ok: true, message: msg, cycle: targetCycle };
+  return { ok: true, message: msg, cycle: targetCycle, dbSynced: allDbSynced };
 }
 
 async function rollbackAutonomousProposalShared(
   reason: string,
   cycleId?: string
-): Promise<{ ok: boolean; message: string; cycle: AutonomousDailyCycle | null; level: number }> {
+): Promise<{ ok: boolean; message: string; cycle: AutonomousDailyCycle | null; level: number; dbSynced?: boolean }> {
   const targetCycle =
     (cycleId && autonomousCyclesHistory.find((c) => c.id === cycleId)) || latestAutonomousCycle;
 
   const nowIso = new Date().toISOString();
   autonomousLastRollbackAt = nowIso;
   consecutiveGoodDays = 0;
-  await setSetting('autonomous_last_rollback_at', nowIso).catch(() => {});
-  await setSetting('autonomous_consecutive_good_days', '0').catch(() => {});
+  let allDbSynced = true;
+  const [pRbAt, pStreak] = await Promise.all([
+    persistSettingWithLocalFallback('autonomous_last_rollback_at', nowIso, nowIso, 'autonomous_last_rollback_at'),
+    persistSettingWithLocalFallback('autonomous_consecutive_good_days', '0', 0, 'autonomous_consecutive_good_days'),
+  ]);
+  if (!pRbAt.dbOk || !pStreak.dbOk) allDbSynced = false;
 
   if (targetCycle) {
     const persistedBackups = autonomousCycleFileBackups[targetCycle.id];
@@ -3243,24 +3348,39 @@ async function rollbackAutonomousProposalShared(
       jEntry.consecutiveGoodDays = 0;
       jEntry.notes = reason;
     }
-    await setSetting('autonomous_daily_journal', JSON.stringify(dailyJournal)).catch(() => {});
+    const pJ = await persistSettingWithLocalFallback('autonomous_daily_journal', JSON.stringify(dailyJournal), dailyJournal, 'autonomous_daily_journal');
+    if (!pJ.dbOk) allDbSynced = false;
   }
   if (autonomousCurrentLevel > 1) {
     autonomousCurrentLevel -= 1;
-    await setSetting('autonomous_code_level', String(autonomousCurrentLevel));
+    const pLvl = await persistSettingWithLocalFallback('autonomous_code_level', String(autonomousCurrentLevel), autonomousCurrentLevel, 'autonomous_code_level');
+    if (!pLvl.dbOk) allDbSynced = false;
   }
   if (targetCycle) {
-    await setSetting('autonomous_daily_cycle', JSON.stringify(targetCycle));
-    await setSetting('autonomous_cycles_history', JSON.stringify(autonomousCyclesHistory));
+    const [pC, pH] = await Promise.all([
+      persistSettingWithLocalFallback('autonomous_daily_cycle', JSON.stringify(targetCycle), targetCycle, 'autonomous_daily_cycle'),
+      persistSettingWithLocalFallback('autonomous_cycles_history', JSON.stringify(autonomousCyclesHistory), autonomousCyclesHistory, 'autonomous_cycles_history'),
+    ]);
+    if (!pC.dbOk || !pH.dbOk) allDbSynced = false;
     if (targetCycle.teamProposal?.taskSummary && !pastRejectedProposals.includes(targetCycle.teamProposal.taskSummary)) {
       pastRejectedProposals.unshift(targetCycle.teamProposal.taskSummary);
-      setSetting('past_rejected_proposals', JSON.stringify(pastRejectedProposals.slice(0, 20))).catch(() => {});
+      const pRej = await persistSettingWithLocalFallback(
+        'past_rejected_proposals',
+        JSON.stringify(pastRejectedProposals.slice(0, 20)),
+        pastRejectedProposals.slice(0, 20),
+        'past_rejected_proposals'
+      );
+      if (!pRej.dbOk) allDbSynced = false;
+    }
+    if (!allDbSynced) {
+      targetCycle.dbPersistenceWarning = 'Baza de date nu a confirmat salvarea rollback-ului; păstrat în backup local sanitarizat cu reîncercare.';
     }
   }
-  const msg = `⚠️ Rollback efectuat: ${reason}. Contorul de zile bune a fost resetat la 0 și nivelul autonom este Nivel ${autonomousCurrentLevel}.`;
+  const dbNote = allDbSynced ? '' : ' (⚠️ DB indisponibilă — rollback salvat în copie locală sanitarizată + cache cu reîncercare)';
+  const msg = `⚠️ Rollback efectuat: ${reason}. Contorul de zile bune a fost resetat la 0 și nivelul autonom este Nivel ${autonomousCurrentLevel}.${dbNote}`;
   addWaLog(msg);
   telegramManager.sendRollbackNotice(reason, autonomousCurrentLevel).catch(() => {});
-  return { ok: true, message: msg, cycle: targetCycle, level: autonomousCurrentLevel };
+  return { ok: true, message: msg, cycle: targetCycle, level: autonomousCurrentLevel, dbSynced: allDbSynced };
 }
 
 async function buildTeamHierarchyLadderData() {
@@ -3431,8 +3551,10 @@ async function checkForNewGithubCommitAndAlert(): Promise<GithubCommitCheckResul
       detectedAt: new Date().toISOString(),
       status: 'pending',
     };
-    await setSetting('last_announced_github_sha', lastAnnouncedGithubSha).catch(() => {});
-    await setSetting('pending_github_update', JSON.stringify(pendingGithubUpdate)).catch(() => {});
+    await Promise.all([
+      persistSettingWithLocalFallback('last_announced_github_sha', lastAnnouncedGithubSha, lastAnnouncedGithubSha, 'last_announced_github_sha'),
+      persistSettingWithLocalFallback('pending_github_update', JSON.stringify(pendingGithubUpdate), pendingGithubUpdate, 'pending_github_update'),
+    ]);
 
     await telegramManager
       .sendGithubCommitNotification({
@@ -3460,7 +3582,7 @@ async function applyGithubUpdateWithVerification(targetSha?: string): Promise<{
       '⚠️ Workspace-ul nu este un repository Git local (.git lipsește). Nu pot rula git pull automat — folosește /scrie sau actualizare manuală.';
     if (pendingGithubUpdate) {
       pendingGithubUpdate.lastError = msg;
-      await setSetting('pending_github_update', JSON.stringify(pendingGithubUpdate)).catch(() => {});
+      await persistSettingWithLocalFallback('pending_github_update', JSON.stringify(pendingGithubUpdate), pendingGithubUpdate, 'pending_github_update');
     }
     return { ok: false, message: msg };
   }
@@ -3492,7 +3614,7 @@ async function applyGithubUpdateWithVerification(targetSha?: string): Promise<{
     if (pendingGithubUpdate) {
       pendingGithubUpdate.status = 'rolled_back';
       pendingGithubUpdate.lastError = `Rollback după eșec la [${failedNames}]`;
-      await setSetting('pending_github_update', JSON.stringify(pendingGithubUpdate)).catch(() => {});
+      await persistSettingWithLocalFallback('pending_github_update', JSON.stringify(pendingGithubUpdate), pendingGithubUpdate, 'pending_github_update');
     }
     return {
       ok: false,
@@ -3501,18 +3623,21 @@ async function applyGithubUpdateWithVerification(targetSha?: string): Promise<{
     };
   }
 
+  let dbSynced = true;
   if (shaToApply) {
     lastKnownGithubSha = shaToApply;
-    await setSetting('last_known_github_sha', lastKnownGithubSha).catch(() => {});
+    const pSha = await persistSettingWithLocalFallback('last_known_github_sha', lastKnownGithubSha, lastKnownGithubSha, 'last_known_github_sha');
+    if (!pSha.dbOk) dbSynced = false;
   }
   if (pendingGithubUpdate) {
     pendingGithubUpdate.status = 'applied';
     pendingGithubUpdate.lastError = undefined;
-    await setSetting('pending_github_update', JSON.stringify(pendingGithubUpdate)).catch(() => {});
+    const pPend = await persistSettingWithLocalFallback('pending_github_update', JSON.stringify(pendingGithubUpdate), pendingGithubUpdate, 'pending_github_update');
+    if (!pPend.dbOk) dbSynced = false;
   }
   return {
     ok: true,
-    message: `✅ Actualizarea GitHub (${(shaToApply || 'HEAD').slice(0, 7)}) a fost aplicată și verificată complet (${verification.results.map((r) => r.check).join(', ')}).`,
+    message: `✅ Actualizarea GitHub (${(shaToApply || 'HEAD').slice(0, 7)}) a fost aplicată și verificată complet (${verification.results.map((r) => r.check).join(', ')}).${dbSynced ? '' : ' (⚠️ DB indisponibilă — stare salvată local cu reîncercare)'}`,
   };
 }
 
@@ -3570,7 +3695,7 @@ async function runMorningBriefingIfDue() {
 
     if (ok) {
       lastMorningBriefingDate = dateStr;
-      await setSetting('last_morning_briefing_date', dateStr).catch(() => {});
+      await persistSettingWithLocalFallback('last_morning_briefing_date', dateStr, dateStr, 'last_morning_briefing_date');
       addWaLog(`☀️ Briefing-ul de dimineață (07:00 București) a fost trimis pe Telegram.`);
     }
   } catch {}
@@ -3587,7 +3712,12 @@ setInterval(async () => {
     if (bucharestHour === 8 && lastAutonomousRunDate !== dateStr) {
       lastAutonomousRunDate = dateStr;
       autonomousBudgetUsedToday = 0;
-      await setSetting('autonomous_daily_budget', JSON.stringify({ dateKey: dateStr, used: 0 })).catch(() => {});
+      await persistSettingWithLocalFallback(
+        'autonomous_daily_budget',
+        JSON.stringify({ dateKey: dateStr, used: 0 }),
+        { dateKey: dateStr, used: 0 },
+        'autonomous_daily_budget'
+      );
       addWaLog('⏰ Ora 08:00 (București) - Backup automat zilnic (cu jurnal, memorii și mementouri) și ciclu autonom...');
       const snap = await createBackupSnapshotObject().catch(() => null);
       if (snap) {
@@ -3631,7 +3761,7 @@ setInterval(async () => {
       }
     }
     if (changed) {
-      await setSetting('system_reminders', JSON.stringify(systemReminders)).catch(() => {});
+      await persistSettingWithLocalFallback('system_reminders', JSON.stringify(systemReminders), systemReminders, 'system_reminders');
     }
   } catch {}
 }, 15_000);
@@ -3649,7 +3779,7 @@ setInterval(async () => {
           await waState.sock.sendMessage(msg.targetJid, { text: msg.text });
           msg.sent = true;
           msg.sentAt = new Date().toISOString();
-          setSetting('scheduled_messages', JSON.stringify(scheduledMessages)).catch(() => {});
+          await persistSettingWithLocalFallback('scheduled_messages', JSON.stringify(scheduledMessages), scheduledMessages, 'scheduled_messages');
           addWaLog(`📅 Mesaj programat expediat către ${msg.targetPhone || msg.targetJid}: "${msg.text.slice(0, 35)}..."`);
           addDetailedWaLog({
             timestamp: new Date().toISOString(),
@@ -3757,13 +3887,23 @@ async function startServer() {
 
   app.post('/api/github/reject-update', requireAdmin, async (_req, res) => {
     try {
+      let dbSynced = true;
       if (pendingGithubUpdate) {
         pendingGithubUpdate.status = 'rejected';
-        await setSetting('pending_github_update', JSON.stringify(pendingGithubUpdate)).catch(() => {});
+        const p = await persistSettingWithLocalFallback(
+          'pending_github_update',
+          JSON.stringify(pendingGithubUpdate),
+          pendingGithubUpdate,
+          'pending_github_update'
+        );
+        dbSynced = p.dbOk;
       }
       res.json({
         success: true,
-        message: 'Actualizarea GitHub a fost respinsă. Codul local rămâne nemodificat.',
+        dbSynced,
+        message: dbSynced
+          ? 'Actualizarea GitHub a fost respinsă. Codul local rămâne nemodificat.'
+          : 'Actualizarea GitHub a fost respinsă și păstrată local cu reîncercare (DB indisponibilă).',
         pendingGithubUpdate,
       });
     } catch (e: any) {
@@ -3822,9 +3962,19 @@ async function startServer() {
         }
       }
       autonomousCurrentLevel = nextLevel;
-      await setSetting('autonomous_code_level', String(nextLevel));
-      addWaLog(`Nivelul de cod autonom a fost setat la Nivelul ${nextLevel}.`);
-      res.json({ success: true, level: autonomousCurrentLevel });
+      const pLvl = await persistSettingWithLocalFallback(
+        'autonomous_code_level',
+        String(nextLevel),
+        nextLevel,
+        'autonomous_code_level'
+      );
+      addWaLog(`Nivelul de cod autonom a fost setat la Nivelul ${nextLevel}${pLvl.dbOk ? '' : ' (salvat local — DB indisponibilă)'}.`);
+      res.json({
+        success: true,
+        level: autonomousCurrentLevel,
+        dbSynced: pLvl.dbOk,
+        warning: pLvl.dbOk ? null : 'Baza de date nu a confirmat salvarea; păstrat în copie locală sanitarizată cu reîncercare.',
+      });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message || 'Eroare la setarea nivelului.' });
     }
@@ -3909,8 +4059,13 @@ async function startServer() {
       };
       systemReminders.unshift(item);
       if (systemReminders.length > 200) systemReminders.pop();
-      await setSetting('system_reminders', JSON.stringify(systemReminders)).catch(() => {});
-      res.json({ success: true, reminder: item });
+      const pRem = await persistSettingWithLocalFallback('system_reminders', JSON.stringify(systemReminders), systemReminders, 'system_reminders');
+      res.json({
+        success: true,
+        reminder: item,
+        dbSynced: pRem.dbOk,
+        warning: pRem.dbOk ? null : 'Salvat în backup local sanitarizat + cache cu reîncercare (DB indisponibilă).',
+      });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message });
     }
@@ -3921,8 +4076,8 @@ async function startServer() {
       const rem = systemReminders.find((r) => r.id === req.params.id);
       if (!rem) return res.status(404).json({ success: false, error: 'Memento inexistent.' });
       rem.cancelled = true;
-      await setSetting('system_reminders', JSON.stringify(systemReminders)).catch(() => {});
-      res.json({ success: true, reminder: rem });
+      const pRem = await persistSettingWithLocalFallback('system_reminders', JSON.stringify(systemReminders), systemReminders, 'system_reminders');
+      res.json({ success: true, reminder: rem, dbSynced: pRem.dbOk });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message });
     }
@@ -4386,9 +4541,9 @@ async function startServer() {
       };
 
       scheduledMessages.unshift(newMsg);
-      await setSetting('scheduled_messages', JSON.stringify(scheduledMessages));
-      addWaLog(`📅 Mesaj programat pentru ${schedDate.toLocaleTimeString('ro-RO')} către ${cleanPhone || targetJid}.`);
-      res.json({ success: true, message: newMsg });
+      const pSched = await persistSettingWithLocalFallback('scheduled_messages', JSON.stringify(scheduledMessages), scheduledMessages, 'scheduled_messages');
+      addWaLog(`📅 Mesaj programat pentru ${schedDate.toLocaleTimeString('ro-RO')} către ${cleanPhone || targetJid}${pSched.dbOk ? '' : ' (local backup — DB indisponibilă)'}.`);
+      res.json({ success: true, message: newMsg, dbSynced: pSched.dbOk });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message });
     }
@@ -4402,9 +4557,9 @@ async function startServer() {
         return res.status(404).json({ success: false, error: 'Mesajul programat nu a fost găsit.' });
       }
       msg.cancelled = true;
-      await setSetting('scheduled_messages', JSON.stringify(scheduledMessages));
+      const pSched = await persistSettingWithLocalFallback('scheduled_messages', JSON.stringify(scheduledMessages), scheduledMessages, 'scheduled_messages');
       addWaLog(`🚫 Mesajul programat către ${msg.targetPhone || msg.targetJid} a fost anulat.`);
-      res.json({ success: true, cancelled: true });
+      res.json({ success: true, cancelled: true, dbSynced: pSched.dbOk });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message });
     }
@@ -4848,7 +5003,12 @@ Text de tradus:
 
       const prevHistory = await loadProblemSolverHistory();
       problemSolverHistoryCache = [record, ...prevHistory].slice(0, 30);
-      setSetting('problem_solver_history', JSON.stringify(problemSolverHistoryCache)).catch(() => {});
+      await persistSettingWithLocalFallback(
+        'problem_solver_history',
+        JSON.stringify(problemSolverHistoryCache),
+        problemSolverHistoryCache,
+        'problem_solver_history'
+      );
 
       res.json({
         success: true,
@@ -4876,9 +5036,21 @@ Text de tradus:
       const current = await getAiSettings();
       const nextState = req.body?.enabled !== undefined ? Boolean(req.body.enabled) : !(current.autoUpdateEnabled !== false);
       const merged = { ...current, autoUpdateEnabled: nextState };
-      await setSetting('ai_settings', JSON.stringify(merged));
-      addWaLog(nextState ? '🟢 Răspunsurile automate au fost PORNITE.' : '🔴 Răspunsurile automate au fost OPRITE.');
-      res.json({ success: true, botEnabled: nextState, message: nextState ? 'Mesajele automate sunt pornite.' : 'Mesajele automate sunt oprite.' });
+      const dbOk = await setSetting('ai_settings', JSON.stringify(merged));
+      addWaLog(
+        (nextState ? '🟢 Răspunsurile automate au fost PORNITE.' : '🔴 Răspunsurile automate au fost OPRITE.') +
+          (dbOk ? '' : ' (⚠️ DB indisponibilă — reținut în cache pentru reîncercare)')
+      );
+      res.json({
+        success: true,
+        botEnabled: nextState,
+        dbSynced: dbOk,
+        message: dbOk
+          ? nextState
+            ? 'Mesajele automate sunt pornite.'
+            : 'Mesajele automate sunt oprite.'
+          : `${nextState ? 'Mesajele automate sunt pornite' : 'Mesajele automate sunt oprite'} local (DB indisponibilă, se va sincroniza automat).`,
+      });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message || 'Eroare la comutarea stării botului.' });
     }
@@ -5232,6 +5404,8 @@ Text de tradus:
               return live
                 ? {
                     ...cached,
+                    name: live.name,
+                    model: live.model,
                     isDirectKeyConfigured: live.isDirectKeyConfigured,
                     verifiedWorking: live.verifiedWorking,
                     trafficState: live.trafficState,
@@ -5531,14 +5705,14 @@ Text de tradus:
           cloudSqlOk: dbPing.ok,
           zrokRunning: Boolean(zrokSnap?.isRunning),
           vipCount: vips.length,
-          availableGeminiModels: getAllGeminiKeys().length > 0 ? 3 : 0,
+          availableGeminiModels: getAllGeminiKeys().length > 0 ? GEMINI_TEXT_MODELS.length : 0,
         },
       };
 
       const prevHistory = await loadEvolutionHistory();
       evolutionHistoryCache = [record, ...prevHistory].slice(0, 20);
       lastAutoEvolutionAtCache = record.createdAt;
-      setSetting('ai_evolution_history', JSON.stringify(evolutionHistoryCache)).catch(() => {});
+      await persistSettingWithLocalFallback('ai_evolution_history', JSON.stringify(evolutionHistoryCache), evolutionHistoryCache, 'ai_evolution_history');
 
       res.json({
         success: true,
@@ -6449,9 +6623,9 @@ Text de tradus:
           };
           systemReminders.unshift(item);
           if (systemReminders.length > 200) systemReminders.pop();
-          await setSetting('system_reminders', JSON.stringify(systemReminders)).catch(() => {});
+          const pRem = await persistSettingWithLocalFallback('system_reminders', JSON.stringify(systemReminders), systemReminders, 'system_reminders');
           addWaLog(`⏰ Memento Telegram salvat pentru ${parsed.displayBucharest}: ${parsed.taskText}`);
-          return `⏰ Memento salvat pentru ${parsed.displayBucharest} (ora României): "${parsed.taskText}".`;
+          return `⏰ Memento salvat pentru ${parsed.displayBucharest} (ora României): "${parsed.taskText}".${pRem.dbOk ? '' : ' (⚠️ DB offline — păstrat local cu reîncercare)'}`;
         },
         onStopCommand: async () => {
           const current = await getAiSettings().catch(() => DEFAULT_AI_SETTINGS);
@@ -6533,7 +6707,12 @@ Text de tradus:
           };
           telegramCodeBackupsHistory.unshift(backupRecord);
           if (telegramCodeBackupsHistory.length > 15) telegramCodeBackupsHistory.pop();
-          await setSetting('telegram_code_backups_history', JSON.stringify(telegramCodeBackupsHistory)).catch(() => {});
+          const pBak = await persistSettingWithLocalFallback(
+            'telegram_code_backups_history',
+            JSON.stringify(telegramCodeBackupsHistory),
+            telegramCodeBackupsHistory,
+            'telegram_code_backups_history'
+          );
 
           try {
             await fs.promises.mkdir(path.dirname(safety.absPath), { recursive: true });
@@ -6553,7 +6732,7 @@ Text de tradus:
             addWaLog(`💻 [Telegram Rewrite] Fișierul ${staged.filePath} rescris cu confirmare și verificat (tsc + npm test: OK).`);
             return {
               ok: true,
-              message: `✅ Fișierul \`${staged.filePath}\` a fost scris cu succes!\n🔍 Verificări rulate și trecute: \`tsc --noEmit\` + \`npm test\` (0 erori).\nℹ️ Backup salvat persistent — poți folosi /rollback oricând.`,
+              message: `✅ Fișierul \`${staged.filePath}\` a fost scris cu succes!\n🔍 Verificări rulate și trecute: \`tsc --noEmit\` + \`npm test\` (0 erori).\nℹ️ Backup salvat persistent — poți folosi /rollback oricând.${pBak.dbOk ? '' : '\n⚠️ Baza de date nu a confirmat backup-ul; păstrat în backup local sanitarizat cu reîncercare.'}`,
             };
           } catch (err: any) {
             restoreConfinedFileBackup(__dirname, backupRes.backups);
@@ -6582,11 +6761,16 @@ Text de tradus:
             return { ok: false, message: 'ℹ️ Nu există niciun backup salvat din Telegram în istoric.' };
           }
           restoreConfinedFileBackup(__dirname, latest.backups);
-          await setSetting('telegram_code_backups_history', JSON.stringify(telegramCodeBackupsHistory)).catch(() => {});
+          const pBak = await persistSettingWithLocalFallback(
+            'telegram_code_backups_history',
+            JSON.stringify(telegramCodeBackupsHistory),
+            telegramCodeBackupsHistory,
+            'telegram_code_backups_history'
+          );
           addWaLog(`↩️ [Telegram] Rollback efectuat pentru ${latest.filePath} (din backup ${latest.timestamp}).`);
           return {
             ok: true,
-            message: `✅ Rollback efectuat! Fișierul \`${latest.filePath}\` a fost restaurat la versiunea din ${new Date(latest.timestamp).toLocaleString('ro-RO', { timeZone: 'Europe/Bucharest' })}.`,
+            message: `✅ Rollback efectuat! Fișierul \`${latest.filePath}\` a fost restaurat la versiunea din ${new Date(latest.timestamp).toLocaleString('ro-RO', { timeZone: 'Europe/Bucharest' })}.${pBak.dbOk ? '' : ' (⚠️ DB indisponibilă — stare backup salvată local cu reîncercare)'}`,
           };
         },
         onStatusCommand: async () => {
@@ -6595,22 +6779,36 @@ Text de tradus:
             getAiSettings().catch(() => DEFAULT_AI_SETTINGS),
           ]);
           const liveProviders = getWorldAiProvidersStatus();
+          const ghDiags = getGithubModelsDiagnostics().slice(-3);
+          const gemDiags = getGeminiDiagnostics().slice(-3);
+          const latestGem = gemDiags[gemDiags.length - 1];
           const configuredAiLines = liveProviders
             .filter((p) => p.id !== 'swarm' && p.isDirectKeyConfigured)
             .map((p) => {
               const icon = p.trafficState === 'green' ? '🟢' : p.trafficState === 'yellow' ? '🟡' : '⚪';
-              const errStr = p.errorCode ? ` · ${p.errorCode}` : p.verifiedWorking ? ' · OK' : ' · netestat';
-              const timeStr = p.lastVerifiedAt
-                ? ` (${new Date(p.lastVerifiedAt).toLocaleTimeString('ro-RO', { timeZone: 'Europe/Bucharest', hour12: false })})`
+              const modelSuffix =
+                p.id === 'gemini' && latestGem
+                  ? ` [${latestGem.model} · ${latestGem.statusCode}]`
+                  : p.id === 'gemini'
+                  ? ` [${GEMINI_TEXT_MODELS.join(' / ')}]`
+                  : '';
+              const errStr = p.errorCode
+                ? ` · ${p.errorCode}`
+                : p.verifiedWorking
+                ? ' · OK'
+                : p.lastTestPassed === false
+                ? ' · eșuat'
+                : ' · netestat';
+              const diagTime = p.id === 'gemini' && !p.lastVerifiedAt && latestGem?.testedAt ? latestGem.testedAt : p.lastVerifiedAt;
+              const timeStr = diagTime
+                ? ` (${new Date(diagTime).toLocaleTimeString('ro-RO', { timeZone: 'Europe/Bucharest', hour12: false })})`
                 : '';
-              return `  ${icon} ${p.name}${errStr}${timeStr}`;
+              return `  ${icon} ${p.name}${modelSuffix}${errStr}${timeStr}`;
             });
-          const ghDiags = getGithubModelsDiagnostics().slice(-3);
           const ghDiagStr =
             ghDiags.length > 0
               ? `\n🐙 GitHub diag: ${ghDiags.map((d) => `${d.tokenLabel}/${d.model}:${d.statusCode}`).join(', ')}`
               : '';
-          const gemDiags = getGeminiDiagnostics().slice(-3);
           const gemDiagStr =
             gemDiags.length > 0
               ? `\n✨ Gemini diag: ${gemDiags.map((d) => `${d.keyLabel}/${d.model}:${d.statusCode}`).join(', ')}`
@@ -6691,11 +6889,16 @@ Text de tradus:
           return await applyGithubUpdateWithVerification(sha);
         },
         onRejectGithubUpdate: async ({ sha }) => {
+          let dbSynced = true;
           if (pendingGithubUpdate) {
             pendingGithubUpdate.status = 'rejected';
-            await setSetting('pending_github_update', JSON.stringify(pendingGithubUpdate)).catch(() => {});
+            const p = await persistSettingWithLocalFallback('pending_github_update', JSON.stringify(pendingGithubUpdate), pendingGithubUpdate, 'pending_github_update');
+            dbSynced = p.dbOk;
           }
-          return { ok: true, message: `👎 Actualizarea GitHub (${sha.slice(0, 7)}) a fost respinsă. Codul local a rămas neschimbat.` };
+          return {
+            ok: true,
+            message: `👎 Actualizarea GitHub (${sha.slice(0, 7)}) a fost respinsă. Codul local a rămas neschimbat.${dbSynced ? '' : ' (⚠️ DB indisponibilă — stare salvată local cu reîncercare)'}`,
+          };
         },
       })
       .catch(() => {});

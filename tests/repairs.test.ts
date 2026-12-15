@@ -1599,3 +1599,72 @@ test('Sanitized local fallback backup writes safely inside project and strips al
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('Pollinations GET reserve uses catalog model (openai-fast), never openai, and preserves HTTP 400', async () => {
+  const origFetch = globalThis.fetch;
+  resetAllProviderCooldownsForTest();
+  const getUrls: string[] = [];
+
+  try {
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = String(input);
+      if (url.endsWith('/models')) {
+        return new Response(JSON.stringify([{ name: 'openai-fast' }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('text.pollinations.ai/openai') && init?.method === 'POST') {
+        return new Response('Invalid model or alias', { status: 400 });
+      }
+      if (url.includes('text.pollinations.ai/') && (!init?.method || init?.method === 'GET')) {
+        getUrls.push(url);
+        return new Response('Invalid model or alias', { status: 400 });
+      }
+      return new Response('Unexpected', { status: 500 });
+    }) as any;
+
+    const out = await callOpenSourcePollinationsDetailed('Test rezerva GET');
+    assert.equal(out.text, null);
+    assert.equal(out.status, 400);
+    assert.equal(getUrls.length, 1);
+    assert.ok(getUrls[0].includes('model=openai-fast'));
+    assert.equal(getUrls[0].includes('model=openai&') || getUrls[0].endsWith('model=openai'), false);
+
+    const openSrc = getWorldAiProvidersStatus().find((p) => p.id === 'opensource');
+    assert.ok(openSrc);
+    assert.equal(openSrc.errorCode, 'HTTP 400');
+    assert.equal(openSrc.lastTestPassed, false);
+    assert.equal(openSrc.trafficState, 'yellow');
+    assert.ok(openSrc.lastVerifiedAt);
+  } finally {
+    globalThis.fetch = origFetch;
+    resetAllProviderCooldownsForTest();
+  }
+});
+
+test('GEMINI_TEXT_MODELS count matches actual active models and server.ts does not hardcode 3', () => {
+  assert.equal(GEMINI_TEXT_MODELS.length, 2);
+  assert.deepEqual([...GEMINI_TEXT_MODELS], ['gemini-3.5-flash-lite', 'gemini-3.8-flash']);
+  const serverCode = fs.readFileSync(path.join(process.cwd(), 'server.ts'), 'utf8');
+  assert.equal(/availableGeminiModels:\s*getAllGeminiKeys\(\)\.length\s*>\s*0\s*\?\s*3\s*:\s*0/.test(serverCode), false);
+  assert.ok(serverCode.includes('GEMINI_TEXT_MODELS.length'));
+});
+
+test('Provider failure drops verifiedWorking immediately (no green after failure)', () => {
+  resetAllProviderCooldownsForTest();
+  markProviderTestResult('openrouter', true);
+  assert.equal(getVerifiedWorkingProviders().includes('openrouter'), true);
+
+  markProviderTestResult('openrouter', false, 'HTTP 429', 'HTTP 429');
+  assert.equal(getVerifiedWorkingProviders().includes('openrouter'), false);
+  const st = getWorldAiProvidersStatus().find((p) => p.id === 'openrouter');
+  assert.ok(st);
+  assert.equal(st.verifiedWorking, false);
+  assert.equal(st.lastTestPassed, false);
+  assert.equal(st.errorCode, 'HTTP 429');
+  if (st.isDirectKeyConfigured) {
+    assert.equal(st.trafficState, 'yellow');
+  }
+});
+

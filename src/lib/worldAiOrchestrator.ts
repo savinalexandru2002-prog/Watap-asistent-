@@ -431,7 +431,7 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       id: 'opensource',
       name: 'Pollinations Text (Fără cheie)',
       organization: 'Pollinations Open Endpoint',
-      model: 'text.pollinations.ai/openai',
+      model: 'text.pollinations.ai (catalog / openai-fast)',
       specialty: 'Redundanță text open-weight fără cheie API necesară',
       secretEnvVar: null,
       isDirectKeyConfigured: true,
@@ -695,8 +695,9 @@ export async function callPollinationsDirectDetailed(
   if (primaryOut.error) lastError = primaryOut.error;
 
   // If alias 'openai' returned HTTP 400 (model invalid), try valid models from Pollinations public catalog
+  let catalogModels: string[] = [];
   if (primaryOut.status === 400) {
-    const catalogModels = await discoverValidPollinationsModels();
+    catalogModels = await discoverValidPollinationsModels();
     for (const altModel of catalogModels) {
       const altOut = await tryOpenAiPost(altModel);
       if (altOut.text) {
@@ -711,33 +712,50 @@ export async function callPollinationsDirectDetailed(
     }
   }
 
-  // 2. Last reserve GET endpoint
-  try {
-    const encoded = encodeURIComponent(fullPrompt);
-    const getRes = await fetch(`https://text.pollinations.ai/${encoded}?model=openai`, {
-      method: 'GET',
-      signal: AbortSignal.timeout(8000),
-    });
-    if (getRes.ok) {
-      const rawText = await getRes.text();
-      if (rawText && rawText.trim() && !rawText.includes('402') && !rawText.includes('400')) {
-        return { text: rawText.trim(), status: getRes.status };
+  // 2. Last reserve GET endpoint — use catalog model(s), NEVER hardcoded 'openai'
+  const getModelsToTry =
+    catalogModels.length > 0
+      ? catalogModels
+      : (await discoverValidPollinationsModels().catch(() => []));
+  const effectiveGetModels = getModelsToTry.length > 0 ? getModelsToTry : ['openai-fast'];
+  const encoded = encodeURIComponent(fullPrompt);
+
+  for (const getModel of effectiveGetModels) {
+    try {
+      const getRes = await fetch(
+        `https://text.pollinations.ai/${encoded}?model=${encodeURIComponent(getModel)}`,
+        {
+          method: 'GET',
+          signal: AbortSignal.timeout(8000),
+        }
+      );
+      if (getRes.ok) {
+        const rawText = await getRes.text();
+        if (
+          rawText &&
+          rawText.trim() &&
+          !rawText.includes('Invalid model or alias') &&
+          !rawText.includes('"status":400') &&
+          !rawText.includes('402')
+        ) {
+          return { text: rawText.trim(), status: getRes.status };
+        }
+      } else {
+        if (lastStatus === undefined) {
+          lastStatus = getRes.status;
+        }
+        if (!lastError) {
+          lastError = `HTTP ${getRes.status} (${getModel})`;
+        } else if (getRes.status && !lastError.includes(String(getRes.status))) {
+          lastError = `${lastError} / GET(${getModel}) HTTP ${getRes.status}`;
+        }
       }
-    } else {
-      if (lastStatus === undefined) {
-        lastStatus = getRes.status;
-      }
+    } catch (err: any) {
       if (!lastError) {
-        lastError = `HTTP ${getRes.status}`;
-      } else if (getRes.status && !lastError.includes(String(getRes.status))) {
-        lastError = `${lastError} / GET HTTP ${getRes.status}`;
+        const msg = String(err?.message || err);
+        const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError' || msg.toLowerCase().includes('timeout');
+        lastError = isTimeout ? 'timeout' : sanitizeProviderError(msg);
       }
-    }
-  } catch (err: any) {
-    if (!lastError) {
-      const msg = String(err?.message || err);
-      const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError' || msg.toLowerCase().includes('timeout');
-      lastError = isTimeout ? 'timeout' : sanitizeProviderError(msg);
     }
   }
 
@@ -942,6 +960,7 @@ export async function callGeminiSafe(
   const keys = getAllGeminiKeys();
   const allInCooldown = keys.length > 0 && keys.every((k) => isGeminiKeyInCooldown(k));
   if (allInCooldown) {
+    markProviderTestResult('gemini', false, 'Toate cheile Gemini sunt în cooldown temporar (HTTP 429)', 'HTTP 429');
     const ghRes = await callGitHubModelsApi(prompt, systemInstruction);
     if (ghRes) {
       markProviderTestResult('github', true);
