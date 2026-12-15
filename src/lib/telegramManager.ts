@@ -10,7 +10,7 @@ export interface TelegramLogEntry {
   username?: string;
   isOwner: boolean;
   direction: 'in' | 'out' | 'alert' | 'callback';
-  action: 'chat_reply' | 'command' | 'command_denied' | 'alert' | 'approval' | 'rollback' | 'error';
+  action: 'chat_reply' | 'command' | 'command_denied' | 'alert' | 'approval' | 'rollback' | 'error' | 'code_rewrite';
   incomingText: string;
   replyText?: string;
   modelUsed?: string;
@@ -52,6 +52,14 @@ export interface TelegramHooks {
   onTeamCommand: () => Promise<string>;
   onVerdictCommand: () => Promise<string>;
   onSummaryCommand: () => Promise<string>;
+  onRewriteCode?: (params: {
+    rawText: string;
+    filePath: string;
+    codeContent: string;
+    senderName: string;
+    chatId: string;
+  }) => Promise<{ ok: boolean; message: string }>;
+  onRollbackCode?: (params: { senderName: string; chatId: string }) => Promise<{ ok: boolean; message: string }>;
   onApproveCycle: (cycleId: string) => Promise<{ ok: boolean; message: string; rolledBack?: boolean }>;
   onRejectCycle: (cycleId: string) => Promise<{ ok: boolean; message: string }>;
 }
@@ -65,7 +73,48 @@ const TELEGRAM_COMMANDS_LIST = [
   { command: '/verdict', description: 'Ultimul verdict Remy și justificarea', ownerOnly: true },
   { command: '/rezumat', description: 'Rezumatul zilnic complet în română', ownerOnly: true },
   { command: '/memento', description: 'Creează un memento (ex: /memento mâine la 9 să sun...)', ownerOnly: true },
+  { command: '/scrie', description: 'Rescrie un fișier de cod: /scrie cale\\n[cod]', ownerOnly: true },
+  { command: '/rescrie', description: 'Rescrie un fișier de cod (sinonim)', ownerOnly: true },
+  { command: '/rollback', description: 'Restaurează versiunea anterioară de cod', ownerOnly: true },
+  { command: '/restaureaza', description: 'Restaurează versiunea anterioară de cod', ownerOnly: true },
 ];
+
+export function parseTelegramCodeRewrite(rawText: string): { filePath: string; codeContent: string } | null {
+  const text = String(rawText || '').trim();
+  if (!text) return null;
+
+  // Pattern 1: /scrie <relPath>\n<code> or /rescrie <relPath>\n<code>
+  const cmdMatch = text.match(/^\/(?:scrie|rescrie)\s+([^\s\r\n]+)(?:[\r\n]+([\s\S]*))?$/i);
+  if (cmdMatch) {
+    const filePath = cmdMatch[1].trim();
+    let body = (cmdMatch[2] || '').trim();
+    const fenceMatch = body.match(/^```(?:[a-zA-Z0-9_-]+)?\r?\n([\s\S]*?)\r?\n?```$/);
+    if (fenceMatch) {
+      body = fenceMatch[1];
+    } else if (body.startsWith('```') && body.endsWith('```')) {
+      body = body.replace(/^```[a-zA-Z0-9_-]*\r?\n?/, '').replace(/\r?\n?```$/, '');
+    }
+    return { filePath, codeContent: body };
+  }
+
+  // Pattern 2: // file: <relPath> or /* file: <relPath> */ or # file: <relPath>
+  const commentMatch = text.match(/^(?:\/\/\s*file:|\/\*\s*file:|#\s*file:)\s*([^\r\n*]+?)(?:\*\/)?[\r\n]+([\s\S]+)$/i);
+  if (commentMatch) {
+    const filePath = commentMatch[1].trim();
+    let body = commentMatch[2].trim();
+    const fenceMatch = body.match(/^```(?:[a-zA-Z0-9_-]+)?\r?\n([\s\S]*?)\r?\n?```$/);
+    if (fenceMatch) body = fenceMatch[1];
+    return { filePath, codeContent: body };
+  }
+
+  // Pattern 3: File: <relPath>\n```...```
+  const labeledMatch = text.match(/^(?:File|Fisier|Fișier|Cale):\s*([^\r\n]+)[\r\n]+```(?:[a-zA-Z0-9_-]+)?\r?\n([\s\S]*?)\r?\n?```$/i);
+  if (labeledMatch) {
+    return { filePath: labeledMatch[1].trim(), codeContent: labeledMatch[2] };
+  }
+
+  return null;
+}
 
 function sanitizeForLogs(raw: string): string {
   const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
@@ -543,7 +592,20 @@ class TelegramManager {
         return;
       }
 
-      const controlCommands = ['/stop', '/porneste', '/pornește', '/status', '/echipa', '/verdict', '/rezumat', '/memento'];
+      const controlCommands = [
+        '/stop',
+        '/porneste',
+        '/pornește',
+        '/status',
+        '/echipa',
+        '/verdict',
+        '/rezumat',
+        '/memento',
+        '/scrie',
+        '/rescrie',
+        '/rollback',
+        '/restaureaza',
+      ];
       if (controlCommands.includes(normalizedCmd)) {
         if (!isOwner) {
           const deniedMsg = 'Comenzile de control sunt disponibile doar pentru contul proprietarului.';
@@ -576,6 +638,29 @@ class TelegramManager {
             ? await this.hooks.onCreateReminder({ text, senderName, chatId })
             : null;
           reply = remReply || 'Folosește formatul: /memento mâine la 9 să sun la contabil (sau peste 30 minute ...)';
+        } else if (normalizedCmd === '/scrie' || normalizedCmd === '/rescrie') {
+          const parsed = parseTelegramCodeRewrite(text);
+          if (!parsed || !parsed.filePath || !parsed.codeContent) {
+            reply = '📝 Format rescriere cod:\n/scrie cale/fisier.ts\n```ts\n// codul nou\n```\nSau trimite direct codul cu `// file: cale/fisier.ts` pe prima linie.';
+          } else if (this.hooks.onRewriteCode) {
+            const rewriteRes = await this.hooks.onRewriteCode({
+              rawText: text,
+              filePath: parsed.filePath,
+              codeContent: parsed.codeContent,
+              senderName,
+              chatId,
+            });
+            reply = rewriteRes.message;
+          } else {
+            reply = 'Rescrierea de cod nu este configurată în server.';
+          }
+        } else if (normalizedCmd === '/rollback' || normalizedCmd === '/restaureaza') {
+          if (this.hooks.onRollbackCode) {
+            const rbRes = await this.hooks.onRollbackCode({ senderName, chatId });
+            reply = rbRes.message;
+          } else {
+            reply = 'Funcția de rollback nu este disponibilă în server.';
+          }
         }
 
         await this.sendTextMessage(chatId, reply);
@@ -596,7 +681,7 @@ class TelegramManager {
 
       // Unknown slash command
       const unknownMsg = isOwner
-        ? 'Comandă necunoscută. Folosește: /status, /echipa, /verdict, /rezumat, /memento, /stop sau /porneste.'
+        ? 'Comandă necunoscută. Folosește: /status, /echipa, /verdict, /rezumat, /memento, /scrie, /rollback, /stop sau /porneste.'
         : 'Îmi poți scrie direct fără comenzi cu /.';
       await this.sendTextMessage(chatId, unknownMsg);
       this.addLog({
@@ -627,6 +712,31 @@ class TelegramManager {
         incomingText: text,
         replyText: deniedMsg,
         reason: 'Mesaj ignorat fără apel AI: expeditorul nu este proprietarul.',
+      });
+      return;
+    }
+
+    // Direct code paste from owner on Telegram (e.g. // file: src/... or File: src/...)
+    const directCode = parseTelegramCodeRewrite(text);
+    if (directCode && directCode.filePath && directCode.codeContent && this.hooks.onRewriteCode) {
+      const rewriteRes = await this.hooks.onRewriteCode({
+        rawText: text,
+        filePath: directCode.filePath,
+        codeContent: directCode.codeContent,
+        senderName,
+        chatId,
+      });
+      await this.sendTextMessage(chatId, rewriteRes.message);
+      this.addLog({
+        timestamp: new Date().toISOString(),
+        chatId: maskChatId(chatId) || 'owner',
+        senderName,
+        username,
+        isOwner,
+        direction: 'in',
+        action: 'code_rewrite',
+        incomingText: text,
+        replyText: rewriteRes.message,
       });
       return;
     }

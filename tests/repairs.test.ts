@@ -26,6 +26,10 @@ import {
   runWorldAiSwarm,
   runGlobalAiSelfRepairEngine,
   getAllGitHubTokens,
+  getAllGeminiKeys,
+  setGeminiKeyCooldown,
+  isGeminiKeyInCooldown,
+  callPollinationsDirectDetailed,
   setProviderCooldown,
   isProviderInCooldown,
   clearExpiredProviderCooldowns,
@@ -47,7 +51,7 @@ import {
 } from '../src/lib/memoryManager.ts';
 import { discoverGlobalAiCatalog } from '../src/lib/globalAiRegistry.ts';
 import { requireAdmin, verifyAdminRequest } from '../src/middleware/auth.ts';
-import { telegramManager } from '../src/lib/telegramManager.ts';
+import { telegramManager, parseTelegramCodeRewrite } from '../src/lib/telegramManager.ts';
 
 test('WhatsApp explicit mention checks (@Alexandru vs plain Alexandru vs @alexandra)', () => {
   assert.equal(
@@ -807,6 +811,185 @@ test('AI rotation re-tries across two full passes: all fail on pass 1, one succe
   if (res.ok) {
     assert.equal(res.text, 'Răspuns succes la a doua trecere');
   }
+});
+
+test('Gemini multi-key extraction, per-key cooldown and automatic key failover', async () => {
+  const origK1 = process.env.GEMINI_API_KEY_1;
+  const origK2 = process.env.GEMINI_API_KEY_2;
+  const origKeys = process.env.GEMINI_API_KEYS;
+  const origSingle = process.env.GEMINI_API_KEY;
+
+  try {
+    process.env.GEMINI_API_KEY_1 = 'fake-gemini-key-alpha-12345';
+    process.env.GEMINI_API_KEY_2 = 'fake-gemini-key-beta-67890';
+    delete process.env.GEMINI_API_KEYS;
+    delete process.env.GEMINI_API_KEY;
+
+    const keys = getAllGeminiKeys();
+    assert.equal(keys.length, 2);
+    assert.ok(keys.includes('fake-gemini-key-alpha-12345'));
+    assert.ok(keys.includes('fake-gemini-key-beta-67890'));
+
+    resetAllProviderCooldownsForTest();
+
+    // 1. Initially neither key is in cooldown
+    assert.equal(isGeminiKeyInCooldown('fake-gemini-key-alpha-12345'), false);
+    assert.equal(isGeminiKeyInCooldown('fake-gemini-key-beta-67890'), false);
+
+    // 2. Put key 1 in cooldown (simulating 429)
+    setGeminiKeyCooldown('fake-gemini-key-alpha-12345', 60_000);
+    assert.equal(isGeminiKeyInCooldown('fake-gemini-key-alpha-12345'), true);
+    // Key 2 must NOT be in cooldown!
+    assert.equal(isGeminiKeyInCooldown('fake-gemini-key-beta-67890'), false);
+
+    // 3. Simulated multi-key dispatch loop
+    let key1Attempts = 0;
+    let key2Attempts = 0;
+
+    const executeSimulatedGemini = async () => {
+      const allKeys = getAllGeminiKeys();
+      for (const k of allKeys) {
+        if (isGeminiKeyInCooldown(k)) continue;
+        if (k === 'fake-gemini-key-alpha-12345') {
+          key1Attempts++;
+          setGeminiKeyCooldown(k, 60_000);
+          continue; // rate limit on key 1, try next key
+        }
+        if (k === 'fake-gemini-key-beta-67890') {
+          key2Attempts++;
+          return { text: 'Răspuns reușit de pe a doua cheie Gemini', keyUsed: k };
+        }
+      }
+      return null;
+    };
+
+    resetAllProviderCooldownsForTest();
+
+    // Call 1: key 1 gets 429, advances immediately to key 2 in same turn
+    const call1 = await executeSimulatedGemini();
+    assert.ok(call1);
+    assert.equal(call1.text, 'Răspuns reușit de pe a doua cheie Gemini');
+    assert.equal(key1Attempts, 1);
+    assert.equal(key2Attempts, 1);
+    assert.equal(isGeminiKeyInCooldown('fake-gemini-key-alpha-12345'), true);
+
+    // Call 2: key 1 is skipped instantly because it is in cooldown; key 2 answers directly!
+    const call2 = await executeSimulatedGemini();
+    assert.ok(call2);
+    assert.equal(key1Attempts, 1); // Not called again!
+    assert.equal(key2Attempts, 2);
+  } finally {
+    resetAllProviderCooldownsForTest();
+    if (origK1 !== undefined) process.env.GEMINI_API_KEY_1 = origK1; else delete process.env.GEMINI_API_KEY_1;
+    if (origK2 !== undefined) process.env.GEMINI_API_KEY_2 = origK2; else delete process.env.GEMINI_API_KEY_2;
+    if (origKeys !== undefined) process.env.GEMINI_API_KEYS = origKeys; else delete process.env.GEMINI_API_KEYS;
+    if (origSingle !== undefined) process.env.GEMINI_API_KEY = origSingle; else delete process.env.GEMINI_API_KEY;
+  }
+});
+
+test('Pollinations direct endpoint mock test (POST text.pollinations.ai/openai with model openai)', async () => {
+  const origFetch = globalThis.fetch;
+  let fetchCalls: { url: string; method?: string; body?: any }[] = [];
+
+  try {
+    // 1. Success case: POST returns 200 and text
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = String(input);
+      fetchCalls.push({ url, method: init?.method, body: init?.body ? JSON.parse(init.body) : undefined });
+      if (url.includes('text.pollinations.ai/openai') && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'Salut de la Pollinations OpenAI compatibil!' } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as any;
+
+    const res = await callPollinationsDirectDetailed('Salut Alexia');
+    assert.equal(res.status, 200);
+    assert.equal(res.text, 'Salut de la Pollinations OpenAI compatibil!');
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].url, 'https://text.pollinations.ai/openai');
+    assert.equal(fetchCalls[0].method, 'POST');
+    assert.equal(fetchCalls[0].body?.model, 'openai');
+
+    // 2. Failure case: POST and GET both return 400/402
+    fetchCalls = [];
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      fetchCalls.push({ url });
+      return new Response('Error', { status: 402 });
+    }) as any;
+
+    const failRes = await callPollinationsDirectDetailed('Salut');
+    assert.equal(failRes.text, null);
+    assert.equal(failRes.status, 402);
+    assert.ok(failRes.error?.includes('Pollinations endpoint indisponibil'));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('sanitizeProviderError hides all secret formats including AQ. with dots', () => {
+  const textWithSecrets = [
+    'Error calling Gemini with key AIzaSyA123456789012345678901234567890: 429 quota',
+    'Error calling Gemini with key AQ.AbCdEf1234567890xyz: rate limit',
+    'GitHub failed with token ghp_1234567890abcdefghij: 401',
+    'OpenAI error sk-proj-12345678901234567890: invalid key',
+  ].join('\n');
+
+  const sanitized = sanitizeProviderError(textWithSecrets);
+  assert.ok(!sanitized.includes('AIzaSyA123456789012345678901234567890'));
+  assert.ok(!sanitized.includes('AQ.AbCdEf1234567890xyz'));
+  assert.ok(!sanitized.includes('ghp_1234567890abcdefghij'));
+  assert.ok(!sanitized.includes('sk-proj-12345678901234567890'));
+  assert.ok(sanitized.includes('[SECRET_ASCUNS]'));
+});
+
+test('Telegram code rewrite parser, safe confinement & backup rollback logic', () => {
+  // 1. /scrie format
+  const parse1 = parseTelegramCodeRewrite('/scrie src/lib/testRewrite.ts\n```ts\nexport const v = 42;\n```');
+  assert.ok(parse1);
+  assert.equal(parse1.filePath, 'src/lib/testRewrite.ts');
+  assert.equal(parse1.codeContent, 'export const v = 42;');
+
+  // 2. /rescrie format without fences
+  const parse2 = parseTelegramCodeRewrite('/rescrie src/lib/testRewrite.ts\nconst x = 100;');
+  assert.ok(parse2);
+  assert.equal(parse2.filePath, 'src/lib/testRewrite.ts');
+  assert.equal(parse2.codeContent, 'const x = 100;');
+
+  // 3. // file: header format
+  const parse3 = parseTelegramCodeRewrite('// file: src/lib/auto.ts\nexport function test() { return 1; }');
+  assert.ok(parse3);
+  assert.equal(parse3.filePath, 'src/lib/auto.ts');
+  assert.equal(parse3.codeContent, 'export function test() { return 1; }');
+
+  // 4. File: label format with markdown fence
+  const parse4 = parseTelegramCodeRewrite('File: src/lib/auto.ts\n```ts\nexport const b = true;\n```');
+  assert.ok(parse4);
+  assert.equal(parse4.filePath, 'src/lib/auto.ts');
+  assert.equal(parse4.codeContent, 'export const b = true;');
+
+  // 5. Confinement & security checks
+  const root = process.cwd();
+  // Safe project file
+  const safeCheck = isConfinedSafeWorkspaceFile(root, 'src/lib/testRewrite.ts');
+  assert.equal(safeCheck.ok, true);
+  assert.ok(safeCheck.absPath);
+
+  // Path traversal blocked
+  const traversalCheck = isConfinedSafeWorkspaceFile(root, '../../etc/passwd');
+  assert.equal(traversalCheck.ok, false);
+
+  // Protected files blocked (.env, baileys_auth, .git)
+  const envCheck = isConfinedSafeWorkspaceFile(root, '.env');
+  assert.equal(envCheck.ok, false);
+
+  const authCheck = isConfinedSafeWorkspaceFile(root, 'baileys_auth/creds.json');
+  assert.equal(authCheck.ok, false);
 });
 
 

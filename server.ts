@@ -31,6 +31,7 @@ import {
   runGlobalAiSelfRepairEngine,
   callGitHubModelsApi,
   getAllGitHubTokens,
+  getAllGeminiKeys,
   getVerifiedWorkingProviders,
   markProviderTestResult,
   clearExpiredProviderCooldowns,
@@ -104,7 +105,8 @@ if (!fs.existsSync(AUTH_DIR)) {
   fs.mkdirSync(AUTH_DIR, { recursive: true });
 }
 
-const apiKey = process.env.GEMINI_API_KEY || '';
+const geminiKeysList = getAllGeminiKeys();
+const apiKey = geminiKeysList[0] || process.env.GEMINI_API_KEY || '';
 const ai = apiKey
   ? new GoogleGenAI({
       apiKey,
@@ -113,6 +115,12 @@ const ai = apiKey
   : null;
 
 const unavailableModelIds = new Set<string>();
+
+let lastTelegramCodeBackup: {
+  filePath: string;
+  backups: Array<{ relPath: string; existed: boolean; content: string | null }>;
+  timestamp: string;
+} | null = null;
 
 const OWNER_PHONE = normalizePhoneClient(process.env.OWNER_PHONE || '');
 
@@ -1075,7 +1083,7 @@ async function initWhatsAppSocket() {
 
         // 3. Voice Note Transcription (doar cu cheie Gemini și doar după trecerea filtrului pre-AI)
         if (hasAudio && !body) {
-          if (!ai || !process.env.GEMINI_API_KEY) {
+          if (!ai || getAllGeminiKeys().length === 0) {
             continue;
           }
           try {
@@ -1135,7 +1143,7 @@ async function initWhatsAppSocket() {
 
         // 4. Image Vision Description (doar cu cheie Gemini și doar după trecerea filtrului pre-AI)
         if (hasImage) {
-          if (ai && process.env.GEMINI_API_KEY) {
+          if (ai && getAllGeminiKeys().length > 0) {
             try {
               addWaLog(`📸 Imagine primită de la ${senderName}. Analizez vizual...`);
               const imageBuffer = await downloadMediaMessage(
@@ -1800,7 +1808,7 @@ async function runHourlyTotalSystemVerificationAndTest(): Promise<SystemVerifica
       aiOk = false;
       testedEngines = [];
       sampleReply = '';
-      if (process.env.GEMINI_API_KEY) markProviderTestResult('gemini', false, 'Apel de verificare eșuat');
+      if (getAllGeminiKeys().length > 0) markProviderTestResult('gemini', false, 'Apel de verificare eșuat');
     }
   }
 
@@ -1942,7 +1950,8 @@ export async function getHonestSystemHealth(): Promise<HonestHealthReport> {
   const dbStatus = dbOk ? `Online (${dbLatency}ms)` : 'Deconectat / Eroare Cloud SQL';
 
   const reallyConfiguredAis: string[] = [];
-  if (process.env.GEMINI_API_KEY) reallyConfiguredAis.push('Google Gemini');
+  const gemKeys = getAllGeminiKeys();
+  if (gemKeys.length > 0) reallyConfiguredAis.push(`Google Gemini${gemKeys.length > 1 ? ` (${gemKeys.length} chei rotite)` : ''}`);
   const ghTokens = getAllGitHubTokens();
   if (ghTokens.length > 0) reallyConfiguredAis.push(`GitHub Models (${ghTokens.length} tokenuri rotite)`);
   if (process.env.GROQ_API_KEY) reallyConfiguredAis.push('Groq (Llama 3.3)');
@@ -3978,7 +3987,7 @@ Text de tradus:
         secretsInjectedDirectly: true,
         requiresUiSecrets: false,
         runtime: {
-          geminiReady: Boolean(process.env.GEMINI_API_KEY),
+          geminiReady: getAllGeminiKeys().length > 0,
           githubModelsReady: getAllGitHubTokens().length > 0,
           openRouterReady: Boolean(process.env.OPENROUTER_API_KEY),
           ollamaReady: Boolean(process.env.OLLAMA_HOST),
@@ -4901,7 +4910,7 @@ Text de tradus:
           cloudSqlOk: dbPing.ok,
           zrokRunning: Boolean(zrokSnap?.isRunning),
           vipCount: vips.length,
-          availableGeminiModels: process.env.GEMINI_API_KEY ? 3 : 0,
+          availableGeminiModels: getAllGeminiKeys().length > 0 ? 3 : 0,
         },
       };
 
@@ -5834,6 +5843,68 @@ Text de tradus:
           await setSetting('ai_settings', JSON.stringify({ ...current, autoUpdateEnabled: true }));
           addWaLog('🟢 Răspunsurile automate Alexia au fost PORNITE din Telegram (/porneste).');
           return '🟢 Răspunsurile automate Alexia au fost PORNITE (aceeași stare în dashboard).';
+        },
+        onRewriteCode: async ({ filePath, codeContent }) => {
+          const pathCheck = isConfinedSafeWorkspaceFile(__dirname, filePath);
+          if (!pathCheck.ok || !pathCheck.absPath) {
+            return {
+              ok: false,
+              message: `❌ Respins: Cale nesigură sau protejată (${pathCheck.reason || 'cale invalidă'}).`,
+            };
+          }
+
+          const backupRes = createConfinedFileBackup(__dirname, [filePath]);
+          if (!backupRes.ok) {
+            return {
+              ok: false,
+              message: `❌ Eroare creare backup: ${backupRes.error || 'eșuat'}. Fișierul nu a fost modificat.`,
+            };
+          }
+
+          lastTelegramCodeBackup = {
+            filePath,
+            backups: backupRes.backups,
+            timestamp: new Date().toISOString(),
+          };
+
+          try {
+            await fs.promises.mkdir(path.dirname(pathCheck.absPath), { recursive: true });
+            await fs.promises.writeFile(pathCheck.absPath, codeContent, 'utf-8');
+
+            await execFileAsync('npx', ['tsc', '--noEmit'], {
+              cwd: __dirname,
+              timeout: 90_000,
+              maxBuffer: 4 * 1024 * 1024,
+            });
+
+            addWaLog(`💻 [Telegram Rewrite] Fișierul ${filePath} a fost rescris de proprietar și verificat cu tsc: OK.`);
+            return {
+              ok: true,
+              message: `✅ Fișierul \`${filePath}\` a fost actualizat cu succes!\n🔍 Verificare TypeScript (\`tsc --noEmit\`): trecută cu succes (0 erori).\nℹ️ Poți folosi /rollback pentru a restaura versiunea anterioară oricând.`,
+            };
+          } catch (err: any) {
+            restoreConfinedFileBackup(__dirname, backupRes.backups);
+            const rawErr = `${err?.stdout || ''}\n${err?.stderr || ''}\n${err?.message || String(err)}`.trim();
+            const cleanErr = sanitizeProviderError(rawErr).slice(0, 450);
+            addWaLog(`⚠️ [Telegram Rewrite] Eroare tsc la rescrierea ${filePath}. Rollback executat.`);
+            return {
+              ok: false,
+              message: `❌ Eroare de compilare (\`tsc --noEmit\`) la rescrierea fișierului \`${filePath}\`!\n⚠️ Fișierul a fost restaurat automat (rollback complet).\n\nDetalii eroare:\n\`\`\`\n${cleanErr}\n\`\`\``,
+            };
+          }
+        },
+        onRollbackCode: async () => {
+          if (!lastTelegramCodeBackup || lastTelegramCodeBackup.backups.length === 0) {
+            return { ok: false, message: 'ℹ️ Nu există niciun backup recent de cod salvat din Telegram.' };
+          }
+          restoreConfinedFileBackup(__dirname, lastTelegramCodeBackup.backups);
+          const restoredPath = lastTelegramCodeBackup.filePath;
+          lastTelegramCodeBackup = null;
+          addWaLog(`↩️ [Telegram] Rollback manual efectuat de proprietar pentru ${restoredPath}.`);
+          return {
+            ok: true,
+            message: `✅ Rollback efectuat cu succes! Fișierul \`${restoredPath}\` a fost restaurat la versiunea anterioară.`,
+          };
         },
         onStatusCommand: async () => {
           const [health, settings] = await Promise.all([

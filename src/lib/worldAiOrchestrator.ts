@@ -76,7 +76,7 @@ export function sanitizeProviderError(raw: string): string {
     }
   }
   return safe.replace(
-    /(AIza[A-Za-z0-9_-]{20,}|AQ[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{15,}|gho_[A-Za-z0-9]{15,}|github_pat_[A-Za-z0-9_]{15,}|sk-[A-Za-z0-9_-]{15,}|gsk_[A-Za-z0-9]{15,})/g,
+    /(AIza[A-Za-z0-9_-]{20,}|AQ\.?[A-Za-z0-9_\.-]{12,}|ghp_[A-Za-z0-9]{15,}|gho_[A-Za-z0-9]{15,}|github_pat_[A-Za-z0-9_]{15,}|sk-[A-Za-z0-9_-]{15,}|gsk_[A-Za-z0-9]{15,})/g,
     '[SECRET_ASCUNS]'
   );
 }
@@ -115,8 +115,25 @@ export function clearExpiredProviderCooldowns(nowMs: number = Date.now()): numbe
   return cleared;
 }
 
+const geminiKeyCooldownMap = new Map<string, number>();
+
+export function setGeminiKeyCooldown(key: string, durationMs: number = 60_000): void {
+  geminiKeyCooldownMap.set(key, Date.now() + durationMs);
+}
+
+export function isGeminiKeyInCooldown(key: string, nowMs: number = Date.now()): boolean {
+  const until = geminiKeyCooldownMap.get(key);
+  if (!until) return false;
+  if (nowMs >= until) {
+    geminiKeyCooldownMap.delete(key);
+    return false;
+  }
+  return true;
+}
+
 export function resetAllProviderCooldownsForTest(): void {
   providerCooldownMap.clear();
+  geminiKeyCooldownMap.clear();
   geminiQuotaCooldownUntil = 0;
 }
 
@@ -134,8 +151,10 @@ export function markProviderTestResult(providerId: string, passed: boolean, erro
 
 export function getVerifiedWorkingProviders(): string[] {
   const active: string[] = [];
+  const now = Date.now();
   for (const [id, info] of providerVerificationMap.entries()) {
-    if (info.passed) active.push(id);
+    const isRecent = info.testedAt ? now - new Date(info.testedAt).getTime() < 60 * 60_000 : false;
+    if (info.passed && isRecent) active.push(id);
   }
   return active;
 }
@@ -376,11 +395,13 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
   return rawList.map((item) => {
     const v = providerVerificationMap.get(item.id);
     const cd = getProviderCooldownInfo(item.id);
+    const isRecent = v?.testedAt ? Date.now() - new Date(v.testedAt).getTime() < 60 * 60_000 : false;
+    const isWorking = Boolean(v?.passed && isRecent);
     return {
       ...item,
-      verifiedWorking: Boolean(v?.passed),
-      lastTestPassed: v ? v.passed : null,
-      lastTestError: v?.error || cd?.reason || null,
+      verifiedWorking: isWorking,
+      lastTestPassed: v ? (isRecent ? v.passed : null) : null,
+      lastTestError: v?.error || cd?.reason || (!isRecent && v ? 'verificare expirată (>1h)' : null),
       cooldownUntil: cd ? new Date(cd.until).toISOString() : null,
       lastVerifiedAt: v?.testedAt,
     };
@@ -528,7 +549,7 @@ export async function callOllamaApi(
   return out.text;
 }
 
-async function callPollinationsDirectDetailed(
+export async function callPollinationsDirectDetailed(
   prompt: string,
   systemInstruction?: string
 ): Promise<OpenAICallOutcome> {
@@ -709,8 +730,9 @@ async function callGeminiSafe(
   prompt: string,
   systemInstruction?: string
 ): Promise<{ text: string; modelId: string } | null> {
-  const now = Date.now();
-  if (now < geminiQuotaCooldownUntil) {
+  const keys = getAllGeminiKeys();
+  const allInCooldown = keys.length > 0 && keys.every((k) => isGeminiKeyInCooldown(k));
+  if (allInCooldown) {
     const ghRes = await callGitHubModelsApi(prompt, systemInstruction);
     if (ghRes) {
       markProviderTestResult('github', true);
@@ -723,20 +745,23 @@ async function callGeminiSafe(
     }
   }
 
-  const keys = getAllGeminiKeys();
-  const clients: GoogleGenAI[] = [];
+  const clientEntries: { client: GoogleGenAI; key?: string }[] = [];
   if (keys.length > 0) {
     for (const k of keys) {
-      clients.push(new GoogleGenAI({ apiKey: k, httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } }));
+      if (isGeminiKeyInCooldown(k)) continue;
+      clientEntries.push({
+        key: k,
+        client: new GoogleGenAI({ apiKey: k, httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } }),
+      });
     }
   } else if (ai) {
-    clients.push(ai);
+    clientEntries.push({ client: ai });
   }
 
   const candidates = preferredModels.filter((m) => !unavailableIds.has(m));
   const list = candidates.length > 0 ? candidates : ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-1.5-flash'];
 
-  for (const client of clients) {
+  for (const { client, key } of clientEntries) {
     for (const modelId of list) {
       try {
         const res = await client.models.generateContent({
@@ -756,12 +781,12 @@ async function callGeminiSafe(
           msg.includes('rate-limits') ||
           msg.includes('Quota limits exceeded')
         ) {
-          unavailableIds.add(modelId);
-          geminiQuotaCooldownUntil = Date.now() + 60_000;
-          break;
+          if (key) setGeminiKeyCooldown(key, 60_000);
+          break; // proceed immediately to next key
         }
         if (msg.includes('401') || msg.includes('403') || msg.includes('API_KEY_INVALID')) {
-          break;
+          if (key) setGeminiKeyCooldown(key, 5 * 60_000);
+          break; // proceed immediately to next key
         }
         if (msg.includes('NOT_FOUND') || msg.includes('"code":404') || msg.includes('404') || msg.includes('no longer available')) {
           unavailableIds.add(modelId);
@@ -1326,17 +1351,29 @@ export async function runSingleAiReply(params: {
       configured: getAllGeminiKeys().length > 0 || Boolean(ai),
       execute: async () => {
         const keys = getAllGeminiKeys();
-        const clients: GoogleGenAI[] = [];
+        const clientEntries: { client: GoogleGenAI; key?: string }[] = [];
         if (keys.length > 0) {
           for (const k of keys) {
-            clients.push(new GoogleGenAI({ apiKey: k, httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } }));
+            if (isGeminiKeyInCooldown(k)) continue;
+            clientEntries.push({
+              key: k,
+              client: new GoogleGenAI({ apiKey: k, httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } }),
+            });
           }
         } else if (ai) {
-          clients.push(ai);
+          clientEntries.push({ client: ai });
         }
 
-        if (clients.length === 0) {
-          return { text: null, modelUsed: 'gemini', error: 'Gemini neconfigurat (lipsesc cheile API)' };
+        if (clientEntries.length === 0) {
+          const anyInCooldown = keys.some((k) => isGeminiKeyInCooldown(k));
+          return {
+            text: null,
+            modelUsed: 'gemini',
+            status: anyInCooldown ? 429 : undefined,
+            error: anyInCooldown
+              ? 'Toate cheile Gemini sunt în cooldown temporar (429)'
+              : 'Gemini neconfigurat (lipsesc cheile API)',
+          };
         }
 
         const preferred = ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-1.5-flash'];
@@ -1345,7 +1382,7 @@ export async function runSingleAiReply(params: {
         let lastStatus: number | undefined;
         let lastError = 'Gemini nu a returnat răspuns cu nicio cheie';
 
-        for (const client of clients) {
+        for (const { client, key } of clientEntries) {
           for (const modelId of modelsToTry) {
             try {
               const res = await client.models.generateContent({
@@ -1366,11 +1403,13 @@ export async function runSingleAiReply(params: {
               ) {
                 lastStatus = 429;
                 lastError = 'HTTP 429 quota depășită pe cheie';
+                if (key) setGeminiKeyCooldown(key, 60_000);
                 break; // try next key
               }
               if (msg.includes('401') || msg.includes('403') || msg.includes('API_KEY_INVALID')) {
                 lastStatus = 401;
                 lastError = 'HTTP 401 cheie respinsă';
+                if (key) setGeminiKeyCooldown(key, 5 * 60_000);
                 break; // try next key
               }
               if (msg.includes('NOT_FOUND') || msg.includes('"code":404') || msg.includes('404') || msg.includes('no longer available')) {
@@ -1546,9 +1585,9 @@ export async function runSingleAiReply(params: {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const res = await Promise.race([
-      executeAiRotationChain(candidates, 60_000),
+      executeAiRotationChain(candidates, 90_000),
       new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), 45_000);
+        timer = setTimeout(() => resolve(null), 90_000);
       }),
     ]);
 
@@ -1556,7 +1595,7 @@ export async function runSingleAiReply(params: {
       const summaryErr =
         res && !res.ok && res.attemptsLog.length > 0
           ? res.attemptsLog.map((a) => `${a.providerId}: ${a.error || a.status || 'eșuat'}`).join('; ')
-          : 'timeout global 45s';
+          : 'timeout global 90s';
       throw new Error(`Motorul AI este indisponibil momentan (${sanitizeProviderError(summaryErr)}).`);
     }
 
