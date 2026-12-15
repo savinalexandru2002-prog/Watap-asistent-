@@ -50,7 +50,7 @@ const providerCooldownMap = new Map<
 
 export function sanitizeProviderError(raw: string): string {
   let safe = String(raw || '');
-  const tokens = getAllGitHubTokens();
+  const tokens = [...getAllGitHubTokens(), ...getAllGeminiKeys()];
   for (const t of tokens) {
     if (t && t.length >= 6) {
       safe = safe.split(t).join('[TOKEN_ASCUNS]');
@@ -76,7 +76,7 @@ export function sanitizeProviderError(raw: string): string {
     }
   }
   return safe.replace(
-    /(AIza[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{15,}|gho_[A-Za-z0-9]{15,}|github_pat_[A-Za-z0-9_]{15,}|sk-[A-Za-z0-9_-]{15,}|gsk_[A-Za-z0-9]{15,})/g,
+    /(AIza[A-Za-z0-9_-]{20,}|AQ[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{15,}|gho_[A-Za-z0-9]{15,}|github_pat_[A-Za-z0-9_]{15,}|sk-[A-Za-z0-9_-]{15,}|gsk_[A-Za-z0-9]{15,})/g,
     '[SECRET_ASCUNS]'
   );
 }
@@ -1321,53 +1321,67 @@ export async function runSingleAiReply(params: {
   const candidates: RotationCandidate[] = [
     {
       id: 'gemini',
-      configured: Boolean(ai && process.env.GEMINI_API_KEY),
+      configured: getAllGeminiKeys().length > 0 || Boolean(ai),
       execute: async () => {
-        if (!ai) return { text: null, modelUsed: 'gemini', error: 'GEMINI_API_KEY neconfigurat' };
-        if (Date.now() < geminiQuotaCooldownUntil) {
-          return { text: null, modelUsed: 'gemini', status: 429, error: 'HTTP 429 cooldown activ' };
+        const keys = getAllGeminiKeys();
+        const clients: GoogleGenAI[] = [];
+        if (keys.length > 0) {
+          for (const k of keys) {
+            clients.push(new GoogleGenAI({ apiKey: k, httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } }));
+          }
+        } else if (ai) {
+          clients.push(ai);
         }
+
+        if (clients.length === 0) {
+          return { text: null, modelUsed: 'gemini', error: 'Gemini neconfigurat (lipsesc cheile API)' };
+        }
+
         const preferred = ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-1.5-flash'];
         const list = preferred.filter((m) => !unavailableIds.has(m));
         const modelsToTry = list.length > 0 ? list : preferred;
         let lastStatus: number | undefined;
-        let lastError = 'Gemini nu a returnat răspuns';
+        let lastError = 'Gemini nu a returnat răspuns cu nicio cheie';
 
-        for (const modelId of modelsToTry) {
-          try {
-            const res = await ai.models.generateContent({
-              model: modelId,
-              contents: prompt,
-              config: systemInstruction ? { systemInstruction } : undefined,
-            });
-            if (res.text && res.text.trim()) {
-              return { text: res.text.trim(), modelUsed: modelId };
-            }
-          } catch (err: any) {
-            const msg = String(err?.message || err);
-            if (
-              msg.includes('429') ||
-              msg.includes('RESOURCE_EXHAUSTED') ||
-              msg.includes('rate-limits') ||
-              msg.includes('Quota limits exceeded')
-            ) {
-              unavailableIds.add(modelId);
-              geminiQuotaCooldownUntil = Date.now() + 60_000;
-              return { text: null, modelUsed: modelId, status: 429, error: 'HTTP 429 quota depășită' };
-            }
-            if (msg.includes('401') || msg.includes('403') || msg.includes('API_KEY_INVALID')) {
-              return { text: null, modelUsed: modelId, status: 401, error: 'HTTP 401 cheie respinsă' };
-            }
-            if (msg.includes('NOT_FOUND') || msg.includes('"code":404') || msg.includes('404') || msg.includes('no longer available')) {
-              unavailableIds.add(modelId);
-              lastStatus = 404;
-              lastError = 'HTTP 404 model indisponibil';
-              continue;
-            }
-            if (msg.toLowerCase().includes('timeout')) {
-              lastError = 'timeout';
-            } else {
-              lastError = sanitizeProviderError(msg);
+        for (const client of clients) {
+          for (const modelId of modelsToTry) {
+            try {
+              const res = await client.models.generateContent({
+                model: modelId,
+                contents: prompt,
+                config: systemInstruction ? { systemInstruction } : undefined,
+              });
+              if (res.text && res.text.trim()) {
+                return { text: res.text.trim(), modelUsed: modelId };
+              }
+            } catch (err: any) {
+              const msg = String(err?.message || err);
+              if (
+                msg.includes('429') ||
+                msg.includes('RESOURCE_EXHAUSTED') ||
+                msg.includes('rate-limits') ||
+                msg.includes('Quota limits exceeded')
+              ) {
+                lastStatus = 429;
+                lastError = 'HTTP 429 quota depășită pe cheie';
+                break; // try next key
+              }
+              if (msg.includes('401') || msg.includes('403') || msg.includes('API_KEY_INVALID')) {
+                lastStatus = 401;
+                lastError = 'HTTP 401 cheie respinsă';
+                break; // try next key
+              }
+              if (msg.includes('NOT_FOUND') || msg.includes('"code":404') || msg.includes('404') || msg.includes('no longer available')) {
+                unavailableIds.add(modelId);
+                lastStatus = 404;
+                lastError = 'HTTP 404 model indisponibil';
+                continue;
+              }
+              if (msg.toLowerCase().includes('timeout')) {
+                lastError = 'timeout';
+              } else {
+                lastError = sanitizeProviderError(msg);
+              }
             }
           }
         }
