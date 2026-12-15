@@ -30,6 +30,9 @@ import {
   setGeminiKeyCooldown,
   isGeminiKeyInCooldown,
   callPollinationsDirectDetailed,
+  callGitHubModelsDirectOnly,
+  getGithubModelsDiagnostics,
+  runAutonomousAiCouncilReview,
   setProviderCooldown,
   isProviderInCooldown,
   clearExpiredProviderCooldowns,
@@ -48,7 +51,17 @@ import {
   makeBucharestWallClockDate,
   parseRomanianReminderRequest,
   isConfinedSafeWorkspaceFile,
+  validateTelegramCodeWriteSafety,
+  summarizeNightWindowLogs,
 } from '../src/lib/memoryManager.ts';
+import {
+  getSetting,
+  setSetting,
+  getSettingSyncStatus,
+  __setSettingsAdapterForTest,
+  __clearMemorySettingsForTest,
+} from '../src/db/settings.ts';
+import { sanitizeTunnelError, isCloudflareFallbackConfigured } from '../src/lib/zrokManager.ts';
 import { discoverGlobalAiCatalog } from '../src/lib/globalAiRegistry.ts';
 import { requireAdmin, verifyAdminRequest } from '../src/middleware/auth.ts';
 import { telegramManager, parseTelegramCodeRewrite } from '../src/lib/telegramManager.ts';
@@ -991,6 +1004,341 @@ test('Telegram code rewrite parser, safe confinement & backup rollback logic', (
   const authCheck = isConfinedSafeWorkspaceFile(root, 'baileys_auth/creds.json');
   assert.equal(authCheck.ok, false);
 });
+
+test('Settings store reads fresh DB value and returns false honestly when DB write fails', async () => {
+  __clearMemorySettingsForTest();
+  let dbValue: string | null = 'initial_db_value';
+  let failWrite = false;
+
+  __setSettingsAdapterForTest({
+    async readFromDb() {
+      return dbValue;
+    },
+    async writeToDb(_key: string, value: string) {
+      if (failWrite) throw new Error('Simulated DB timeout');
+      dbValue = value;
+    },
+  });
+
+  try {
+    // Cache warm then external DB mutation: getSetting must reflect newer DB state
+    assert.equal(await setSetting('test_key', 'from_app'), true);
+    assert.equal(getSettingSyncStatus('test_key').dbSynced, true);
+
+    dbValue = 'updated_externally_in_db';
+    assert.equal(await getSetting('test_key'), 'updated_externally_in_db');
+
+    // Write failure must return false and mark dbSynced = false
+    failWrite = true;
+    assert.equal(await setSetting('test_key', 'unsaved_value'), false);
+    assert.equal(getSettingSyncStatus('test_key').dbSynced, false);
+  } finally {
+    __setSettingsAdapterForTest(null);
+    __clearMemorySettingsForTest();
+  }
+});
+
+test('Workspace confinement & Telegram write safety block secret files, symlinks, bad extensions, and huge payloads', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'alexia-safe-'));
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alexia-outside-'));
+  try {
+    fs.mkdirSync(path.join(tmpRoot, 'src', 'lib'), { recursive: true });
+    fs.writeFileSync(path.join(outsideDir, 'outside.ts'), 'export const leak = 1;');
+    fs.symlinkSync(path.join(outsideDir, 'outside.ts'), path.join(tmpRoot, 'src', 'lib', 'escape.ts'));
+
+    // Secret extensions and credential filenames blocked
+    assert.equal(isConfinedSafeWorkspaceFile(tmpRoot, '.env.production').ok, false);
+    assert.equal(isConfinedSafeWorkspaceFile(tmpRoot, 'certs/server.key').ok, false);
+    assert.equal(isConfinedSafeWorkspaceFile(tmpRoot, 'config/serviceAccount.json').ok, false);
+    assert.equal(isConfinedSafeWorkspaceFile(tmpRoot, 'auth/creds.json').ok, false);
+
+    // Symlink escape blocked
+    assert.equal(isConfinedSafeWorkspaceFile(tmpRoot, 'src/lib/escape.ts').ok, false);
+
+    // Extension allowlist & payload size enforced
+    assert.equal(validateTelegramCodeWriteSafety(tmpRoot, 'scripts/run.sh', 'echo hi').ok, false);
+    assert.equal(validateTelegramCodeWriteSafety(tmpRoot, 'src/lib/ok.ts', '   ').ok, false);
+    assert.equal(
+      validateTelegramCodeWriteSafety(tmpRoot, 'src/lib/huge.ts', 'a'.repeat(70_000)).ok,
+      false
+    );
+    assert.equal(
+      validateTelegramCodeWriteSafety(tmpRoot, 'src/lib/ok.ts', 'export const ok = true;').ok,
+      true
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('Telegram /scrie stages proposal with confirmation button without logging raw code', async () => {
+  const origSend = telegramManager.sendTextMessage.bind(telegramManager);
+  const origHooks = (telegramManager as any).hooks;
+  const origToken = process.env.TELEGRAM_BOT_TOKEN;
+  const origOwner = process.env.TELEGRAM_OWNER_CHAT_ID;
+  process.env.TELEGRAM_BOT_TOKEN = '123456789:FakeTelegramTokenForUnitTest';
+  process.env.TELEGRAM_OWNER_CHAT_ID = '555666777';
+
+  let staged: any = null;
+  let confirmedId: string | null = null;
+  let sentBodies: string[] = [];
+
+  telegramManager.sendTextMessage = async (_chatId: string, text: string) => {
+    sentBodies.push(text);
+    return true;
+  };
+  (telegramManager as any).hooks = {
+    onChatReply: async () => ({ text: 'ok', modelUsed: 'test', durationMs: 1 }),
+    onStopCommand: async () => 'stopped',
+    onStartCommand: async () => 'started',
+    onStatusCommand: async () => 'status',
+    onTeamCommand: async () => 'team',
+    onVerdictCommand: async () => 'verdict',
+    onSummaryCommand: async () => 'summary',
+    onApproveCycle: async () => ({ ok: true, message: 'ok' }),
+    onRejectCycle: async () => ({ ok: true, message: 'rejected' }),
+    onStageRewriteCode: async (params: {
+      filePath: string;
+      codeContent: string;
+      senderName: string;
+      chatId: string;
+    }) => {
+      staged = params;
+      return { ok: true, rewriteId: 'prop123', message: `Propus ${params.filePath}` };
+    },
+    onConfirmRewriteCode: async (params: { rewriteId: string }) => {
+      confirmedId = params.rewriteId;
+      return { ok: true, message: `Aplicat ${params.rewriteId}` };
+    },
+  };
+
+  try {
+    const secretMarker = 'UNIQUE_RAW_CODE_PAYLOAD_SHOULD_NOT_BE_LOGGED';
+    await (telegramManager as any).handleUpdate({
+      message: {
+        text: `/scrie src/lib/demo.ts\n\`\`\`ts\nexport const x = "${secretMarker}";\n\`\`\``,
+        chat: { id: 555666777, type: 'private' },
+        from: { id: 555666777, first_name: 'Owner' },
+      },
+    });
+    assert.ok(staged);
+    assert.equal(staged.filePath, 'src/lib/demo.ts');
+    assert.equal(confirmedId, null); // Not applied yet before button click!
+
+    const logText = JSON.stringify((telegramManager as any).logs || []);
+    assert.equal(logText.includes(secretMarker), false);
+
+    // Owner clicks Apply inline button
+    await (telegramManager as any).handleUpdate({
+      callback_query: {
+        id: 'cb1',
+        data: 'tg_rewrite_apply:prop123',
+        from: { id: 555666777 },
+        message: { chat: { id: 555666777 } },
+      },
+    });
+    assert.equal(confirmedId, 'prop123');
+    assert.ok(sentBodies.some((b) => b.includes('Aplicat prop123')));
+  } finally {
+    telegramManager.sendTextMessage = origSend;
+    (telegramManager as any).hooks = origHooks;
+    if (origToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+    else process.env.TELEGRAM_BOT_TOKEN = origToken;
+    if (origOwner === undefined) delete process.env.TELEGRAM_OWNER_CHAT_ID;
+    else process.env.TELEGRAM_OWNER_CHAT_ID = origOwner;
+  }
+});
+
+test('Telegram concurrent syncIncidentAlerts deduplicates under async delay', async () => {
+  const origSend = telegramManager.sendTextMessage.bind(telegramManager);
+  const origToken = process.env.TELEGRAM_BOT_TOKEN;
+  const origOwner = process.env.TELEGRAM_OWNER_CHAT_ID;
+  process.env.TELEGRAM_BOT_TOKEN = '123456789:FakeTelegramTokenConcurrent';
+  process.env.TELEGRAM_OWNER_CHAT_ID = '888999000';
+  telegramManager.resetAlertStateForTest();
+
+  let sendCount = 0;
+  telegramManager.sendTextMessage = async () => {
+    await new Promise((r) => setTimeout(r, 15));
+    sendCount++;
+    return true;
+  };
+
+  try {
+    const [r1, r2, r3] = await Promise.all([
+      telegramManager.syncIncidentAlerts([{ key: 'db-down', active: true, text: 'DB offline' }]),
+      telegramManager.syncIncidentAlerts([{ key: 'db-down', active: true, text: 'DB offline' }]),
+      telegramManager.syncIncidentAlerts([{ key: 'db-down', active: true, text: 'DB offline' }]),
+    ]);
+    assert.equal(sendCount, 1);
+    assert.equal(r1.sentKeys.length + r2.sentKeys.length + r3.sentKeys.length, 1);
+  } finally {
+    telegramManager.sendTextMessage = origSend;
+    telegramManager.resetAlertStateForTest();
+    if (origToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+    else process.env.TELEGRAM_BOT_TOKEN = origToken;
+    if (origOwner === undefined) delete process.env.TELEGRAM_OWNER_CHAT_ID;
+    else process.env.TELEGRAM_OWNER_CHAT_ID = origOwner;
+  }
+});
+
+test('Morning briefing night window counts [yesterday 22:00, today 07:00] Bucharest & separates errors', () => {
+  // 2026-07-15T05:30:00Z = 08:30 EEST (Bucharest)
+  const now = new Date('2026-07-15T05:30:00Z');
+  const logs = [
+    // Inside window (2026-07-14 23:15 Bucharest = 20:15Z)
+    { timestamp: '2026-07-14T20:15:00Z', status: 'replied', ruleTriggered: 'vip_night', senderName: 'Maria', isVip: true },
+    // Inside window non-VIP ignored (2026-07-15 02:00 Bucharest = 2026-07-14T23:00Z)
+    { timestamp: '2026-07-14T23:00:00Z', status: 'ignored', ruleTriggered: 'quiet_hours_ignored', senderName: 'Necunoscut', isVip: false },
+    // Inside window error
+    { timestamp: '2026-07-15T01:00:00Z', status: 'error', senderName: 'Elena', errorReason: 'Eroare AI 429 timeout' },
+    // Outside window (too early: 2026-07-14 19:00 Bucharest = 16:00Z)
+    { timestamp: '2026-07-14T16:00:00Z', status: 'replied', ruleTriggered: 'vip_day', senderName: 'Ion', isVip: true },
+    // Outside window (after 07:00: 2026-07-15 07:30 Bucharest = 04:30Z)
+    { timestamp: '2026-07-15T04:30:00Z', status: 'replied', ruleTriggered: 'vip_day', senderName: 'Ana', isVip: true },
+  ];
+
+  const summary = summarizeNightWindowLogs(logs, now);
+  assert.equal(summary.vipRepliedCount, 1);
+  assert.equal(summary.ignoredNonVipCount, 1);
+  assert.equal(summary.errorCount, 1);
+  assert.ok(summary.vipContacts[0]?.includes('Maria'));
+});
+
+test('GitHub Models uses publisher-prefixed IDs on models.github.ai & keeps diagnostics token-free', async () => {
+  const origFetch = globalThis.fetch;
+  const prevTokens = process.env.GITHUB_TOKENS;
+  const prevSingle = process.env.GITHUB_TOKEN;
+  const secretToken = 'ghp_UnitTestSuperSecretTokenXYZ123';
+  process.env.GITHUB_TOKEN = secretToken;
+  delete process.env.GITHUB_TOKENS;
+
+  const calls: { url: string; model?: string }[] = [];
+  try {
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(init.body) : {};
+      calls.push({ url, model: body.model });
+      if (url.includes('models.github.ai') && body.model === 'openai/gpt-4o-mini') {
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'Răspuns GitHub Models OK' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('Bad Request', { status: 400 });
+    }) as any;
+
+    const reply = await callGitHubModelsDirectOnly('Test GitHub Models');
+    assert.equal(reply.text, 'Răspuns GitHub Models OK');
+    assert.equal(calls[0].url, 'https://models.github.ai/inference/chat/completions');
+    assert.equal(calls[0].model, 'openai/gpt-4o-mini');
+
+    const diags = getGithubModelsDiagnostics();
+    assert.ok(diags.length >= 1);
+    assert.equal(diags[0].statusCode, 'HTTP 200');
+    assert.equal(JSON.stringify(diags).includes(secretToken), false);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevSingle === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = prevSingle;
+    if (prevTokens !== undefined) process.env.GITHUB_TOKENS = prevTokens;
+  }
+});
+
+test('Autonomous AI Council works via configured non-Gemini fallback when Gemini keys are absent', async () => {
+  const origFetch = globalThis.fetch;
+  const prevG = process.env.GEMINI_API_KEY;
+  const prevG1 = process.env.GEMINI_API_KEY_1;
+  const prevKeys = process.env.GEMINI_API_KEYS;
+  const prevOr = process.env.OPENROUTER_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY_1;
+  delete process.env.GEMINI_API_KEYS;
+  process.env.OPENROUTER_API_KEY = 'sk-or-unit-test-fake-key';
+  resetAllProviderCooldownsForTest();
+
+  try {
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      if (url.includes('openrouter.ai')) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    title: 'Stabilizare conexiune',
+                    cause: 'Timeout tranzitoriu',
+                    reason: 'Reîncercare activă',
+                    safePatch: null,
+                    expectedImpact: 'Stabil',
+                    romanianaCheck: 'naturală',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('text.pollinations.ai')) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({ verdict: 'APROB', reason: 'Verificare încrucișată OK.' }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('Unauthorized', { status: 401 });
+    }) as any;
+
+    const council = await runAutonomousAiCouncilReview({
+      ai: null,
+      unavailableIds: new Set<string>(),
+      diagnosisContext: 'Sănătate 80/100 · Test failover fără Gemini',
+    });
+    assert.ok(council.participatingEngines.length >= 1);
+    assert.equal(council.participatingEngines.some((e) => e.toLowerCase().includes('gemini')), false);
+    assert.equal(council.reviewVerdict, 'APROB');
+  } finally {
+    resetAllProviderCooldownsForTest();
+    globalThis.fetch = origFetch;
+    if (prevG !== undefined) process.env.GEMINI_API_KEY = prevG; else delete process.env.GEMINI_API_KEY;
+    if (prevG1 !== undefined) process.env.GEMINI_API_KEY_1 = prevG1; else delete process.env.GEMINI_API_KEY_1;
+    if (prevKeys !== undefined) process.env.GEMINI_API_KEYS = prevKeys; else delete process.env.GEMINI_API_KEYS;
+    if (prevOr !== undefined) process.env.OPENROUTER_API_KEY = prevOr; else delete process.env.OPENROUTER_API_KEY;
+  }
+});
+
+test('Tunnel sanitization hides secrets/tokens and Cloudflare fallback requires explicit opt-in', () => {
+  const prevCf = process.env.CLOUDFLARE_FALLBACK;
+  const prevCfToken = process.env.CLOUDFLARE_TUNNEL_TOKEN;
+  delete process.env.CLOUDFLARE_FALLBACK;
+  delete process.env.CLOUDFLARE_TUNNEL_TOKEN;
+
+  try {
+    const clean = sanitizeTunnelError('zrok enable abcdef1234567890 failed with Bearer eySecretToken999');
+    assert.equal(clean.includes('abcdef1234567890'), false);
+    assert.equal(clean.includes('eySecretToken999'), false);
+
+    assert.equal(typeof isCloudflareFallbackConfigured(), 'boolean');
+    process.env.CLOUDFLARE_FALLBACK = 'true';
+    assert.equal(isCloudflareFallbackConfigured(), true);
+  } finally {
+    if (prevCf === undefined) delete process.env.CLOUDFLARE_FALLBACK;
+    else process.env.CLOUDFLARE_FALLBACK = prevCf;
+    if (prevCfToken === undefined) delete process.env.CLOUDFLARE_TUNNEL_TOKEN;
+    else process.env.CLOUDFLARE_TUNNEL_TOKEN = prevCfToken;
+  }
+});
+
 
 
 

@@ -119,10 +119,21 @@ interface WorldAiProviderItem {
   firstSeenAt?: string;
   lastVerifiedAt?: string;
   verifiedWorking?: boolean;
+  trafficState?: 'green' | 'yellow' | 'grey';
+  errorCode?: string | null;
+  cooldownUntil?: string | null;
   lastTestPassed?: boolean | null;
   lastTestError?: string | null;
   catalogModelId?: string;
   sourceUrl?: string;
+}
+
+interface GithubDiagnosticItem {
+  tokenLabel: string;
+  endpoint: string;
+  model: string;
+  statusCode: string;
+  testedAt: string;
 }
 
 interface RosterSummaryData {
@@ -345,6 +356,7 @@ export default function App() {
 
   // World AI Council & Autonomous Evolution State
   const [worldProviders, setWorldProviders] = useState<WorldAiProviderItem[]>([]);
+  const [githubDiagnostics, setGithubDiagnostics] = useState<GithubDiagnosticItem[]>([]);
   const [evolutionHistory, setEvolutionHistory] = useState<AiEvolutionItem[]>([]);
   const [lastEvolutionAt, setLastEvolutionAt] = useState<string | null>(null);
   const [councilSelectedProvider, setCouncilSelectedProvider] = useState<string>('swarm');
@@ -1368,12 +1380,14 @@ export default function App() {
       const result = await fetchJsonSafe<{
         success: boolean;
         providers: WorldAiProviderItem[];
+        githubDiagnostics?: GithubDiagnosticItem[];
         rosterSummary?: RosterSummaryData;
         lastAutoEvolutionAt?: string | null;
         evolutionHistory?: AiEvolutionItem[];
       }>('/api/ai/providers');
       if (result.ok && result.data?.success) {
         setWorldProviders(result.data.providers || []);
+        setGithubDiagnostics(result.data.githubDiagnostics || []);
         if (result.data.rosterSummary) setRosterSummary(result.data.rosterSummary);
         setEvolutionHistory(result.data.evolutionHistory || []);
         setLastEvolutionAt(result.data.lastAutoEvolutionAt || null);
@@ -3997,27 +4011,38 @@ export default function App() {
                               : p.lifecycle === 'active'
                               ? 'text-emerald-400'
                               : 'text-amber-300';
-                          const isTestedOk = Boolean(p.verifiedWorking);
-                          const isTestedFail = p.lastTestPassed === false;
+                          const isTestedOk = p.trafficState === 'green' || Boolean(p.verifiedWorking);
                           const isConfigured = Boolean(p.isDirectKeyConfigured);
                           const isOpenGateway = p.id === 'opensource' || p.id === 'swarm';
+                          const isUnconfigured = p.trafficState === 'grey' || (!isConfigured && !isOpenGateway && !isTestedOk);
+                          const isTestedFail = !isUnconfigured && (p.trafficState === 'yellow' || p.lastTestPassed === false);
                           const statusLabel = isTestedOk
-                            ? 'Testat & Activ'
+                            ? 'Activ & Răspunde'
+                            : isUnconfigured
+                            ? 'Neconfigurat'
                             : isTestedFail
-                            ? 'Test Eșuat'
-                            : isConfigured
-                            ? 'Configurat (Netestat)'
+                            ? p.errorCode
+                              ? `Eroare (${p.errorCode})`
+                              : 'Eroare / Cooldown'
                             : isOpenGateway
                             ? 'Gateway Deschis (Netestat)'
-                            : 'Neconfigurat';
+                            : 'Configurat (Netestat)';
                           const statusColor = isTestedOk
                             ? 'text-emerald-400'
+                            : isUnconfigured
+                            ? 'text-slate-500'
                             : isTestedFail
-                            ? 'text-rose-400'
-                            : isConfigured || isOpenGateway
                             ? 'text-amber-400'
-                            : 'text-slate-500';
-                          const statusSymbol = isTestedOk ? '🟢' : isTestedFail ? '🔴' : isConfigured || isOpenGateway ? '🟡' : '⚪';
+                            : 'text-amber-300';
+                          const statusSymbol = isTestedOk ? '🟢' : isUnconfigured ? '⚪' : '🟡';
+                          const verifiedTimeLabel = p.lastVerifiedAt
+                            ? new Date(p.lastVerifiedAt).toLocaleTimeString('ro-RO', {
+                                timeZone: 'Europe/Bucharest',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                                second: '2-digit',
+                              })
+                            : null;
                           return (
                             <button
                               key={p.id}
@@ -4026,6 +4051,8 @@ export default function App() {
                               className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer flex flex-col justify-between gap-2 ${
                                 selected
                                   ? 'bg-emerald-500/10 border-emerald-500/60'
+                                  : isUnconfigured
+                                  ? 'bg-[#05070B]/70 border-white/[0.05] opacity-75 hover:opacity-100 hover:border-white/[0.16]'
                                   : 'bg-[#05070B] border-white/[0.08] hover:border-white/[0.22]'
                               }`}
                             >
@@ -4041,9 +4068,9 @@ export default function App() {
                                 <span className={`${statusColor} truncate`} title={p.lastTestError || undefined}>
                                   {statusSymbol} {statusLabel}
                                 </span>
-                                {p.lastVerifiedAt && (
-                                  <span className="text-slate-500 shrink-0">
-                                    {new Date(p.lastVerifiedAt).toLocaleDateString('ro-RO')}
+                                {verifiedTimeLabel && (
+                                  <span className="text-slate-500 shrink-0" title={new Date(p.lastVerifiedAt!).toLocaleString('ro-RO', { timeZone: 'Europe/Bucharest' })}>
+                                    {verifiedTimeLabel}
                                   </span>
                                 )}
                               </div>
@@ -4051,6 +4078,28 @@ export default function App() {
                           );
                         })}
                     </div>
+
+                    {githubDiagnostics.length > 0 && (
+                      <div className="bg-[#05070B] border border-white/[0.08] rounded-xl p-3.5 space-y-2">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-semibold text-slate-200">Diagnostic GitHub Models (fără tokenuri)</span>
+                          <span className="font-mono text-[10px] text-slate-500">{githubDiagnostics.length} verificări</span>
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 font-mono text-[10px]">
+                          {githubDiagnostics.slice(0, 6).map((d, idx) => {
+                            const ok200 = d.statusCode.includes('200');
+                            return (
+                              <div key={`${d.tokenLabel}-${d.model}-${idx}`} className="px-2.5 py-1.5 rounded-lg bg-[#0B0E14] border border-white/[0.06] flex items-center justify-between gap-2">
+                                <span className={ok200 ? 'text-emerald-400 truncate' : 'text-amber-300 truncate'} title={`${d.endpoint} · ${d.testedAt}`}>
+                                  {ok200 ? '🟢' : '🟡'} {d.tokenLabel} · {d.model}
+                                </span>
+                                <span className="text-slate-400 shrink-0">{d.statusCode}</span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   {/* Parallel Council Prompt & Multi-AI Media Generator Sandbox (Text, Poze, Audio, Video) */}

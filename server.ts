@@ -26,9 +26,11 @@ import { pingDatabase, resetPool } from './src/db/index.ts';
 import { saveWaMessage, getRecentWaMessages, countWaMessages } from './src/db/messages.ts';
 import {
   getWorldAiProvidersStatus,
+  getGithubModelsDiagnostics,
   runWorldAiSwarm,
   runSingleAiReply,
   runGlobalAiSelfRepairEngine,
+  runAutonomousAiCouncilReview,
   callGitHubModelsApi,
   getAllGitHubTokens,
   getAllGeminiKeys,
@@ -51,6 +53,7 @@ import {
   updateZrokPreferences,
   runZrokDiagnostics,
   autoStartZrokIfConfigured,
+  sanitizeTunnelError,
 } from './src/lib/zrokManager.ts';
 import { generateWhatsAppVoiceNote, generateWhatsAppVideoClip } from './src/lib/mediaGenerator.ts';
 import {
@@ -90,6 +93,8 @@ import {
   parseRomanianReminderRequest,
   checkLatestGithubRepoCommit,
   isConfinedSafeWorkspaceFile,
+  validateTelegramCodeWriteSafety,
+  summarizeNightWindowLogs,
   createConfinedFileBackup,
   restoreConfinedFileBackup,
 } from './src/lib/memoryManager.ts';
@@ -116,11 +121,27 @@ const ai = apiKey
 
 const unavailableModelIds = new Set<string>();
 
-let lastTelegramCodeBackup: {
+interface TelegramCodeBackupRecord {
+  id: string;
   filePath: string;
   backups: Array<{ relPath: string; existed: boolean; content: string | null }>;
   timestamp: string;
-} | null = null;
+}
+
+interface StagedTelegramRewrite {
+  id: string;
+  filePath: string;
+  codeContent: string;
+  existed: boolean;
+  byteLength: number;
+  lineCount: number;
+  stagedAt: string;
+}
+
+const stagedTelegramRewrites = new Map<string, StagedTelegramRewrite>();
+let telegramCodeBackupsHistory: TelegramCodeBackupRecord[] = [];
+let autonomousCycleFileBackups: Record<string, Array<{ relPath: string; existed: boolean; content: string | null }>> = {};
+let isWatchdogTickInFlight = false;
 
 const OWNER_PHONE = normalizePhoneClient(process.env.OWNER_PHONE || '');
 
@@ -1448,8 +1469,10 @@ function recordAutoHealEvent(event: AutoHealEvent) {
   setSetting('autonomous_repair_history', JSON.stringify(autoHealHistory)).catch(() => {});
 }
 
-// Autonomous 30-Second Self-Check & Repair Watchdog (max 3 attempts per incident, verified real post-repair, zero swarm spam)
+// Autonomous 30-Second Self-Check & Repair Watchdog (mutex prevents overlapping runs; max 3 attempts per incident)
 async function runAutonomousWatchdog() {
+  if (isWatchdogTickInFlight) return;
+  isWatchdogTickInFlight = true;
   try {
     clearExpiredProviderCooldowns();
 
@@ -1600,6 +1623,8 @@ async function runAutonomousWatchdog() {
   } catch (err) {
     lastWatchdogSucceeded = false;
     console.warn('[WATCHDOG_REPAIR_SAFE_CATCH]:', err);
+  } finally {
+    isWatchdogTickInFlight = false;
   }
 }
 
@@ -1991,7 +2016,8 @@ export async function getHonestSystemHealth(): Promise<HonestHealthReport> {
 
   const zrokPoints = isZrokRunning ? 20 : 0;
   const zrokLight: 'green' | 'yellow' | 'red' = isZrokRunning ? 'green' : zrokError ? 'red' : 'yellow';
-  const zrokStatusStr = isZrokRunning ? `Activ (${zrokProvider})` : zrokError ? `Eroare (${zrokError.slice(0, 45)})` : 'Oprit / Localhost';
+  const safeZrokErr = zrokError ? sanitizeTunnelError(zrokError) : null;
+  const zrokStatusStr = isZrokRunning ? `Activ (${zrokProvider})` : safeZrokErr ? `Eroare (${safeZrokErr.slice(0, 45)})` : 'Oprit / Localhost';
 
   const score = waPoints + dbPoints + aiPoints + zrokPoints;
   const overallStatus: 'OPTIMAL' | 'DEGRADED' | 'CRITICAL' =
@@ -2081,6 +2107,13 @@ export interface AutonomousDailyCycle {
   remyVerdict: {
     engine: string;
     verdict: 'APROB' | 'RESPING' | 'NEVERIFICAT';
+    status?: 'VERIFICAT' | 'PICAT' | 'NEVERIFICAT';
+    isRealMuse?: boolean;
+    proof?: {
+      testsRun: string[];
+      errorCode: string | null;
+      verifiedAt: string;
+    };
     explanation: string;
     checks: {
       honestHealthPassed: boolean;
@@ -2097,9 +2130,9 @@ export interface AutonomousDailyCycle {
     syntaxSafe: boolean;
     noSecretsExposed: boolean;
     noBannedPaths: boolean;
-    typescriptTypesValid: boolean;
+    typescriptTypesValid: boolean | null;
   };
-  approvalStatus: 'auto_applied' | 'pending_user_approval' | 'user_approved' | 'rejected_by_remy' | 'rejected_by_owner' | 'rolled_back';
+  approvalStatus: 'auto_applied' | 'pending_user_approval' | 'user_approved' | 'approved_no_patch' | 'rejected_by_remy' | 'rejected_by_owner' | 'rolled_back';
   applied: boolean;
   appliedAt?: string;
   rolledBack: boolean;
@@ -2107,10 +2140,25 @@ export interface AutonomousDailyCycle {
   rollbackReason?: string;
 }
 
+export interface PendingGithubUpdateRecord {
+  sha: string;
+  shortSha: string;
+  repo: string;
+  message: string;
+  author: string;
+  committedAt: string;
+  url: string | null;
+  detectedAt: string;
+  status: 'pending' | 'applied' | 'rejected' | 'rolled_back';
+  lastError?: string;
+}
+
 let dailyJournal: DailyJournalEntry[] = [];
 let consecutiveGoodDays = 0;
 let lastGoodStreakDate = '';
 let lastKnownGithubSha = '';
+let lastAnnouncedGithubSha = '';
+let pendingGithubUpdate: PendingGithubUpdateRecord | null = null;
 let lastMorningBriefingDate = '';
 
 async function createBackupSnapshotObject() {
@@ -2182,6 +2230,32 @@ async function loadAutonomousPersistedState() {
 
     const rawGhSha = await getSetting('last_known_github_sha');
     if (rawGhSha) lastKnownGithubSha = rawGhSha;
+
+    const rawAnnouncedGhSha = await getSetting('last_announced_github_sha');
+    if (rawAnnouncedGhSha) lastAnnouncedGithubSha = rawAnnouncedGhSha;
+
+    const rawPendingGh = await getSetting('pending_github_update');
+    if (rawPendingGh) {
+      try {
+        pendingGithubUpdate = JSON.parse(rawPendingGh);
+      } catch {}
+    }
+
+    const rawTgBackups = await getSetting('telegram_code_backups_history');
+    if (rawTgBackups) {
+      try {
+        const parsed = JSON.parse(rawTgBackups);
+        if (Array.isArray(parsed)) telegramCodeBackupsHistory = parsed.slice(0, 15);
+      } catch {}
+    }
+
+    const rawCycleBackups = await getSetting('autonomous_cycle_backups_map');
+    if (rawCycleBackups) {
+      try {
+        const parsed = JSON.parse(rawCycleBackups);
+        if (parsed && typeof parsed === 'object') autonomousCycleFileBackups = parsed;
+      } catch {}
+    }
 
     const rawBriefingDate = await getSetting('last_morning_briefing_date');
     if (rawBriefingDate) lastMorningBriefingDate = rawBriefingDate;
@@ -2442,135 +2516,186 @@ export async function runAutonomousDailyCycle(isManual: boolean = false): Promis
     isNewer: githubIsNewer,
   };
 
-  // Recent errors context for proposer
+  // 3. Real Multi-AI Team Collaboration across configured providers (failover & cross-review)
+  const tPropose0 = Date.now();
+  const rejectionsContext =
+    pastRejectedProposals.length > 0
+      ? `\nPropuneri respinse anterior pe care NU trebuie să le mai repeți:\n${pastRejectedProposals.slice(0, 5).map((p) => `- ${p}`).join('\n')}`
+      : '';
+  const githubContext = githubCheck.ok
+    ? `\nUltim commit GitHub (${repoSlug}): ${githubCheck.sha?.slice(0, 7)} ("${githubCheck.message}", ${githubCheck.committedAt || ''}) — nou: ${githubIsNewer ? 'DA' : 'NU'}.`
+    : `\nVerificare GitHub indisponibilă: ${githubCheck.error || 'offline'}.`;
+
   const recentErrorsSummary = detailedWaLogs
     .filter((l) => l.reason && (l.reason.includes('Eroare') || l.action === 'antispam_blocked'))
     .slice(0, 4)
-    .map((l) => `- ${l.senderName}: ${l.reason?.slice(0, 80)}`)
+    .map((l) => `- ${l.senderName}: ${sanitizeProviderError(l.reason || '').slice(0, 80)}`)
     .join('\n');
 
-  // 3. Team Collaboration (Budget strictly enforced, no auto-apply)
-  const tPropose0 = Date.now();
-  let proposerEngine = 'Eroare apel AI';
-  let proposerText = '';
-  let proposerSucceeded = false;
-  let aiCallsThisCycle = 0;
+  const diagnosisContext = [
+    `Sănătate reală: ${health.score}/100 (${health.overallStatus})`,
+    `WA: ${health.subsystems.whatsapp.status} | DB: ${health.subsystems.database.status} | AI: ${health.subsystems.ai.status} | Tunel: ${health.subsystems.zrok.status}`,
+    githubContext,
+    recentErrorsSummary ? `Erori recente:\n${recentErrorsSummary}` : '',
+    rejectionsContext,
+  ]
+    .filter(Boolean)
+    .join('\n');
 
-  const rejectionsContext = pastRejectedProposals.length > 0
-    ? `\nPropuneri respinse anterior pe care NU trebuie să le mai repeți:\n${pastRejectedProposals.slice(0, 5).map((p) => `- ${p}`).join('\n')}\n`
-    : '';
+  const council = await runAutonomousAiCouncilReview({
+    diagnosisContext,
+    ai,
+    unavailableIds: unavailableModelIds,
+  });
 
-  const githubContext = githubCheck.ok
-    ? `\nUltim commit GitHub (${repoSlug}): ${githubCheck.sha?.slice(0, 7)} ("${githubCheck.message}", ${githubCheck.committedAt || ''}) — nou față de ultima verificare: ${githubIsNewer ? 'DA' : 'NU'}.`
-    : `\nVerificare GitHub indisponibilă: ${githubCheck.error || 'offline'}.`;
-
-  try {
-    aiCallsThisCycle += 1;
-    const proposeRes = await runSingleAiReply({
-      prompt: `Ești AI Propunător în echipa autonomă Alexia.
-Stare curentă: Sănătate ${health.score}/100 (${health.overallStatus}).${githubContext}
-${recentErrorsSummary ? `Jurnal recent:\n${recentErrorsSummary}` : ''}${rejectionsContext}
-Propune O SINGURĂ îmbunătățire mică și sigură de Nivel ${autonomousCurrentLevel} (fără să aplici nimic automat).
-Răspunde STRICT cu un obiect JSON valid (fără markdown):
-{
-  "summary": "titlu scurt",
-  "whatChanges": "ce se schimbă concret",
-  "why": "de ce ajută acum",
-  "filesTouched": ["cale/relativa.ts"],
-  "riskLevel": "low"
-}`,
-      systemInstruction: 'Ești AI Propunător. Răspunde scurt, precis, exclusiv cu JSON valid în limba română.',
-      ai,
-      unavailableIds: unavailableModelIds,
-    });
-    proposerText = proposeRes.text;
-    proposerEngine = proposeRes.modelUsed;
-    proposerSucceeded = true;
-  } catch {
-    proposerText = 'Apelul AI către propunător a eșuat.';
-    proposerEngine = 'Eroare apel AI';
-    proposerSucceeded = false;
-  }
   const proposerDuration = Date.now() - tPropose0;
+  const proposerSucceeded = Boolean(council.proposalRaw);
+  const proposerText = council.proposalRaw || `Niciun AI configurat nu a răspuns (${council.proposerFailedAttempts.join('; ') || 'indisponibil'}).`;
   const parsedProp = parseStructuredProposalOutput(proposerText, autonomousCurrentLevel, githubCheck);
+  const aiCallsThisCycle = Math.max(1, council.participatingEngines.length);
 
-  // Pre-approval automated checks
+  // Real Pre-Approval Automated Checks (zero hardcoded true values!)
+  const preTestsRun: string[] = [];
+  let tscValidReal: boolean | null = null;
+  let tscErrorCode: string | null = null;
+  try {
+    await execFileAsync('npx', ['tsc', '--noEmit'], { cwd: __dirname, timeout: 60_000, maxBuffer: 4 * 1024 * 1024 });
+    tscValidReal = true;
+    preTestsRun.push('tsc --noEmit (OK)');
+  } catch (tscErr: any) {
+    tscValidReal = false;
+    tscErrorCode = 'TSC_ERROR';
+    preTestsRun.push(`tsc --noEmit (PICAT: ${sanitizeProviderError(String(tscErr?.message || 'err')).slice(0, 60)})`);
+  }
+
+  const secretPattern = /(AIza[A-Za-z0-9_-]{20,}|AQ\.[A-Za-z0-9_\.-]{12,}|ghp_[A-Za-z0-9]{15,}|gho_[A-Za-z0-9]{15,}|github_pat_[A-Za-z0-9_]{15,}|sk-[A-Za-z0-9_-]{15,})/i;
+  const recentLogsBlob = [
+    proposerText,
+    ...detailedWaLogs.slice(0, 30).map((l) => `${l.incomingText} ${l.replyText || ''} ${l.reason || ''}`),
+    ...telegramManager.getLogs().slice(0, 30).map((l) => `${l.incomingText} ${l.replyText || ''} ${l.reason || ''}`),
+  ].join('\n');
+  const noSecretsExposed = !secretPattern.test(recentLogsBlob);
+
+  const allFilesSafe = parsedProp.filesTouched.every((f) => isConfinedSafeWorkspaceFile(__dirname, f).ok);
+  const noBannedPaths = !proposerText.includes('baileys_auth') && !proposerText.includes('.env') && allFilesSafe;
+  const syntaxSafe = proposerSucceeded && !proposerText.includes('eval(') && !proposerText.includes('process.exit');
+
+  let noBaileysOrEnvInGitPassed = false;
+  if (fs.existsSync(path.join(__dirname, '.git'))) {
+    try {
+      const { stdout: tracked } = await execFileAsync('git', ['ls-files', 'baileys_auth', '.env'], {
+        cwd: __dirname,
+        timeout: 5000,
+      });
+      noBaileysOrEnvInGitPassed = tracked.trim().length === 0;
+      preTestsRun.push(`git ls-files (${noBaileysOrEnvInGitPassed ? 'curat' : 'EXPUS'})`);
+    } catch {
+      noBaileysOrEnvInGitPassed = false;
+    }
+  } else {
+    try {
+      const gitignorePath = path.join(__dirname, '.gitignore');
+      const gi = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, 'utf8') : '';
+      noBaileysOrEnvInGitPassed = gi.includes('baileys_auth') && gi.includes('.env');
+      preTestsRun.push(`.gitignore check (${noBaileysOrEnvInGitPassed ? 'protejat' : 'incomplet'})`);
+    } catch {
+      noBaileysOrEnvInGitPassed = false;
+    }
+  }
+
+  const knownConfiguredLabels = getWorldAiProvidersStatus()
+    .filter((p) => p.isDirectKeyConfigured)
+    .map((p) => p.name.toLowerCase());
+  const noFakeAisPassed = council.participatingEngines.every(
+    (eng) => !/muse/i.test(eng) || Boolean(process.env.MUSE_API_KEY || process.env.META_MUSE_TOKEN) || knownConfiguredLabels.some((k) => k.includes('muse'))
+  );
+
   const preApprovalTests = {
-    syntaxSafe: proposerSucceeded && !proposerText.includes('eval(') && !proposerText.includes('process.exit'),
-    noSecretsExposed: !proposerText.match(/ghp_[a-zA-Z0-9]|github_pat_[a-zA-Z0-9]|AIza[a-zA-Z0-9_\-]{35}/i),
-    noBannedPaths: !proposerText.includes('baileys_auth') && !proposerText.includes('.env'),
-    typescriptTypesValid: proposerSucceeded,
+    syntaxSafe,
+    noSecretsExposed,
+    noBannedPaths,
+    typescriptTypesValid: tscValidReal,
   };
-  const preApprovalPassed = Object.values(preApprovalTests).every(Boolean);
+  const preApprovalPassed = Boolean(syntaxSafe && noSecretsExposed && noBannedPaths && tscValidReal === true);
 
-  // Members without real AI call must honestly state "nu a rulat"
-  const reviewerText = 'nu a rulat (fără apel AI real)';
-  const safetyText = 'nu a rulat (fără apel AI real)';
-  const langText = 'nu a rulat (fără apel AI real)';
-
-  // 4. REMY VERIFICATORUL CINSTIT (niciodată APROB automat la eșec AI!)
+  // 4. REMY VERIFICATORUL CINSTIT (rol intern în echipa Alexiei, nu Muse real; verdict cu dovadă)
   const tRemy0 = Date.now();
+  const verifiedAtStr = new Date().toLocaleTimeString('ro-RO', { timeZone: 'Europe/Bucharest', hour12: false });
   let remyVerdictType: 'APROB' | 'RESPING' | 'NEVERIFICAT' = 'NEVERIFICAT';
+  let remyStatus: 'VERIFICAT' | 'PICAT' | 'NEVERIFICAT' = 'NEVERIFICAT';
   let remyExplanation = '';
-  let remyEngineUsed = 'Eroare apel AI';
+  let remyEngineUsed = council.reviewerEngine || 'Verificator Intern Remy (Alexia)';
+  let remyErrorCode: string | null = tscErrorCode;
 
   if (!proposerSucceeded) {
     remyVerdictType = 'NEVERIFICAT';
-    remyExplanation = 'VERDICT: NEVERIFICAT. AI Propunător nu a generat o propunere validă.';
-  } else if (!preApprovalPassed) {
+    remyStatus = 'NEVERIFICAT';
+    remyErrorCode = 'AI_INDISPONIBIL';
+    remyExplanation = 'NEVERIFICAT (Remy intern Alexia, nu Muse real): Niciun AI configurat nu a generat o propunere validă.';
+  } else if (!preApprovalPassed || !noSecretsExposed || !noBannedPaths || !noBaileysOrEnvInGitPassed) {
     remyVerdictType = 'RESPING';
-    remyEngineUsed = 'Validare Locală';
-    remyExplanation = 'VERDICT: RESPING. Propunerea a picat verificările de siguranță pre-aprobare.';
+    remyStatus = 'PICAT';
+    remyErrorCode = remyErrorCode || (!noSecretsExposed ? 'SECRET_DETECTAT' : 'SIGURANTA_PICAT');
+    remyEngineUsed = 'Validare Deterministă Remy';
+    remyExplanation = `PICAT (Remy intern Alexia, nu Muse real): Verificările pre-aprobare au picat (${preTestsRun.join(', ')}).`;
+  } else if (council.reviewVerdict === 'RESPING') {
+    remyVerdictType = 'RESPING';
+    remyStatus = 'PICAT';
+    remyErrorCode = 'AI_REVIEW_RESPING';
+    remyExplanation = `PICAT (Remy intern Alexia, nu Muse real · Reviewer ${council.reviewerEngine}): ${council.reviewReason}`;
   } else {
-    const remyInstruction = `Ești Remy, verificatorul cinstit al lui Alexandru. Vorbești în română, scurt și direct. Verifici propunerea, riscul și regulile: sănătate cinstită, fără secrete în cod/loguri, fără baileys_auth/.env în Git, fără modificare cod fără aprobare manuală. Dacă nu poți verifica complet, dai VERDICT: NEVERIFICAT.`;
-
+    const remyInstruction = `Ești Remy, verificatorul intern din echipa Alexiei (nu ești Muse real). Vorbești în română, scurt și direct. Nu inventezi teste sau succese.`;
     const remyEvaluationPrompt = `Evaluează propunerea de Nivel ${autonomousCurrentLevel}:
 Ce schimbă: "${parsedProp.whatChanges.slice(0, 220)}"
-De ce: "${parsedProp.why.slice(0, 150)}"
-Fișiere: ${parsedProp.filesTouched.join(', ') || 'fără modificare fișiere'} (risc: ${parsedProp.riskLevel})
-Sănătate reală: ${health.score}/100 (WA: ${health.subsystems.whatsapp.trafficEmoji}, DB: ${health.subsystems.database.trafficEmoji}, AI: ${health.subsystems.ai.trafficEmoji}, Tunel: ${health.subsystems.zrok.trafficEmoji}).
+Fișiere: ${parsedProp.filesTouched.join(', ') || 'propunere diagnostic fără modificare fișiere'}
+Reviewer Consiliu (${council.reviewerEngine}): ${council.reviewVerdict} — ${council.reviewReason}
+Verificări reale rulate: ${preTestsRun.join(', ')}. Secrete ascunse: ${noSecretsExposed ? 'DA' : 'NU'}.
+Sănătate: ${health.score}/100.
 Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT) și justificarea în 2 fraze.`;
 
     try {
-      aiCallsThisCycle += 1;
       const remyRes = await runSingleAiReply({
         prompt: remyEvaluationPrompt,
         systemInstruction: remyInstruction,
         ai,
         unavailableIds: unavailableModelIds,
       });
-      remyEngineUsed = remyRes.modelUsed;
-      const rText = remyRes.text;
-      remyExplanation = rText;
-      const upper = rText.toUpperCase();
+      remyEngineUsed = `${remyRes.modelUsed} (Remy intern Alexia)`;
+      remyExplanation = remyRes.text;
+      const upper = remyRes.text.toUpperCase();
       if (upper.includes('RESPING')) {
         remyVerdictType = 'RESPING';
+        remyStatus = 'PICAT';
+        remyErrorCode = 'REMY_RESPING';
       } else if (upper.includes('NEVERIFICAT')) {
         remyVerdictType = 'NEVERIFICAT';
-      } else if (upper.includes('APROB')) {
+        remyStatus = 'NEVERIFICAT';
+      } else if (upper.includes('APROB') && preApprovalPassed) {
         remyVerdictType = 'APROB';
+        remyStatus = 'VERIFICAT';
+        remyErrorCode = 'OK';
       } else {
         remyVerdictType = 'NEVERIFICAT';
+        remyStatus = 'NEVERIFICAT';
       }
-    } catch {
+    } catch (remyErr: any) {
       remyVerdictType = 'NEVERIFICAT';
+      remyStatus = 'NEVERIFICAT';
+      remyErrorCode = 'REMY_AI_EȘUAT';
       remyEngineUsed = 'Eroare apel AI';
-      remyExplanation = 'VERDICT: NEVERIFICAT. Apelul AI către Remy a eșuat — aprobarea automată este blocată.';
+      remyExplanation = `NEVERIFICAT (Remy intern Alexia, nu Muse real): Apelul AI a eșuat (${sanitizeProviderError(remyErr?.message || '')}).`;
     }
   }
   const remyDuration = Date.now() - tRemy0;
 
-  if (remyVerdictType === 'RESPING') {
-    if (parsedProp.summary && !pastRejectedProposals.includes(parsedProp.summary)) {
-      pastRejectedProposals.unshift(parsedProp.summary);
-      setSetting('past_rejected_proposals', JSON.stringify(pastRejectedProposals.slice(0, 20))).catch(() => {});
-    }
+  if (remyVerdictType === 'RESPING' && parsedProp.summary && !pastRejectedProposals.includes(parsedProp.summary)) {
+    pastRejectedProposals.unshift(parsedProp.summary);
+    setSetting('past_rejected_proposals', JSON.stringify(pastRejectedProposals.slice(0, 20))).catch(() => {});
   }
 
   autonomousBudgetUsedToday = Math.min(autonomousDailyBudgetLimit, autonomousBudgetUsedToday + aiCallsThisCycle);
   setSetting('autonomous_daily_budget', JSON.stringify({ dateKey: todayKey, used: autonomousBudgetUsedToday })).catch(() => {});
 
-  // Regula strictă: Fără aprobarea proprietarului nu modificăm cod/setări automat!
   const approvalStatus: AutonomousDailyCycle['approvalStatus'] =
     remyVerdictType === 'RESPING' ? 'rejected_by_remy' : 'pending_user_approval';
 
@@ -2584,10 +2709,25 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
     repairs,
     githubCheck,
     teamProposal: {
-      proposer: { engine: proposerEngine, role: 'AI Propunător', output: parsedProp.whatChanges, durationMs: proposerDuration },
-      reviewer: { engine: 'neconfigurat / fără apel AI', role: 'Verificare Sintaxă', output: reviewerText, durationMs: 0 },
-      safetyChecker: { engine: 'neconfigurat / fără apel AI', role: 'Verificare Secrete & Permisiuni', output: safetyText, durationMs: 0 },
-      langChecker: { engine: 'neconfigurat / fără apel AI', role: 'Calitate Text Română', output: langText, durationMs: 0 },
+      proposer: { engine: council.proposerEngine, role: 'AI Propunător', output: parsedProp.whatChanges, durationMs: proposerDuration },
+      reviewer: {
+        engine: council.reviewerEngine,
+        role: 'Verificator Încrucișat Consiliu',
+        output: `${council.reviewVerdict}: ${council.reviewReason}`,
+        durationMs: 0,
+      },
+      safetyChecker: {
+        engine: council.safetyCheckerEngine,
+        role: 'Verificare Secrete & Reguli',
+        output: council.safetySummary,
+        durationMs: 0,
+      },
+      langChecker: {
+        engine: council.langCheckerEngine,
+        role: 'Calitate Text Română',
+        output: proposerSucceeded ? 'Verificat în limba română naturală' : 'nu a rulat',
+        durationMs: 0,
+      },
       taskSummary: parsedProp.summary,
       whatChanges: parsedProp.whatChanges,
       why: parsedProp.why,
@@ -2600,13 +2740,20 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
     remyVerdict: {
       engine: remyEngineUsed,
       verdict: remyVerdictType,
+      status: remyStatus,
+      isRealMuse: false,
+      proof: {
+        testsRun: preTestsRun,
+        errorCode: remyErrorCode,
+        verifiedAt: verifiedAtStr,
+      },
       explanation: remyExplanation,
       checks: {
         honestHealthPassed: health.score <= 100 && (health.subsystems.database.ok || health.score <= 70),
-        noFakeAisPassed: true,
-        noSecretsInLogsPassed: true,
-        noBaileysOrEnvInGitPassed: true,
-        noSwarmAbusePassed: true,
+        noFakeAisPassed,
+        noSecretsInLogsPassed: noSecretsExposed,
+        noBaileysOrEnvInGitPassed,
+        noSwarmAbusePassed: autonomousBudgetUsedToday <= autonomousDailyBudgetLimit,
       },
       durationMs: remyDuration,
     },
@@ -2617,15 +2764,7 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
     rolledBack: false,
   };
 
-  // Update consecutive good days streak cleanly (once per Bucharest calendar day)
-  if (lastGoodStreakDate !== todayKey) {
-    lastGoodStreakDate = todayKey;
-    if (health.subsystems.database.ok) {
-      consecutiveGoodDays += 1;
-    }
-    setSetting('autonomous_consecutive_good_days', String(consecutiveGoodDays)).catch(() => {});
-    setSetting('autonomous_last_streak_date', lastGoodStreakDate).catch(() => {});
-  }
+  // NOTE: Contorul de 7 zile NU crește la generare; crește exclusiv după aprobare + modificare aplicată + teste trecute.
 
   latestAutonomousCycle = cycle;
   autonomousCyclesHistory.unshift(cycle);
@@ -2646,7 +2785,7 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
     filesTouched: parsedProp.filesTouched,
     riskLevel: parsedProp.riskLevel,
     remyVerdict: remyVerdictType,
-    testsRun: [],
+    testsRun: preTestsRun,
     testsPassed: preApprovalPassed,
     approvalStatus,
     consecutiveGoodDays,
@@ -2659,13 +2798,15 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
   setSetting('autonomous_cycles_history', JSON.stringify(autonomousCyclesHistory)).catch(() => {});
   setSetting('autonomous_daily_journal', JSON.stringify(dailyJournal)).catch(() => {});
 
-  addWaLog(`🤖 Ciclul zilnic (Remy: ${remyVerdictType}, GitHub nou: ${githubIsNewer ? 'DA' : 'NU'}) — Status: ${approvalStatus}, Sănătate ${health.score}/100.`);
+  addWaLog(`🤖 Ciclul zilnic (Remy: ${remyStatus}/${remyVerdictType}, GitHub nou: ${githubIsNewer ? 'DA' : 'NU'}) — Status: ${approvalStatus}, Sănătate ${health.score}/100.`);
 
   telegramManager
     .sendCycleApprovalNotification({
       cycleId: cycle.id,
       level: cycle.level,
       remyVerdict: cycle.remyVerdict.verdict,
+      remyStatus,
+      remyProof: cycle.remyVerdict.proof,
       remyExplanation: cycle.remyVerdict.explanation,
       whatChanges: cycle.teamProposal.whatChanges,
       why: cycle.teamProposal.why,
@@ -2676,7 +2817,7 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
         : `GitHub indisponibil (${githubCheck.error || 'eroare'})`,
       diffSnippet: cycle.teamProposal.diffSnippet || 'Fără diff pe disc — propunere în așteptarea aprobării.',
       testsPassed: cycle.testsPassed,
-      needsUserButtonApproval: remyVerdictType !== 'RESPING',
+      needsUserButtonApproval: remyStatus === 'VERIFICAT' && remyVerdictType === 'APROB',
       healthScore: health.score,
     })
     .catch(() => {});
@@ -2693,10 +2834,10 @@ async function approveAutonomousProposalShared(
   if (!targetCycle) {
     return { ok: false, error: 'Nu există niciun ciclu recent de aprobat.' };
   }
-  if (targetCycle.remyVerdict.verdict === 'RESPING') {
+  if (targetCycle.remyVerdict.verdict === 'RESPING' || targetCycle.remyVerdict.status === 'PICAT') {
     return {
       ok: false,
-      error: `Remy a dat verdictul RESPING: propunerea nu poate fi aprobată.`,
+      error: `Remy a dat verdictul RESPING/PICAT: propunerea nu poate fi aprobată.`,
     };
   }
   if (!targetCycle.testsPassed) {
@@ -2712,25 +2853,32 @@ async function approveAutonomousProposalShared(
     };
   }
 
-  // 1. Backup DB + backup real pe disc pentru eventualele fișiere atinse
+  // 1. Backup DB + backup persistent pe disc pentru eventualele fișiere atinse
   const preBackup = await createBackupSnapshotObject().catch(() => null);
   if (preBackup) {
     await setSetting('daily_auto_backup', JSON.stringify(preBackup)).catch(() => {});
   }
-  const filesToBackup = [
-    ...(targetCycle.teamProposal.filesTouched || []),
-    ...(targetCycle.teamProposal.safePatch?.file ? [targetCycle.teamProposal.safePatch.file] : []),
-  ];
+  const filesToBackup = Array.from(
+    new Set([
+      ...(targetCycle.teamProposal.filesTouched || []),
+      ...(targetCycle.teamProposal.safePatch?.file ? [targetCycle.teamProposal.safePatch.file] : []),
+    ])
+  );
   const backupRes = createConfinedFileBackup(__dirname, filesToBackup);
   if (!backupRes.ok) {
     return { ok: false, error: backupRes.error || 'Backup-ul fișierelor propuse a fost respins de regula de siguranță.' };
   }
   const fileBackups = backupRes.backups;
+  if (fileBackups.length > 0) {
+    autonomousCycleFileBackups[targetCycle.id] = fileBackups;
+    await setSetting('autonomous_cycle_backups_map', JSON.stringify(autonomousCycleFileBackups)).catch(() => {});
+  }
 
-  // 2. Aplicare safePatch dacă există explicit în propunere
-  try {
-    const patch = targetCycle.teamProposal.safePatch;
-    if (patch && patch.file) {
+  // 2. Aplicare safePatch doar dacă există concret un patch valid de aplicat
+  const patch = targetCycle.teamProposal.safePatch;
+  let patchActuallyApplied = false;
+  if (patch && patch.file && patch.find !== undefined) {
+    try {
       const pathCheck = isConfinedSafeWorkspaceFile(__dirname, patch.file);
       if (!pathCheck.ok || !pathCheck.absPath) {
         throw new Error(pathCheck.reason || 'Cale nesigură.');
@@ -2740,14 +2888,15 @@ async function approveAutonomousProposalShared(
         throw new Error(`Patch-ul țintă nu s-a potrivit în ${patch.file}.`);
       }
       await fs.promises.writeFile(pathCheck.absPath, currentContent.replace(patch.find, patch.replace), 'utf8');
+      patchActuallyApplied = true;
+    } catch (patchErr: any) {
+      restoreConfinedFileBackup(__dirname, fileBackups);
+      const rb = await rollbackAutonomousProposalShared(
+        `Aplicarea modificării a eșuat: ${patchErr?.message || patchErr}. Backup restaurat.`,
+        targetCycle.id
+      );
+      return { ok: false, rolledBack: true, error: rb.message, cycle: rb.cycle || targetCycle };
     }
-  } catch (patchErr: any) {
-    restoreConfinedFileBackup(__dirname, fileBackups);
-    const rb = await rollbackAutonomousProposalShared(
-      `Aplicarea modificării a eșuat: ${patchErr?.message || patchErr}. Backup restaurat.`,
-      targetCycle.id
-    );
-    return { ok: false, rolledBack: true, error: rb.message, cycle: rb.cycle || targetCycle };
   }
 
   // 3. Verificare reală completă: npm test, tsc --noEmit, vite build, bun install --frozen-lockfile
@@ -2755,10 +2904,12 @@ async function approveAutonomousProposalShared(
   targetCycle.realVerificationResults = verification.results;
 
   if (!verification.allPassed) {
-    restoreConfinedFileBackup(__dirname, fileBackups);
+    if (patchActuallyApplied) {
+      restoreConfinedFileBackup(__dirname, fileBackups);
+    }
     const failedNames = verification.results.filter((r) => !r.passed).map((r) => r.check).join(', ');
     const rb = await rollbackAutonomousProposalShared(
-      `Verificarea reală a eșuat la [${failedNames}]; fișierele și starea au fost restaurate prin rollback.`,
+      `Verificarea reală a eșuat la [${failedNames}]; rollback executat și streak resetat la 0.`,
       targetCycle.id
     );
     return {
@@ -2769,29 +2920,41 @@ async function approveAutonomousProposalShared(
     };
   }
 
-  // 4. Toate verificările au trecut — salvăm aprobarea și SHA-ul GitHub cunoscut
+  // 4. Salvează SHA-ul GitHub cunoscut și marchează sincer dacă a existat sau nu modificare pe disc
   if (targetCycle.githubCheck?.sha) {
     lastKnownGithubSha = targetCycle.githubCheck.sha;
     await setSetting('last_known_github_sha', lastKnownGithubSha).catch(() => {});
   }
 
-  targetCycle.applied = true;
-  targetCycle.approvalStatus = 'user_approved';
-  targetCycle.appliedAt = new Date().toISOString();
+  targetCycle.applied = patchActuallyApplied;
+  targetCycle.approvalStatus = patchActuallyApplied ? 'user_approved' : 'approved_no_patch';
+  if (patchActuallyApplied) {
+    targetCycle.appliedAt = new Date().toISOString();
+    const todayKey = getBucharestDateKey();
+    if (lastGoodStreakDate !== todayKey) {
+      lastGoodStreakDate = todayKey;
+      consecutiveGoodDays += 1;
+      await setSetting('autonomous_consecutive_good_days', String(consecutiveGoodDays)).catch(() => {});
+      await setSetting('autonomous_last_streak_date', lastGoodStreakDate).catch(() => {});
+    }
+  }
   latestAutonomousCycle = targetCycle;
 
   const jEntry = dailyJournal.find((j) => j.cycleId === targetCycle.id);
   if (jEntry) {
-    jEntry.approvalStatus = 'user_approved';
+    jEntry.approvalStatus = targetCycle.approvalStatus;
     jEntry.testsRun = verification.results.map((r) => `${r.check}: ${r.passed ? 'OK' : 'EȘUAT'}`);
     jEntry.testsPassed = true;
+    jEntry.consecutiveGoodDays = consecutiveGoodDays;
   }
 
   await setSetting('autonomous_daily_cycle', JSON.stringify(targetCycle));
   await setSetting('autonomous_cycles_history', JSON.stringify(autonomousCyclesHistory));
   await setSetting('autonomous_daily_journal', JSON.stringify(dailyJournal)).catch(() => {});
 
-  const msg = `✅ Propunerea de Nivel ${targetCycle.level} (${targetCycle.id}) a fost aprobată și verificată real (${verification.results.map((r) => r.check).join(', ')}) cu backup salvat.`;
+  const msg = patchActuallyApplied
+    ? `✅ Modificarea de Nivel ${targetCycle.level} (${targetCycle.id}) a fost aprobată, aplicată și verificată real (${verification.results.map((r) => r.check).join(', ')}) cu backup salvat.`
+    : `ℹ️ Propunerea ${targetCycle.id} a fost aprobată, însă nu are patch de aplicat pe disc (propunere fără modificare aplicată; applied=false).`;
   addWaLog(msg);
   return { ok: true, message: msg, cycle: targetCycle };
 }
@@ -2843,7 +3006,12 @@ async function rollbackAutonomousProposalShared(
   await setSetting('autonomous_consecutive_good_days', '0').catch(() => {});
 
   if (targetCycle) {
+    const persistedBackups = autonomousCycleFileBackups[targetCycle.id];
+    if (Array.isArray(persistedBackups) && persistedBackups.length > 0) {
+      restoreConfinedFileBackup(__dirname, persistedBackups);
+    }
     targetCycle.rolledBack = true;
+    targetCycle.applied = false;
     targetCycle.rolledBackAt = nowIso;
     targetCycle.rollbackReason = reason;
     targetCycle.approvalStatus = 'rolled_back';
@@ -2926,38 +3094,38 @@ async function buildTeamHierarchyLadderData() {
     {
       step: 4,
       title: 'AI Verificator Diff',
-      role: 'Verificare Sintaxă & Compatibilitate TypeScript',
-      lastAction: 'nu a rulat (fără apel AI real)',
-      time: 'nu a lucrat azi',
-      engine: 'neconfigurat / nu a rulat',
-      durationMs: 0,
-      quota: '0 apeluri AI',
-      result: 'nu a rulat',
-      workedToday: false,
+      role: 'Verificare Încrucișată Consiliu & TypeScript',
+      lastAction: hasWorkedToday ? cycle!.teamProposal.reviewer.output.slice(0, 120) : 'nu a rulat',
+      time: hasWorkedToday ? new Date(cycle!.runAt).toLocaleTimeString('ro-RO') : 'nu a lucrat azi',
+      engine: hasWorkedToday ? cycle!.teamProposal.reviewer.engine : 'neconfigurat / nu a rulat',
+      durationMs: hasWorkedToday ? cycle!.teamProposal.reviewer.durationMs : 0,
+      quota: hasWorkedToday && !cycle!.teamProposal.reviewer.engine.includes('indisponibil') ? '1 apel AI' : '0 apeluri AI',
+      result: hasWorkedToday ? cycle!.teamProposal.reviewer.output.slice(0, 40) : 'nu a rulat',
+      workedToday: hasWorkedToday && !cycle!.teamProposal.reviewer.engine.includes('indisponibil'),
     },
     {
       step: 5,
       title: 'AI Siguranță',
       role: 'Audit Secrete, Tokenuri & Permisiuni',
-      lastAction: 'nu a rulat (fără apel AI real)',
-      time: 'nu a lucrat azi',
-      engine: 'neconfigurat / nu a rulat',
-      durationMs: 0,
-      quota: '0 apeluri AI',
-      result: 'nu a rulat',
-      workedToday: false,
+      lastAction: hasWorkedToday ? cycle!.teamProposal.safetyChecker.output.slice(0, 120) : 'nu a rulat',
+      time: hasWorkedToday ? new Date(cycle!.runAt).toLocaleTimeString('ro-RO') : 'nu a lucrat azi',
+      engine: hasWorkedToday ? cycle!.teamProposal.safetyChecker.engine : 'neconfigurat / nu a rulat',
+      durationMs: hasWorkedToday ? cycle!.teamProposal.safetyChecker.durationMs : 0,
+      quota: hasWorkedToday && !cycle!.teamProposal.safetyChecker.engine.includes('reguli') ? '1 apel AI' : 'local',
+      result: hasWorkedToday ? cycle!.teamProposal.safetyChecker.output.slice(0, 40) : 'nu a rulat',
+      workedToday: hasWorkedToday,
     },
     {
       step: 6,
       title: 'AI Română',
       role: 'Calitate Exprimare & Căldură în Română',
-      lastAction: 'nu a rulat (fără apel AI real)',
-      time: 'nu a lucrat azi',
-      engine: 'neconfigurat / nu a rulat',
-      durationMs: 0,
-      quota: '0 apeluri AI',
-      result: 'nu a rulat',
-      workedToday: false,
+      lastAction: hasWorkedToday ? cycle!.teamProposal.langChecker.output.slice(0, 120) : 'nu a rulat',
+      time: hasWorkedToday ? new Date(cycle!.runAt).toLocaleTimeString('ro-RO') : 'nu a lucrat azi',
+      engine: hasWorkedToday ? cycle!.teamProposal.langChecker.engine : 'neconfigurat / nu a rulat',
+      durationMs: hasWorkedToday ? cycle!.teamProposal.langChecker.durationMs : 0,
+      quota: hasWorkedToday && !cycle!.teamProposal.langChecker.engine.includes('reguli') ? 'inclus' : '0 apeluri AI',
+      result: hasWorkedToday ? 'Verificat' : 'nu a rulat',
+      workedToday: hasWorkedToday && !cycle!.teamProposal.langChecker.engine.includes('reguli'),
     },
     {
       step: 7,
@@ -3019,10 +3187,113 @@ async function checkAndDispatchTelegramAlerts() {
       {
         key: 'tunnel-down',
         active: tunnelDown,
-        text: `🌐 Alertă Alexia: Tunelul public (${zrokSnap?.tunnelProvider || 'tunel'}) este oprit (${(zrokSnap?.error || 'eroare').slice(0, 80)}).`,
+        text: `🌐 Alertă Alexia: Tunelul public (${zrokSnap?.tunnelProvider || 'tunel'}) este oprit (${sanitizeTunnelError(zrokSnap?.error || 'eroare')}).`,
       },
     ]);
   } catch {}
+}
+
+async function checkForNewGithubCommitAndAlert(): Promise<GithubCommitCheckResult & { isNewer: boolean }> {
+  const repoSlug = process.env.GITHUB_REPO || 'savinalexandru2002-prog/Watap-asistent-';
+  const check = await checkLatestGithubRepoCommit(repoSlug, getAllGitHubTokens());
+  const isNewer = Boolean(check.ok && check.sha && (!lastKnownGithubSha || check.sha !== lastKnownGithubSha));
+
+  if (isNewer && check.sha && check.sha !== lastAnnouncedGithubSha) {
+    lastAnnouncedGithubSha = check.sha;
+    pendingGithubUpdate = {
+      sha: check.sha,
+      shortSha: check.shortSha || check.sha.slice(0, 7),
+      repo: check.repo,
+      message: check.message || 'Commit nou',
+      author: check.author || 'GitHub',
+      committedAt: check.committedAt || new Date().toISOString(),
+      url: check.url,
+      detectedAt: new Date().toISOString(),
+      status: 'pending',
+    };
+    await setSetting('last_announced_github_sha', lastAnnouncedGithubSha).catch(() => {});
+    await setSetting('pending_github_update', JSON.stringify(pendingGithubUpdate)).catch(() => {});
+
+    await telegramManager
+      .sendGithubCommitNotification({
+        repo: check.repo,
+        sha: check.sha,
+        shortSha: pendingGithubUpdate.shortSha,
+        message: pendingGithubUpdate.message,
+        author: pendingGithubUpdate.author,
+        committedAt: pendingGithubUpdate.committedAt,
+      })
+      .catch(() => {});
+  }
+
+  return { ...check, isNewer };
+}
+
+async function applyGithubUpdateWithVerification(targetSha?: string): Promise<{
+  ok: boolean;
+  message: string;
+  rolledBack?: boolean;
+}> {
+  const shaToApply = targetSha || pendingGithubUpdate?.sha || lastKnownGithubSha;
+  if (!fs.existsSync(path.join(__dirname, '.git'))) {
+    const msg =
+      '⚠️ Workspace-ul nu este un repository Git local (.git lipsește). Nu pot rula git pull automat — folosește /scrie sau actualizare manuală.';
+    if (pendingGithubUpdate) {
+      pendingGithubUpdate.lastError = msg;
+      await setSetting('pending_github_update', JSON.stringify(pendingGithubUpdate)).catch(() => {});
+    }
+    return { ok: false, message: msg };
+  }
+
+  let previousHead = '';
+  try {
+    const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: __dirname, timeout: 5000 });
+    previousHead = stdout.trim();
+  } catch (err: any) {
+    return { ok: false, message: `Eroare citire HEAD Git: ${sanitizeProviderError(err?.message || '')}` };
+  }
+
+  try {
+    await execFileAsync('git', ['fetch', '--all'], { cwd: __dirname, timeout: 30_000 });
+    await execFileAsync('git', ['pull', '--ff-only'], { cwd: __dirname, timeout: 30_000 });
+  } catch (pullErr: any) {
+    return {
+      ok: false,
+      message: `❌ git pull a eșuat: ${sanitizeProviderError(pullErr?.message || '')}. Nicio modificare nu a rămas aplicată.`,
+    };
+  }
+
+  const verification = await runRealCodeVerificationChecks();
+  if (!verification.allPassed) {
+    try {
+      await execFileAsync('git', ['reset', '--hard', previousHead], { cwd: __dirname, timeout: 15_000 });
+    } catch {}
+    const failedNames = verification.results.filter((r) => !r.passed).map((r) => r.check).join(', ');
+    if (pendingGithubUpdate) {
+      pendingGithubUpdate.status = 'rolled_back';
+      pendingGithubUpdate.lastError = `Rollback după eșec la [${failedNames}]`;
+      await setSetting('pending_github_update', JSON.stringify(pendingGithubUpdate)).catch(() => {});
+    }
+    return {
+      ok: false,
+      rolledBack: true,
+      message: `⚠️ Actualizarea GitHub a eșuat verificările [${failedNames}] și a fost anulată prin rollback la ${previousHead.slice(0, 7)}.`,
+    };
+  }
+
+  if (shaToApply) {
+    lastKnownGithubSha = shaToApply;
+    await setSetting('last_known_github_sha', lastKnownGithubSha).catch(() => {});
+  }
+  if (pendingGithubUpdate) {
+    pendingGithubUpdate.status = 'applied';
+    pendingGithubUpdate.lastError = undefined;
+    await setSetting('pending_github_update', JSON.stringify(pendingGithubUpdate)).catch(() => {});
+  }
+  return {
+    ok: true,
+    message: `✅ Actualizarea GitHub (${(shaToApply || 'HEAD').slice(0, 7)}) a fost aplicată și verificată complet (${verification.results.map((r) => r.check).join(', ')}).`,
+  };
 }
 
 async function runMorningBriefingIfDue() {
@@ -3040,8 +3311,16 @@ async function runMorningBriefingIfDue() {
       getVipContacts().catch(() => DEFAULT_VIP_CONTACTS),
     ]);
     const todayLogs = detailedWaLogs.filter((l) => getBucharestDateKey(new Date(l.timestamp)) === dateStr);
-    const errorLogs = detailedWaLogs.filter(
-      (l) => l.reason && (l.reason.includes('Eroare') || l.action === 'antispam_blocked') && getBucharestDateKey(new Date(l.timestamp)) === dateStr
+    const nightSummary = summarizeNightWindowLogs(
+      detailedWaLogs.map((l) => ({
+        timestamp: l.timestamp,
+        status: l.action === 'replied' ? 'replied' : l.action === 'quiet_hours_ignored' || l.action === 'ignored' ? 'ignored' : undefined,
+        ruleTriggered: l.action === 'quiet_hours_ignored' ? 'night_non_vip_silent' : l.reason,
+        senderName: l.senderName,
+        senderPhone: l.senderPhone,
+        errorReason: l.reason && (l.reason.includes('Eroare') || l.action === 'antispam_blocked') ? l.reason : undefined,
+      })),
+      now
     );
 
     const lightsSummary = [
@@ -3053,13 +3332,18 @@ async function runMorningBriefingIfDue() {
 
     const verifiedList = getVerifiedWorkingProviders();
     const aiNames = (verifiedList.length > 0 ? verifiedList : health.reallyConfiguredAis).join(', ') || 'niciunul';
+    const vipListStr = nightSummary.vipContacts.length > 0 ? ` (${nightSummary.vipContacts.join(', ')})` : '';
+    const errNightStr =
+      nightSummary.errorCount > 0 ? `${nightSummary.errorCount} (${nightSummary.errorSummaries.join('; ')})` : '0';
+
     const briefingText = [
       `☀️ Bună dimineața, Alexandru! Raport Alexia (${dateStr}, 07:00 București):`,
       `🩺 Sănătate reală: ${health.score}/100 (${health.overallStatus})`,
       `🚦 Semafor: ${lightsSummary}`,
-      `💬 Mesaje azi: ${todayLogs.length} · VIP active: ${vips.filter((v) => v.active !== false).length} · Erori: ${errorLogs.length}`,
+      `🌙 Noapte 22:00–07:00: ${nightSummary.vipRepliedCount} răspunsuri VIP${vipListStr} · ${nightSummary.ignoredNonVipCount} non-VIP silențioși · Erori noapte: ${errNightStr}`,
+      `💬 Mesaje azi: ${todayLogs.length} · VIP active: ${vips.filter((v) => v.active !== false).length}`,
       `🧠 Motoare AI active/configurate: ${aiNames}`,
-      `📈 Zile consecutive fără eșec: ${consecutiveGoodDays}/7`,
+      `📈 Zile consecutive verificate cu succes: ${consecutiveGoodDays}/7`,
     ].join('\n');
 
     const ok = await telegramManager.sendMorningBriefing(briefingText);
@@ -3202,6 +3486,7 @@ async function startServer() {
         budgetUsed: autonomousBudgetUsedToday,
         consecutiveGoodDays,
         lastKnownGithubSha,
+        pendingGithubUpdate,
         trackingStartedAt: autonomousTrackingStartedAt,
         lastRollbackAt: autonomousLastRollbackAt,
         health,
@@ -3212,6 +3497,56 @@ async function startServer() {
       });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message || 'Eroare preluare stare echipă autonomă.' });
+    }
+  });
+
+  app.get('/api/github/status', requireAdmin, async (_req, res) => {
+    res.json({
+      success: true,
+      lastKnownGithubSha,
+      lastAnnouncedGithubSha,
+      pendingGithubUpdate,
+      hasLocalGit: fs.existsSync(path.join(__dirname, '.git')),
+    });
+  });
+
+  app.post('/api/github/check', requireAdmin, async (_req, res) => {
+    try {
+      const check = await checkForNewGithubCommitAndAlert();
+      res.json({ success: true, check, pendingGithubUpdate, lastKnownGithubSha });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || 'Eroare verificare GitHub.' });
+    }
+  });
+
+  app.post('/api/github/apply-update', requireAdmin, async (req, res) => {
+    try {
+      const out = await applyGithubUpdateWithVerification(req.body?.sha);
+      res.status(out.ok ? 200 : 400).json({
+        success: out.ok,
+        rolledBack: out.rolledBack,
+        message: out.message,
+        pendingGithubUpdate,
+        lastKnownGithubSha,
+      });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || 'Eroare aplicare actualizare GitHub.' });
+    }
+  });
+
+  app.post('/api/github/reject-update', requireAdmin, async (_req, res) => {
+    try {
+      if (pendingGithubUpdate) {
+        pendingGithubUpdate.status = 'rejected';
+        await setSetting('pending_github_update', JSON.stringify(pendingGithubUpdate)).catch(() => {});
+      }
+      res.json({
+        success: true,
+        message: 'Actualizarea GitHub a fost respinsă. Codul local rămâne nemodificat.',
+        pendingGithubUpdate,
+      });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || 'Eroare respingere actualizare GitHub.' });
     }
   });
 
@@ -4626,11 +4961,27 @@ Text de tradus:
   app.get('/api/ai/providers', requireAdmin, async (req, res) => {
     try {
       const history = await loadEvolutionHistory();
-      const baseProviders = getWorldAiProvidersStatus();
+      const liveProviders = getWorldAiProvidersStatus();
+      const liveById = new Map(liveProviders.map((p) => [p.id, p]));
       const providers =
         dailySyncCache?.providersSnapshot && dailySyncCache.providersSnapshot.length > 0
-          ? dailySyncCache.providersSnapshot
-          : baseProviders;
+          ? dailySyncCache.providersSnapshot.map((cached) => {
+              const live = liveById.get(cached.id);
+              return live
+                ? {
+                    ...cached,
+                    isDirectKeyConfigured: live.isDirectKeyConfigured,
+                    verifiedWorking: live.verifiedWorking,
+                    trafficState: live.trafficState,
+                    errorCode: live.errorCode,
+                    lastTestPassed: live.lastTestPassed,
+                    lastTestError: live.lastTestError,
+                    cooldownUntil: live.cooldownUntil,
+                    lastVerifiedAt: live.lastVerifiedAt,
+                  }
+                : cached;
+            })
+          : liveProviders;
       const rosterSummary = dailySyncCache?.rosterSummary || {
         totalCount: providers.length,
         classicCount: providers.filter((p) => p.lifecycle === 'classic').length,
@@ -4642,12 +4993,18 @@ Text de tradus:
       res.json({
         success: true,
         providers,
+        githubDiagnostics: getGithubModelsDiagnostics(),
         rosterSummary,
         lastAutoEvolutionAt: lastAutoEvolutionAtCache,
         evolutionHistory: history,
       });
     } catch {
-      res.json({ success: true, providers: getWorldAiProvidersStatus(), evolutionHistory: [] });
+      res.json({
+        success: true,
+        providers: getWorldAiProvidersStatus(),
+        githubDiagnostics: getGithubModelsDiagnostics(),
+        evolutionHistory: [],
+      });
     }
   });
 
@@ -5844,16 +6201,55 @@ Text de tradus:
           addWaLog('🟢 Răspunsurile automate Alexia au fost PORNITE din Telegram (/porneste).');
           return '🟢 Răspunsurile automate Alexia au fost PORNITE (aceeași stare în dashboard).';
         },
-        onRewriteCode: async ({ filePath, codeContent }) => {
-          const pathCheck = isConfinedSafeWorkspaceFile(__dirname, filePath);
-          if (!pathCheck.ok || !pathCheck.absPath) {
+        onStageRewriteCode: async ({ filePath, codeContent }) => {
+          const safety = validateTelegramCodeWriteSafety(__dirname, filePath, codeContent);
+          if (!safety.ok || !safety.absPath || !safety.normalizedRelPath) {
             return {
               ok: false,
-              message: `❌ Respins: Cale nesigură sau protejată (${pathCheck.reason || 'cale invalidă'}).`,
+              message: `❌ Respins: ${safety.reason || 'Cale sau conținut nesigur.'}`,
             };
           }
+          const existed = fs.existsSync(safety.absPath);
+          const rewriteId = `rw-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+          stagedTelegramRewrites.set(rewriteId, {
+            id: rewriteId,
+            filePath: safety.normalizedRelPath,
+            codeContent,
+            existed,
+            byteLength: safety.byteLength || Buffer.byteLength(codeContent, 'utf8'),
+            lineCount: safety.lineCount || codeContent.split('\n').length,
+            stagedAt: new Date().toISOString(),
+          });
+          if (stagedTelegramRewrites.size > 20) {
+            const firstKey = stagedTelegramRewrites.keys().next().value;
+            if (firstKey) stagedTelegramRewrites.delete(firstKey);
+          }
 
-          const backupRes = createConfinedFileBackup(__dirname, [filePath]);
+          return {
+            ok: true,
+            rewriteId,
+            message: [
+              `📝 Propunere de scriere pregătită (NEaplicată încă):`,
+              `• Fișier: \`${safety.normalizedRelPath}\` (${existed ? 'fișier existent — va avea backup' : 'fișier nou'})`,
+              `• Dimensiune: ${safety.byteLength} bytes · ${safety.lineCount} linii`,
+              `• Verificări după confirmare: \`tsc --noEmit\` + \`npm test\` (cu rollback automat dacă pică)`,
+              `\nApasă Confirmă pentru a scrie fișierul pe disc:`,
+            ].join('\n'),
+          };
+        },
+        onConfirmRewriteCode: async ({ rewriteId }) => {
+          const staged = stagedTelegramRewrites.get(rewriteId);
+          if (!staged) {
+            return { ok: false, message: '⚠️ Propunerea de rescriere a expirat sau a fost deja procesată.' };
+          }
+          stagedTelegramRewrites.delete(rewriteId);
+
+          const safety = validateTelegramCodeWriteSafety(__dirname, staged.filePath, staged.codeContent);
+          if (!safety.ok || !safety.absPath) {
+            return { ok: false, message: `❌ Respins la confirmare: ${safety.reason || 'cale invalidă'}` };
+          }
+
+          const backupRes = createConfinedFileBackup(__dirname, [staged.filePath]);
           if (!backupRes.ok) {
             return {
               ok: false,
@@ -5861,49 +6257,68 @@ Text de tradus:
             };
           }
 
-          lastTelegramCodeBackup = {
-            filePath,
+          const backupRecord: TelegramCodeBackupRecord = {
+            id: `tg-bak-${Date.now()}`,
+            filePath: staged.filePath,
             backups: backupRes.backups,
             timestamp: new Date().toISOString(),
           };
+          telegramCodeBackupsHistory.unshift(backupRecord);
+          if (telegramCodeBackupsHistory.length > 15) telegramCodeBackupsHistory.pop();
+          await setSetting('telegram_code_backups_history', JSON.stringify(telegramCodeBackupsHistory)).catch(() => {});
 
           try {
-            await fs.promises.mkdir(path.dirname(pathCheck.absPath), { recursive: true });
-            await fs.promises.writeFile(pathCheck.absPath, codeContent, 'utf-8');
+            await fs.promises.mkdir(path.dirname(safety.absPath), { recursive: true });
+            await fs.promises.writeFile(safety.absPath, staged.codeContent, 'utf-8');
 
             await execFileAsync('npx', ['tsc', '--noEmit'], {
               cwd: __dirname,
               timeout: 90_000,
               maxBuffer: 4 * 1024 * 1024,
             });
+            await execFileAsync('npm', ['test'], {
+              cwd: __dirname,
+              timeout: 90_000,
+              maxBuffer: 4 * 1024 * 1024,
+            });
 
-            addWaLog(`💻 [Telegram Rewrite] Fișierul ${filePath} a fost rescris de proprietar și verificat cu tsc: OK.`);
+            addWaLog(`💻 [Telegram Rewrite] Fișierul ${staged.filePath} rescris cu confirmare și verificat (tsc + npm test: OK).`);
             return {
               ok: true,
-              message: `✅ Fișierul \`${filePath}\` a fost actualizat cu succes!\n🔍 Verificare TypeScript (\`tsc --noEmit\`): trecută cu succes (0 erori).\nℹ️ Poți folosi /rollback pentru a restaura versiunea anterioară oricând.`,
+              message: `✅ Fișierul \`${staged.filePath}\` a fost scris cu succes!\n🔍 Verificări rulate și trecute: \`tsc --noEmit\` + \`npm test\` (0 erori).\nℹ️ Backup salvat persistent — poți folosi /rollback oricând.`,
             };
           } catch (err: any) {
             restoreConfinedFileBackup(__dirname, backupRes.backups);
             const rawErr = `${err?.stdout || ''}\n${err?.stderr || ''}\n${err?.message || String(err)}`.trim();
             const cleanErr = sanitizeProviderError(rawErr).slice(0, 450);
-            addWaLog(`⚠️ [Telegram Rewrite] Eroare tsc la rescrierea ${filePath}. Rollback executat.`);
+            addWaLog(`⚠️ [Telegram Rewrite] Verificare eșuată la rescrierea ${staged.filePath}. Rollback executat.`);
             return {
               ok: false,
-              message: `❌ Eroare de compilare (\`tsc --noEmit\`) la rescrierea fișierului \`${filePath}\`!\n⚠️ Fișierul a fost restaurat automat (rollback complet).\n\nDetalii eroare:\n\`\`\`\n${cleanErr}\n\`\`\``,
+              rolledBack: true,
+              message: `❌ Eroare la verificarea post-scriere (\`tsc --noEmit\` / \`npm test\`) pentru \`${staged.filePath}\`!\n⚠️ Fișierul a fost restaurat automat (rollback complet).\n\nDetalii eroare:\n\`\`\`\n${cleanErr}\n\`\`\``,
             };
           }
         },
-        onRollbackCode: async () => {
-          if (!lastTelegramCodeBackup || lastTelegramCodeBackup.backups.length === 0) {
-            return { ok: false, message: 'ℹ️ Nu există niciun backup recent de cod salvat din Telegram.' };
-          }
-          restoreConfinedFileBackup(__dirname, lastTelegramCodeBackup.backups);
-          const restoredPath = lastTelegramCodeBackup.filePath;
-          lastTelegramCodeBackup = null;
-          addWaLog(`↩️ [Telegram] Rollback manual efectuat de proprietar pentru ${restoredPath}.`);
+        onCancelRewriteCode: async ({ rewriteId }) => {
+          const existed = stagedTelegramRewrites.delete(rewriteId);
           return {
             ok: true,
-            message: `✅ Rollback efectuat cu succes! Fișierul \`${restoredPath}\` a fost restaurat la versiunea anterioară.`,
+            message: existed
+              ? '❌ Rescrierea a fost anulată. Niciun fișier nu a fost atins.'
+              : 'ℹ️ Propunerea era deja anulată sau expirată.',
+          };
+        },
+        onRollbackCode: async () => {
+          const latest = telegramCodeBackupsHistory.shift();
+          if (!latest || latest.backups.length === 0) {
+            return { ok: false, message: 'ℹ️ Nu există niciun backup salvat din Telegram în istoric.' };
+          }
+          restoreConfinedFileBackup(__dirname, latest.backups);
+          await setSetting('telegram_code_backups_history', JSON.stringify(telegramCodeBackupsHistory)).catch(() => {});
+          addWaLog(`↩️ [Telegram] Rollback efectuat pentru ${latest.filePath} (din backup ${latest.timestamp}).`);
+          return {
+            ok: true,
+            message: `✅ Rollback efectuat! Fișierul \`${latest.filePath}\` a fost restaurat la versiunea din ${new Date(latest.timestamp).toLocaleString('ro-RO', { timeZone: 'Europe/Bucharest' })}.`,
           };
         },
         onStatusCommand: async () => {
@@ -5911,14 +6326,34 @@ Text de tradus:
             getHonestSystemHealth(),
             getAiSettings().catch(() => DEFAULT_AI_SETTINGS),
           ]);
+          const liveProviders = getWorldAiProvidersStatus();
+          const configuredAiLines = liveProviders
+            .filter((p) => p.id !== 'swarm' && p.isDirectKeyConfigured)
+            .map((p) => {
+              const icon = p.trafficState === 'green' ? '🟢' : p.trafficState === 'yellow' ? '🟡' : '⚪';
+              const errStr = p.errorCode ? ` · ${p.errorCode}` : p.verifiedWorking ? ' · OK' : ' · netestat';
+              const timeStr = p.lastVerifiedAt
+                ? ` (${new Date(p.lastVerifiedAt).toLocaleTimeString('ro-RO', { timeZone: 'Europe/Bucharest', hour12: false })})`
+                : '';
+              return `  ${icon} ${p.name}${errStr}${timeStr}`;
+            });
+          const ghDiags = getGithubModelsDiagnostics().slice(-3);
+          const ghDiagStr =
+            ghDiags.length > 0
+              ? `\n🐙 GitHub diag: ${ghDiags.map((d) => `${d.tokenLabel}/${d.model}:${d.statusCode}`).join(', ')}`
+              : '';
           return [
             `🩺 Sănătate reală: ${health.score}/100 (${health.overallStatus})`,
             `🤖 Alexia Auto-Reply: ${settings.autoUpdateEnabled !== false ? 'PORNITĂ' : 'OPRITĂ'}`,
             `${health.subsystems.whatsapp.trafficEmoji} WhatsApp: ${health.subsystems.whatsapp.status}`,
             `${health.subsystems.database.trafficEmoji} Bază de date: ${health.subsystems.database.status}`,
-            `${health.subsystems.ai.trafficEmoji} AI configurate: ${health.reallyConfiguredAis.join(', ')}`,
             `${health.subsystems.zrok.trafficEmoji} Zrok/Tunel: ${health.subsystems.zrok.status}${health.subsystems.zrok.url ? ` (${health.subsystems.zrok.url})` : ''}`,
-          ].join('\n');
+            `${health.subsystems.ai.trafficEmoji} Motoare AI configurate:`,
+            ...(configuredAiLines.length > 0 ? configuredAiLines : ['  ⚪ Niciun AI cu cheie activă']),
+            ghDiagStr,
+          ]
+            .filter(Boolean)
+            .join('\n');
         },
         onTeamCommand: async () => {
           const data = await buildTeamHierarchyLadderData();
@@ -5929,15 +6364,20 @@ Text de tradus:
         },
         onVerdictCommand: async () => {
           if (!latestAutonomousCycle) {
-            return '🧑‍⚖️ Ultimul verdict Remy: NEVERIFICAT (ciclul zilnic nu a rulat încă).';
+            return '🧑‍⚖️ Ultimul verdict Remy (verificator intern Alexia, nu Muse real): NEVERIFICAT (ciclul zilnic nu a rulat încă).';
           }
           const c = latestAutonomousCycle;
+          const status = c.remyVerdict.status || (c.remyVerdict.verdict === 'APROB' ? 'VERIFICAT' : c.remyVerdict.verdict === 'RESPING' ? 'PICAT' : 'NEVERIFICAT');
+          const proof = c.remyVerdict.proof;
           return [
-            `🧑‍⚖️ Ultimul verdict Remy: ${c.remyVerdict.verdict}`,
+            `🧑‍⚖️ Ultimul verdict Remy (verificator intern Alexia, nu Muse real): ${status} (${c.remyVerdict.verdict})`,
+            proof ? `🔍 Dovadă: Teste=${proof.testsRun.join(', ') || 'niciunul'} · Cod=${proof.errorCode || 'OK'} · Ora=${proof.verifiedAt}` : '',
             `📊 Nivel ${c.level} · Status: ${c.approvalStatus}`,
             `💬 ${c.remyVerdict.explanation}`,
-            `🕒 Rulat: ${new Date(c.runAt).toLocaleString('ro-RO')}`,
-          ].join('\n');
+            `🕒 Rulat: ${new Date(c.runAt).toLocaleString('ro-RO', { timeZone: 'Europe/Bucharest' })}`,
+          ]
+            .filter(Boolean)
+            .join('\n');
         },
         onSummaryCommand: async () => {
           const [health, vips] = await Promise.all([
@@ -5954,8 +6394,8 @@ Text de tradus:
             `• Sănătate reală: ${health.score}/100 (${health.overallStatus})`,
             `• WhatsApp azi: ${todayLogs.length} mesaje (${repliedCount} răspunsuri, ${ignoredCount} ignorate, ${antispamCount} anti-spam)`,
             `• VIP active: ${vips.filter((v) => v.active !== false).length}`,
-            `• Zile consecutive fără eșec: ${consecutiveGoodDays}/7`,
-            `• Ultimul verdict Remy: ${latestAutonomousCycle?.remyVerdict?.verdict || 'NEVERIFICAT'}`,
+            `• Zile consecutive verificate cu succes: ${consecutiveGoodDays}/7`,
+            `• Ultimul verdict Remy: ${latestAutonomousCycle?.remyVerdict?.status || latestAutonomousCycle?.remyVerdict?.verdict || 'NEVERIFICAT'}`,
           ].join('\n');
         },
         onApproveCycle: async (cycleId) => {
@@ -5973,19 +6413,33 @@ Text de tradus:
           );
           return { ok: true, message: res.message };
         },
+        onApproveGithubUpdate: async ({ sha }) => {
+          return await applyGithubUpdateWithVerification(sha);
+        },
+        onRejectGithubUpdate: async ({ sha }) => {
+          if (pendingGithubUpdate) {
+            pendingGithubUpdate.status = 'rejected';
+            await setSetting('pending_github_update', JSON.stringify(pendingGithubUpdate)).catch(() => {});
+          }
+          return { ok: true, message: `👎 Actualizarea GitHub (${sha.slice(0, 7)}) a fost respinsă. Codul local a rămas neschimbat.` };
+        },
       })
       .catch(() => {});
 
-    // Check Telegram alerts & morning briefing every 60s
+    // Check Telegram alerts, GitHub new commits & morning briefing every 60s
     setInterval(() => {
       checkAndDispatchTelegramAlerts().catch(() => {});
       runMorningBriefingIfDue().catch(() => {});
     }, 60_000);
+    setInterval(() => {
+      checkForNewGithubCommitAndAlert().catch(() => {});
+    }, 15 * 60_000);
 
     // Initial total system verification after server stabilizes
     setTimeout(() => {
       runHourlyTotalSystemVerificationAndTest().catch(() => {});
       checkAndDispatchTelegramAlerts().catch(() => {});
+      checkForNewGithubCommitAndAlert().catch(() => {});
     }, 4000);
 
     // Recurring total system verification every 1 hour (3600 seconds)

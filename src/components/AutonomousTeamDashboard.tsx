@@ -92,6 +92,13 @@ export interface AutonomousDailyCycle {
   remyVerdict: {
     engine: string;
     verdict: 'APROB' | 'RESPING' | 'NEVERIFICAT';
+    status?: 'VERIFICAT' | 'PICAT' | 'NEVERIFICAT';
+    isRealMuse?: boolean;
+    proof?: {
+      testsRun: string[];
+      errorCode: string | null;
+      verifiedAt: string;
+    };
     explanation: string;
     checks: {
       honestHealthPassed: boolean;
@@ -108,14 +115,25 @@ export interface AutonomousDailyCycle {
     syntaxSafe: boolean;
     noSecretsExposed: boolean;
     noBannedPaths: boolean;
-    typescriptTypesValid: boolean;
+    typescriptTypesValid: boolean | null;
   };
-  approvalStatus: 'auto_applied' | 'pending_user_approval' | 'user_approved' | 'rejected_by_remy' | 'rejected_by_owner' | 'rolled_back';
+  approvalStatus: 'auto_applied' | 'pending_user_approval' | 'user_approved' | 'approved_no_patch' | 'rejected_by_remy' | 'rejected_by_owner' | 'rolled_back';
   applied: boolean;
   appliedAt?: string;
   rolledBack: boolean;
   rolledBackAt?: string;
   rollbackReason?: string;
+}
+
+export interface PendingGithubUpdate {
+  sha: string;
+  shortSha: string;
+  message: string;
+  author?: string;
+  detectedAt: string;
+  repo: string;
+  status: 'pending' | 'applied' | 'rejected' | 'failed';
+  lastError?: string;
 }
 
 interface LadderStep {
@@ -169,6 +187,7 @@ export function AutonomousTeamDashboard() {
   const [totalCallsToday, setTotalCallsToday] = useState<number>(0);
   const [weeklyReport, setWeeklyReport] = useState<WeeklyReportData | null>(null);
   const [autoBackupInfo, setAutoBackupInfo] = useState<{ createdAt?: string; vipCount?: number } | null>(null);
+  const [pendingGithubUpdate, setPendingGithubUpdate] = useState<PendingGithubUpdate | null>(null);
 
   const [level, setLevel] = useState<number>(1);
   const [consecutiveGoodDays, setConsecutiveGoodDays] = useState<number>(0);
@@ -194,6 +213,7 @@ export function AutonomousTeamDashboard() {
         if (Array.isArray(statusRes.dailyJournal)) setDailyJournal(statusRes.dailyJournal);
         if (Array.isArray(statusRes.repairHistory)) setRepairHistory(statusRes.repairHistory);
         if (statusRes.health) setHealth(statusRes.health);
+        setPendingGithubUpdate(statusRes.pendingGithubUpdate || null);
         setLevel(statusRes.level || 1);
         setConsecutiveGoodDays(Number(statusRes.consecutiveGoodDays || 0));
         setBudgetLimit(statusRes.budgetLimit || 5);
@@ -335,6 +355,65 @@ export function AutonomousTeamDashboard() {
       }
     } catch {
       setActionNotice('❌ Eroare la rollback.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleCheckGithub = async () => {
+    setLoading(true);
+    try {
+      const res = await authedFetch('/api/github/check', { method: 'POST' });
+      const data = await res.json();
+      if (data.success) {
+        setPendingGithubUpdate(data.pendingGithubUpdate || null);
+        setActionNotice(
+          data.check?.isNewer
+            ? `🆕 Commit nou pe GitHub (${data.check.sha?.slice(0, 7)}): așteaptă aprobarea ta.`
+            : data.check?.ok
+            ? `✓ GitHub verificat (${data.check.sha?.slice(0, 7)}): niciun commit nou.`
+            : `⚠️ GitHub indisponibil: ${data.check?.error || 'eroare necunoscută'}`
+        );
+      } else {
+        setActionNotice(`❌ ${data.error || 'Eroare verificare GitHub.'}`);
+      }
+    } catch {
+      setActionNotice('❌ Eroare de rețea la verificarea GitHub.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleApplyGithubUpdate = async () => {
+    if (!pendingGithubUpdate) return;
+    setLoading(true);
+    setActionNotice('⏳ Aplic actualizarea GitHub și rulez verificările (tsc + teste)...');
+    try {
+      const res = await authedFetch('/api/github/apply-update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sha: pendingGithubUpdate.sha }),
+      });
+      const data = await res.json();
+      setPendingGithubUpdate(data.pendingGithubUpdate || null);
+      setActionNotice(data.success ? `✅ ${data.message}` : `❌ ${data.message || data.error || 'Actualizarea a eșuat.'}`);
+      fetchAllTeamData();
+    } catch {
+      setActionNotice('❌ Eroare la aplicarea actualizării GitHub.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRejectGithubUpdate = async () => {
+    setLoading(true);
+    try {
+      const res = await authedFetch('/api/github/reject-update', { method: 'POST' });
+      const data = await res.json();
+      setPendingGithubUpdate(data.pendingGithubUpdate || null);
+      setActionNotice(data.message || '👎 Actualizarea GitHub a fost respinsă.');
+    } catch {
+      setActionNotice('❌ Eroare la respingerea actualizării GitHub.');
     } finally {
       setLoading(false);
     }
@@ -705,6 +784,64 @@ export function AutonomousTeamDashboard() {
             </div>
           </div>
 
+          {/* GITHUB UPDATE APPROVAL CARD */}
+          <div className="bg-[#05070B] p-4 rounded-xl border border-white/[0.08] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                <span>🐙</span>
+                <span>Monitorizare &amp; Aprobare Update GitHub</span>
+              </div>
+              <button
+                type="button"
+                onClick={handleCheckGithub}
+                disabled={loading}
+                className="h-7 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-[11px] font-mono text-slate-200 cursor-pointer disabled:opacity-50"
+              >
+                🔄 Verifică GitHub Acum
+              </button>
+            </div>
+            {pendingGithubUpdate ? (
+              <div className="p-3 rounded-lg bg-[#090D13] border border-white/[0.08] space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                  <span className="text-amber-300 font-semibold">
+                    Commit {pendingGithubUpdate.shortSha} ({pendingGithubUpdate.repo})
+                  </span>
+                  <span className="text-slate-400 uppercase">{pendingGithubUpdate.status}</span>
+                </div>
+                <div className="text-slate-200">{pendingGithubUpdate.message}</div>
+                {pendingGithubUpdate.lastError && (
+                  <div className="text-[11px] font-mono text-rose-300 bg-rose-950/30 border border-rose-500/30 rounded p-2">
+                    {pendingGithubUpdate.lastError}
+                  </div>
+                )}
+                {pendingGithubUpdate.status === 'pending' && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={handleApplyGithubUpdate}
+                      disabled={loading}
+                      className="h-8 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs cursor-pointer disabled:opacity-50"
+                    >
+                      ✅ Aprobă &amp; Verifică Update
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleRejectGithubUpdate}
+                      disabled={loading}
+                      className="h-8 px-3 rounded-lg bg-white/[0.06] hover:bg-red-950/60 border border-white/[0.1] text-slate-200 font-medium text-xs cursor-pointer disabled:opacity-50"
+                    >
+                      👎 Respinge Update
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="text-[11px] font-mono text-slate-400">
+                Nicio actualizare GitHub nouă în așteptare. Nicio modificare de cod nu se aplică fără aprobarea ta.
+              </div>
+            )}
+          </div>
+
           {/* LATEST CYCLE CARD */}
           {cycle ? (
             <div className="bg-[#05070B] p-5 rounded-xl border border-white/[0.08] space-y-4">
@@ -718,63 +855,122 @@ export function AutonomousTeamDashboard() {
                     className={`font-semibold px-2 py-0.5 rounded text-[11px] ${
                       cycle.applied
                         ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                        : cycle.approvalStatus === 'approved_no_patch'
+                        ? 'bg-amber-500/20 text-amber-200 border border-amber-500/30'
                         : cycle.rolledBack
                         ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                        : 'bg-red-500/20 text-red-300 border border-red-500/30'
+                        : cycle.approvalStatus === 'rejected_by_owner' || cycle.approvalStatus === 'rejected_by_remy'
+                        ? 'bg-red-500/20 text-red-300 border border-red-500/30'
+                        : 'bg-white/[0.08] text-slate-200 border border-white/[0.12]'
                     }`}
                   >
-                    {cycle.applied ? '✅ Marcat aprobat' : cycle.rolledBack ? '⟲ Rollback' : '⏳ În Așteptare'}
+                    {cycle.applied
+                      ? '✅ Aplicat & Verificat'
+                      : cycle.approvalStatus === 'approved_no_patch'
+                      ? 'ℹ️ Propunere fără modificare aplicată'
+                      : cycle.rolledBack
+                      ? '⟲ Rollback'
+                      : cycle.approvalStatus === 'rejected_by_owner'
+                      ? '👎 Respins de proprietar'
+                      : cycle.approvalStatus === 'rejected_by_remy'
+                      ? '⛔ Respins de Remy'
+                      : '⏳ În Așteptare'}
                   </span>
                 </div>
               </div>
 
               {/* REMY VERDICT BLOCK */}
-              <div className="p-4 rounded-xl bg-[#090D13] border border-white/[0.1] space-y-2.5">
-                <div className="flex justify-between items-center">
-                  <div className="flex items-center gap-2">
-                    <span className="text-base">🧑‍⚖️</span>
-                    <span className="font-semibold text-white text-xs">Verdictul lui Remy (Verificatorul Cinstit):</span>
-                  </div>
-                  <span
-                    className={`font-mono text-xs font-bold px-2.5 py-1 rounded-lg ${
-                      cycle.remyVerdict.verdict === 'APROB'
-                        ? 'bg-emerald-500 text-slate-950'
-                        : cycle.remyVerdict.verdict === 'RESPING'
-                        ? 'bg-red-500 text-white'
-                        : 'bg-amber-500 text-slate-950'
-                    }`}
-                  >
-                    {cycle.remyVerdict.verdict}
-                  </span>
-                </div>
-                <p className="text-xs text-slate-300 bg-[#05070B] p-3 rounded-lg border border-white/[0.06] leading-relaxed">
-                  {cycle.remyVerdict.explanation}
-                </p>
+              {(() => {
+                const remyStatus =
+                  cycle.remyVerdict.status ||
+                  (cycle.remyVerdict.verdict === 'APROB'
+                    ? 'VERIFICAT'
+                    : cycle.remyVerdict.verdict === 'RESPING'
+                    ? 'PICAT'
+                    : 'NEVERIFICAT');
+                return (
+                  <div className="p-4 rounded-xl bg-[#090D13] border border-white/[0.1] space-y-2.5">
+                    <div className="flex flex-wrap justify-between items-center gap-2">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-base">🧑‍⚖️</span>
+                          <span className="font-semibold text-white text-xs">Verdict Remy (verificator intern Alexia, nu Muse real)</span>
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                          Decizie tehnică internă: {cycle.remyVerdict.verdict} · Verdict final pe GitHub aparține lui Muse
+                        </div>
+                      </div>
+                      <span
+                        className={`font-mono text-xs font-bold px-2.5 py-1 rounded-lg ${
+                          remyStatus === 'VERIFICAT'
+                            ? 'bg-emerald-500 text-slate-950'
+                            : remyStatus === 'PICAT'
+                            ? 'bg-red-500 text-white'
+                            : 'bg-amber-500 text-slate-950'
+                        }`}
+                      >
+                        {remyStatus}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-300 bg-[#05070B] p-3 rounded-lg border border-white/[0.06] leading-relaxed">
+                      {cycle.remyVerdict.explanation}
+                    </p>
 
-                {/* Pre-Approval Automated Tests Badges (Etapa 4) */}
-                {cycle.preApprovalTests && (
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 font-mono text-[10px]">
-                    <div className="p-2 rounded bg-[#05070B] border border-white/[0.06]">
-                      Sintaxă Sigură: {cycle.preApprovalTests.syntaxSafe ? '🟢 OK' : '🔴 Eșuat'}
-                    </div>
-                    <div className="p-2 rounded bg-[#05070B] border border-white/[0.06]">
-                      Zero Secrete: {cycle.preApprovalTests.noSecretsExposed ? '🟢 OK' : '🔴 Eșuat'}
-                    </div>
-                    <div className="p-2 rounded bg-[#05070B] border border-white/[0.06]">
-                      Căi Protejate: {cycle.preApprovalTests.noBannedPaths ? '🟢 OK' : '🔴 Eșuat'}
-                    </div>
-                    <div className="p-2 rounded bg-[#05070B] border border-white/[0.06]">
-                      Tipuri TS: {cycle.preApprovalTests.typescriptTypesValid ? '🟢 OK' : '🔴 Eșuat'}
+                    {/* Remy Proof Block */}
+                    {cycle.remyVerdict.proof && (
+                      <div className="p-2.5 rounded-lg bg-[#05070B] border border-white/[0.06] font-mono text-[10px] text-slate-300 space-y-1">
+                        <div>
+                          <span className="text-slate-500">Dovadă verificare — Teste rulate: </span>
+                          <span>{cycle.remyVerdict.proof.testsRun.join(' | ') || 'N/A'}</span>
+                        </div>
+                        <div className="flex flex-wrap gap-4">
+                          <span>
+                            <span className="text-slate-500">Cod eroare: </span>
+                            <span className={cycle.remyVerdict.proof.errorCode ? 'text-amber-300' : 'text-emerald-400'}>
+                              {cycle.remyVerdict.proof.errorCode || 'niciunul'}
+                            </span>
+                          </span>
+                          <span>
+                            <span className="text-slate-500">Ora verificării: </span>
+                            <span>
+                              {new Date(cycle.remyVerdict.proof.verifiedAt).toLocaleString('ro-RO', { timeZone: 'Europe/Bucharest' })}
+                            </span>
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Pre-Approval Automated Tests Badges */}
+                    {cycle.preApprovalTests && (
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 font-mono text-[10px]">
+                        <div className="p-2 rounded bg-[#05070B] border border-white/[0.06]">
+                          Sintaxă Sigură: {cycle.preApprovalTests.syntaxSafe ? '🟢 OK' : '🔴 Eșuat'}
+                        </div>
+                        <div className="p-2 rounded bg-[#05070B] border border-white/[0.06]">
+                          Zero Secrete: {cycle.preApprovalTests.noSecretsExposed ? '🟢 OK' : '🔴 Eșuat'}
+                        </div>
+                        <div className="p-2 rounded bg-[#05070B] border border-white/[0.06]">
+                          Căi Protejate: {cycle.preApprovalTests.noBannedPaths ? '🟢 OK' : '🔴 Eșuat'}
+                        </div>
+                        <div className="p-2 rounded bg-[#05070B] border border-white/[0.06]">
+                          Tipuri TS:{' '}
+                          {cycle.preApprovalTests.typescriptTypesValid === true
+                            ? '🟢 OK'
+                            : cycle.preApprovalTests.typescriptTypesValid === null
+                            ? '⚪ NEVERIFICAT'
+                            : '🔴 Eșuat'}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-3 text-[10px] text-slate-400 font-mono pt-1">
+                      <span>Motor Remy: {cycle.remyVerdict.engine}</span>
+                      <span>·</span>
+                      <span>Durată: {cycle.remyVerdict.durationMs}ms</span>
                     </div>
                   </div>
-                )}
-
-                <div className="flex flex-wrap items-center gap-3 text-[10px] text-slate-400 font-mono pt-1">
-                  <span>Motor Remy: {cycle.remyVerdict.engine}</span>
-                  <span>·</span>
-                  <span>Durată: {cycle.remyVerdict.durationMs}ms</span>
-                </div>
-              </div>
+                );
+              })()}
 
               {/* GITHUB & STRUCTURED PROPOSAL */}
               <div className="space-y-2.5">
@@ -844,6 +1040,8 @@ export function AutonomousTeamDashboard() {
                 <div className="flex flex-wrap items-center gap-2">
                   {!cycle.applied &&
                     cycle.approvalStatus !== 'rejected_by_owner' &&
+                    cycle.approvalStatus !== 'rejected_by_remy' &&
+                    cycle.approvalStatus !== 'approved_no_patch' &&
                     cycle.remyVerdict.verdict !== 'RESPING' && (
                       <>
                         <button

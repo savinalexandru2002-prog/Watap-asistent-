@@ -59,9 +59,27 @@ export interface TelegramHooks {
     senderName: string;
     chatId: string;
   }) => Promise<{ ok: boolean; message: string }>;
+  onStageRewriteCode?: (params: {
+    filePath: string;
+    codeContent: string;
+    senderName: string;
+    chatId: string;
+  }) => Promise<{ ok: boolean; rewriteId?: string; message: string }>;
+  onConfirmRewriteCode?: (params: {
+    rewriteId: string;
+    senderName: string;
+    chatId: string;
+  }) => Promise<{ ok: boolean; message: string; rolledBack?: boolean }>;
+  onCancelRewriteCode?: (params: {
+    rewriteId: string;
+    senderName: string;
+    chatId: string;
+  }) => Promise<{ ok: boolean; message: string }>;
   onRollbackCode?: (params: { senderName: string; chatId: string }) => Promise<{ ok: boolean; message: string }>;
   onApproveCycle: (cycleId: string) => Promise<{ ok: boolean; message: string; rolledBack?: boolean }>;
   onRejectCycle: (cycleId: string) => Promise<{ ok: boolean; message: string }>;
+  onApproveGithubUpdate?: (params: { sha: string; senderName: string; chatId: string }) => Promise<{ ok: boolean; message: string; rolledBack?: boolean }>;
+  onRejectGithubUpdate?: (params: { sha: string; senderName: string; chatId: string }) => Promise<{ ok: boolean; message: string }>;
 }
 
 const TELEGRAM_COMMANDS_LIST = [
@@ -149,8 +167,15 @@ class TelegramManager {
   private logs: TelegramLogEntry[] = [];
   private alertCooldowns: Map<string, { signature: string; sentAt: number }> = new Map();
   private activeIncidents: Set<string> = new Set();
+  private incidentSyncChain: Promise<any> = Promise.resolve();
   private ownerPairingCode: string | null = null;
   private ownerPairingExpiresAt: number = 0;
+
+  public resetAlertStateForTest(): void {
+    this.activeIncidents.clear();
+    this.alertCooldowns.clear();
+    this.incidentSyncChain = Promise.resolve();
+  }
 
   private getToken(): string | null {
     const raw = process.env.TELEGRAM_BOT_TOKEN;
@@ -527,6 +552,90 @@ class TelegramManager {
           incomingText: `Respingere buton (${cycleId})`,
           replyText: result.message,
         });
+      } else if (data.startsWith('tg_rewrite_apply:')) {
+        const rewriteId = data.slice('tg_rewrite_apply:'.length);
+        const result = this.hooks.onConfirmRewriteCode
+          ? await this.hooks.onConfirmRewriteCode({ rewriteId, senderName, chatId })
+          : { ok: false, message: 'Confirmarea rescrierii de cod nu este disponibilă.' };
+        await this.callTelegramApi('answerCallbackQuery', {
+          callback_query_id: cqId,
+          text: result.ok ? 'Cod aplicat și verificat!' : result.message.slice(0, 180),
+        });
+        await this.sendTextMessage(chatId, result.message);
+        this.addLog({
+          timestamp: new Date().toISOString(),
+          chatId: maskChatId(chatId) || 'owner',
+          senderName,
+          username,
+          isOwner: true,
+          direction: 'callback',
+          action: result.rolledBack ? 'rollback' : 'code_rewrite',
+          incomingText: `Confirmare rescriere cod (${rewriteId})`,
+          replyText: result.message,
+        });
+      } else if (data.startsWith('tg_rewrite_cancel:')) {
+        const rewriteId = data.slice('tg_rewrite_cancel:'.length);
+        const result = this.hooks.onCancelRewriteCode
+          ? await this.hooks.onCancelRewriteCode({ rewriteId, senderName, chatId })
+          : { ok: true, message: 'Rescriere anulată.' };
+        await this.callTelegramApi('answerCallbackQuery', {
+          callback_query_id: cqId,
+          text: 'Rescriere anulată.',
+        });
+        await this.sendTextMessage(chatId, result.message);
+        this.addLog({
+          timestamp: new Date().toISOString(),
+          chatId: maskChatId(chatId) || 'owner',
+          senderName,
+          username,
+          isOwner: true,
+          direction: 'callback',
+          action: 'code_rewrite',
+          incomingText: `Anulare rescriere cod (${rewriteId})`,
+          replyText: result.message,
+        });
+      } else if (data.startsWith('tg_gh_apply:')) {
+        const sha = data.slice('tg_gh_apply:'.length);
+        const result = this.hooks.onApproveGithubUpdate
+          ? await this.hooks.onApproveGithubUpdate({ sha, senderName, chatId })
+          : { ok: false, message: 'Actualizarea GitHub nu este configurată în server.' };
+        await this.callTelegramApi('answerCallbackQuery', {
+          callback_query_id: cqId,
+          text: result.ok ? 'Actualizare GitHub aplicată!' : result.message.slice(0, 180),
+        });
+        await this.sendTextMessage(chatId, result.message);
+        this.addLog({
+          timestamp: new Date().toISOString(),
+          chatId: maskChatId(chatId) || 'owner',
+          senderName,
+          username,
+          isOwner: true,
+          direction: 'callback',
+          action: result.rolledBack ? 'rollback' : 'approval',
+          incomingText: `Aprobare update GitHub (${sha.slice(0, 7)})`,
+          replyText: result.message,
+        });
+      } else if (data.startsWith('tg_gh_reject:')) {
+        const sha = data.slice('tg_gh_reject:'.length);
+        const result = this.hooks.onRejectGithubUpdate
+          ? await this.hooks.onRejectGithubUpdate({ sha, senderName, chatId })
+          : { ok: true, message: `Actualizarea GitHub (${sha.slice(0, 7)}) a fost respinsă.` };
+        await this.callTelegramApi('answerCallbackQuery', {
+          callback_query_id: cqId,
+          text: 'Actualizare respinsă.',
+        });
+        await this.sendTextMessage(chatId, result.message);
+        this.addLog({
+          timestamp: new Date().toISOString(),
+          chatId: maskChatId(chatId) || 'owner',
+          senderName,
+          username,
+          isOwner: true,
+          direction: 'callback',
+          action: 'approval',
+          incomingText: `Respingere update GitHub (${sha.slice(0, 7)})`,
+          replyText: result.message,
+        });
       }
       return;
     }
@@ -627,6 +736,8 @@ class TelegramManager {
 
         const t0 = Date.now();
         let reply = '';
+        let logIncomingText = text;
+        let replyMarkup: Record<string, any> | undefined;
         if (normalizedCmd === '/stop') reply = await this.hooks.onStopCommand(senderName);
         else if (normalizedCmd === '/porneste' || normalizedCmd === '/pornește') reply = await this.hooks.onStartCommand(senderName);
         else if (normalizedCmd === '/status') reply = await this.hooks.onStatusCommand();
@@ -640,8 +751,29 @@ class TelegramManager {
           reply = remReply || 'Folosește formatul: /memento mâine la 9 să sun la contabil (sau peste 30 minute ...)';
         } else if (normalizedCmd === '/scrie' || normalizedCmd === '/rescrie') {
           const parsed = parseTelegramCodeRewrite(text);
+          logIncomingText = parsed?.filePath
+            ? `[Comandă ${normalizedCmd} pentru ${parsed.filePath} — cod omis din log]`
+            : `${normalizedCmd} [format invalid]`;
           if (!parsed || !parsed.filePath || !parsed.codeContent) {
             reply = '📝 Format rescriere cod:\n/scrie cale/fisier.ts\n```ts\n// codul nou\n```\nSau trimite direct codul cu `// file: cale/fisier.ts` pe prima linie.';
+          } else if (this.hooks.onStageRewriteCode) {
+            const staged = await this.hooks.onStageRewriteCode({
+              filePath: parsed.filePath,
+              codeContent: parsed.codeContent,
+              senderName,
+              chatId,
+            });
+            reply = staged.message;
+            if (staged.ok && staged.rewriteId) {
+              replyMarkup = {
+                inline_keyboard: [
+                  [
+                    { text: '✅ Confirmă scrierea', callback_data: `tg_rewrite_apply:${staged.rewriteId}` },
+                    { text: '❌ Anulează', callback_data: `tg_rewrite_cancel:${staged.rewriteId}` },
+                  ],
+                ],
+              };
+            }
           } else if (this.hooks.onRewriteCode) {
             const rewriteRes = await this.hooks.onRewriteCode({
               rawText: text,
@@ -663,7 +795,7 @@ class TelegramManager {
           }
         }
 
-        await this.sendTextMessage(chatId, reply);
+        await this.sendTextMessage(chatId, reply, replyMarkup);
         this.addLog({
           timestamp: new Date().toISOString(),
           chatId: maskChatId(chatId) || 'owner',
@@ -671,8 +803,8 @@ class TelegramManager {
           username,
           isOwner: true,
           direction: 'in',
-          action: 'command',
-          incomingText: text,
+          action: normalizedCmd === '/scrie' || normalizedCmd === '/rescrie' ? 'code_rewrite' : 'command',
+          incomingText: logIncomingText,
           replyText: reply,
           durationMs: Date.now() - t0,
         });
@@ -718,27 +850,61 @@ class TelegramManager {
 
     // Direct code paste from owner on Telegram (e.g. // file: src/... or File: src/...)
     const directCode = parseTelegramCodeRewrite(text);
-    if (directCode && directCode.filePath && directCode.codeContent && this.hooks.onRewriteCode) {
-      const rewriteRes = await this.hooks.onRewriteCode({
-        rawText: text,
-        filePath: directCode.filePath,
-        codeContent: directCode.codeContent,
-        senderName,
-        chatId,
-      });
-      await this.sendTextMessage(chatId, rewriteRes.message);
-      this.addLog({
-        timestamp: new Date().toISOString(),
-        chatId: maskChatId(chatId) || 'owner',
-        senderName,
-        username,
-        isOwner,
-        direction: 'in',
-        action: 'code_rewrite',
-        incomingText: text,
-        replyText: rewriteRes.message,
-      });
-      return;
+    if (directCode && directCode.filePath && directCode.codeContent) {
+      if (this.hooks.onStageRewriteCode) {
+        const staged = await this.hooks.onStageRewriteCode({
+          filePath: directCode.filePath,
+          codeContent: directCode.codeContent,
+          senderName,
+          chatId,
+        });
+        const replyMarkup =
+          staged.ok && staged.rewriteId
+            ? {
+                inline_keyboard: [
+                  [
+                    { text: '✅ Confirmă scrierea', callback_data: `tg_rewrite_apply:${staged.rewriteId}` },
+                    { text: '❌ Anulează', callback_data: `tg_rewrite_cancel:${staged.rewriteId}` },
+                  ],
+                ],
+              }
+            : undefined;
+        await this.sendTextMessage(chatId, staged.message, replyMarkup);
+        this.addLog({
+          timestamp: new Date().toISOString(),
+          chatId: maskChatId(chatId) || 'owner',
+          senderName,
+          username,
+          isOwner,
+          direction: 'in',
+          action: 'code_rewrite',
+          incomingText: `[Propunere cod directă pentru ${directCode.filePath} — conținut omis din log]`,
+          replyText: staged.message,
+        });
+        return;
+      }
+      if (this.hooks.onRewriteCode) {
+        const rewriteRes = await this.hooks.onRewriteCode({
+          rawText: text,
+          filePath: directCode.filePath,
+          codeContent: directCode.codeContent,
+          senderName,
+          chatId,
+        });
+        await this.sendTextMessage(chatId, rewriteRes.message);
+        this.addLog({
+          timestamp: new Date().toISOString(),
+          chatId: maskChatId(chatId) || 'owner',
+          senderName,
+          username,
+          isOwner,
+          direction: 'in',
+          action: 'code_rewrite',
+          incomingText: `[Rescriere cod pentru ${directCode.filePath} — conținut omis din log]`,
+          replyText: rewriteRes.message,
+        });
+        return;
+      }
     }
 
     // Natural reminder creation from owner on Telegram ("amintește-mi mâine la 9 ...")
@@ -828,52 +994,59 @@ class TelegramManager {
   }
 
   /**
-   * Persistent deduplicated incident alerts:
+   * Persistent deduplicated incident alerts (serialized so overlapping watchdog runs never double-alert):
    * Sends an immediate alert ONCE when an incident transitions from inactive -> active.
-   * Clears the incident when it recovers so it does not spam the owner.
+   * DB persistence runs asynchronously in background so DB slowdowns never stall alerts.
    */
-  public async syncIncidentAlerts(
+  public syncIncidentAlerts(
     incidents: Array<{ key: string; active: boolean; text: string }>
   ): Promise<{ sentKeys: string[]; clearedKeys: string[] }> {
-    const sentKeys: string[] = [];
-    const clearedKeys: string[] = [];
-    let changed = false;
+    const task = this.incidentSyncChain.then(async () => {
+      const sentKeys: string[] = [];
+      const clearedKeys: string[] = [];
+      let changed = false;
 
-    const ownerInfo = this.getOwnerChatId();
-    const canSend = Boolean(this.getToken() && this.enabledByAdmin && ownerInfo.chatId);
+      const ownerInfo = this.getOwnerChatId();
+      const canSend = Boolean(this.getToken() && this.enabledByAdmin && ownerInfo.chatId);
 
-    for (const inc of incidents) {
-      const wasActive = this.activeIncidents.has(inc.key);
-      if (inc.active && !wasActive) {
-        if (canSend && ownerInfo.chatId) {
-          const ok = await this.sendTextMessage(ownerInfo.chatId, inc.text);
-          if (ok) {
+      for (const inc of incidents) {
+        const wasActive = this.activeIncidents.has(inc.key);
+        if (inc.active && !wasActive) {
+          if (canSend && ownerInfo.chatId) {
             this.activeIncidents.add(inc.key);
-            sentKeys.push(inc.key);
-            changed = true;
-            this.addLog({
-              timestamp: new Date().toISOString(),
-              chatId: maskChatId(ownerInfo.chatId) || 'owner',
-              senderName: 'Alertă Incident',
-              isOwner: true,
-              direction: 'alert',
-              action: 'alert',
-              incomingText: inc.key,
-              replyText: inc.text,
-            });
+            const ok = await this.sendTextMessage(ownerInfo.chatId, inc.text);
+            if (ok) {
+              sentKeys.push(inc.key);
+              changed = true;
+              this.addLog({
+                timestamp: new Date().toISOString(),
+                chatId: maskChatId(ownerInfo.chatId) || 'owner',
+                senderName: 'Alertă Incident',
+                isOwner: true,
+                direction: 'alert',
+                action: 'alert',
+                incomingText: inc.key,
+                replyText: inc.text,
+              });
+            } else {
+              this.activeIncidents.delete(inc.key);
+            }
           }
+        } else if (!inc.active && wasActive) {
+          this.activeIncidents.delete(inc.key);
+          clearedKeys.push(inc.key);
+          changed = true;
         }
-      } else if (!inc.active && wasActive) {
-        this.activeIncidents.delete(inc.key);
-        clearedKeys.push(inc.key);
-        changed = true;
       }
-    }
 
-    if (changed) {
-      await setSetting('telegram_active_incidents', JSON.stringify(Array.from(this.activeIncidents))).catch(() => {});
-    }
-    return { sentKeys, clearedKeys };
+      if (changed) {
+        void setSetting('telegram_active_incidents', JSON.stringify(Array.from(this.activeIncidents))).catch(() => {});
+      }
+      return { sentKeys, clearedKeys };
+    });
+
+    this.incidentSyncChain = task.catch(() => {});
+    return task;
   }
 
   public async sendMorningBriefing(text: string): Promise<boolean> {
@@ -900,6 +1073,12 @@ class TelegramManager {
     cycleId: string;
     level: number;
     remyVerdict: 'APROB' | 'RESPING' | 'NEVERIFICAT';
+    remyStatus?: 'VERIFICAT' | 'PICAT' | 'NEVERIFICAT';
+    remyProof?: {
+      testsRun: string[];
+      errorCode: string | null;
+      verifiedAt: string;
+    };
     remyExplanation: string;
     whatChanges?: string;
     why?: string;
@@ -917,20 +1096,32 @@ class TelegramManager {
 
     const cleanDiff = (params.diffSnippet || '').trim();
     const filesLabel = params.filesTouched && params.filesTouched.length > 0 ? params.filesTouched.join(', ') : 'niciun fișier pe disc';
+    const remyStatus =
+      params.remyStatus ||
+      (params.remyVerdict === 'APROB' && params.testsPassed
+        ? 'VERIFICAT'
+        : params.remyVerdict === 'RESPING'
+        ? 'PICAT'
+        : 'NEVERIFICAT');
+    const proofText = params.remyProof
+      ? `Teste: ${params.remyProof.testsRun.join(', ') || 'niciunul'} · Cod: ${params.remyProof.errorCode || 'OK'} · Ora: ${params.remyProof.verifiedAt}`
+      : `Ora: ${new Date().toLocaleTimeString('ro-RO', { timeZone: 'Europe/Bucharest', hour12: false })}`;
+
     const lines = [
       `🤖 Propunere zilnică Alexia (Nivel ${params.level})`,
       `🩺 Sănătate reală: ${params.healthScore}/100`,
-      `🧑‍⚖️ Verdict Remy: ${params.remyVerdict}`,
+      `🧑‍⚖️ Verdict Remy (verificator intern Alexia, nu Muse real): ${remyStatus} (${params.remyVerdict})`,
+      `🔍 Dovadă Remy: ${proofText}`,
       params.whatChanges ? `🔧 Ce schimbă: ${params.whatChanges.slice(0, 250)}` : '',
       params.why ? `🎯 De ce: ${params.why.slice(0, 220)}` : '',
       `📁 Fișiere: ${filesLabel} · Risc: ${(params.riskLevel || 'low').toUpperCase()}`,
       params.githubSummary ? `🐙 GitHub: ${params.githubSummary}` : '',
-      `💬 Remy: ${params.remyExplanation.slice(0, 260)}`,
-      `🧪 Teste pre-aprobare: ${params.testsPassed ? 'TRECUTE' : 'CĂZUTE'}`,
+      `💬 Explicație Remy: ${params.remyExplanation.slice(0, 260)}`,
       cleanDiff ? `📄 Diff scurt:\n${cleanDiff.slice(0, 400)}` : '',
     ].filter(Boolean);
 
-    const canApproveWithButtons = params.needsUserButtonApproval && params.remyVerdict === 'APROB' && params.testsPassed;
+    const canApproveWithButtons =
+      params.needsUserButtonApproval && remyStatus === 'VERIFICAT' && params.remyVerdict === 'APROB' && params.testsPassed;
     const replyMarkup = canApproveWithButtons
       ? {
           inline_keyboard: [
@@ -956,7 +1147,54 @@ class TelegramManager {
         isOwner: true,
         direction: 'alert',
         action: canApproveWithButtons ? 'approval' : 'alert',
-        incomingText: `Ciclu ${params.cycleId} · Remy: ${params.remyVerdict}`,
+        incomingText: `Ciclu ${params.cycleId} · Remy: ${remyStatus} (${params.remyVerdict})`,
+        replyText: bodyText,
+      });
+    }
+    return ok;
+  }
+
+  public async sendGithubCommitNotification(params: {
+    repo: string;
+    sha: string;
+    shortSha: string;
+    message: string;
+    author: string;
+    committedAt: string;
+  }): Promise<boolean> {
+    if (!this.getToken() || !this.enabledByAdmin) return false;
+    const ownerInfo = this.getOwnerChatId();
+    if (!ownerInfo.chatId) return false;
+
+    const lines = [
+      `🐙 Commit nou detectat pe GitHub`,
+      `Repo: ${params.repo}`,
+      `Commit: ${params.shortSha} (${params.author})`,
+      `Mesaj: ${params.message.slice(0, 200)}`,
+      `Data: ${params.committedAt}`,
+      `\nAprobi descărcarea, verificarea cu teste și eventual rollback automat dacă pică?`,
+    ];
+
+    const replyMarkup = {
+      inline_keyboard: [
+        [
+          { text: '👍 Aprobă actualizarea', callback_data: `tg_gh_apply:${params.sha}` },
+          { text: '👎 Respinge', callback_data: `tg_gh_reject:${params.sha}` },
+        ],
+      ],
+    };
+
+    const bodyText = lines.join('\n');
+    const ok = await this.sendTextMessage(ownerInfo.chatId, bodyText, replyMarkup);
+    if (ok) {
+      this.addLog({
+        timestamp: new Date().toISOString(),
+        chatId: maskChatId(ownerInfo.chatId) || 'owner',
+        senderName: 'GitHub Commit Watcher',
+        isOwner: true,
+        direction: 'alert',
+        action: 'approval',
+        incomingText: `Commit nou GitHub ${params.shortSha}`,
         replyText: bodyText,
       });
     }

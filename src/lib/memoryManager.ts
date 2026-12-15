@@ -382,28 +382,256 @@ export async function checkLatestGithubRepoCommit(
   };
 }
 
-const BLOCKED_BACKUP_PATHS = ['baileys_auth', '.env', '.git', 'node_modules'];
+const BLOCKED_BACKUP_PATHS = ['baileys_auth', '.env', '.git', 'node_modules', 'dist', '.aistudio', '.ssh', 'secrets'];
+const BLOCKED_SECRET_EXTENSIONS = new Set(['.pem', '.key', '.p12', '.pfx', '.jks', '.keystore', '.crt', '.secret', '.secrets']);
+const ALLOWED_TELEGRAM_CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.json', '.css', '.html', '.md', '.sql', '.txt']);
+export const MAX_TELEGRAM_CODE_BYTES = 65_536;
 
-export function isConfinedSafeWorkspaceFile(workspaceRoot: string, relPath: string): { ok: boolean; absPath?: string; reason?: string } {
-  const clean = String(relPath || '').trim().replace(/^\/+/, '');
-  if (!clean || path.isAbsolute(relPath)) {
-    return { ok: false, reason: 'Cale relativă necesară.' };
-  }
-  const normalized = path.posix.normalize(clean.replace(/\\/g, '/'));
-  if (normalized.startsWith('..') || normalized.includes('/../')) {
-    return { ok: false, reason: 'Path traversal respins.' };
-  }
-  for (const blocked of BLOCKED_BACKUP_PATHS) {
-    if (normalized === blocked || normalized.startsWith(`${blocked}/`) || normalized.includes(`/${blocked}/`)) {
-      return { ok: false, reason: `Cale protejată interzisă: ${blocked}` };
+function isInsideRealRoot(realRoot: string, candidateRealPath: string): boolean {
+  return candidateRealPath === realRoot || candidateRealPath.startsWith(realRoot + path.sep);
+}
+
+function isProtectedPathSegmentOrFilename(normalizedPosix: string): string | null {
+  const segments = normalizedPosix.split('/').filter(Boolean);
+  for (const seg of segments) {
+    const lower = seg.toLowerCase();
+    if (lower === '.env' || lower.startsWith('.env.')) {
+      return `Fișier de mediu interzis: ${seg}`;
+    }
+    if (BLOCKED_BACKUP_PATHS.includes(lower)) {
+      return `Cale protejată interzisă: ${seg}`;
     }
   }
+
+  const baseName = path.posix.basename(normalizedPosix).toLowerCase();
+  const ext = path.posix.extname(baseName);
+  if (BLOCKED_SECRET_EXTENSIONS.has(ext)) {
+    return `Extensie de cheie/certificat interzisă: ${ext}`;
+  }
+  if (
+    /(?:^|[._-])(creds|credentials|service[_-]?account|firebase-adminsdk|firebase-applet-config|id_rsa|id_ed25519)(?:[._-]|$)/i.test(
+      baseName
+    ) ||
+    /(?:secrets?|tokens?)\.(?:json|txt|env|ya?ml|ini|conf|cfg)$/i.test(baseName)
+  ) {
+    return `Fișier de secrete/credențiale interzis: ${baseName}`;
+  }
+  return null;
+}
+
+export function isConfinedSafeWorkspaceFile(
+  workspaceRoot: string,
+  relPath: string
+): { ok: boolean; absPath?: string; reason?: string } {
+  const raw = String(relPath || '');
+  if (!raw.trim() || raw.includes('\0') || path.isAbsolute(raw)) {
+    return { ok: false, reason: 'Cale relativă necesară.' };
+  }
+  const clean = raw.trim().replace(/^\/+/, '');
+  const normalized = path.posix.normalize(clean.replace(/\\/g, '/'));
+  if (!normalized || normalized === '.' || normalized.startsWith('..') || normalized.includes('/../')) {
+    return { ok: false, reason: 'Path traversal respins.' };
+  }
+
+  const blockedReason = isProtectedPathSegmentOrFilename(normalized);
+  if (blockedReason) {
+    return { ok: false, reason: blockedReason };
+  }
+
   const absRoot = path.resolve(workspaceRoot);
   const absTarget = path.resolve(absRoot, normalized);
   if (!absTarget.startsWith(absRoot + path.sep) && absTarget !== absRoot) {
     return { ok: false, reason: 'Ieșire în afara proiectului respinsă.' };
   }
+
+  let realRoot = absRoot;
+  try {
+    realRoot = fs.realpathSync(absRoot);
+  } catch {
+    return { ok: false, reason: 'Rădăcina workspace nu poate fi verificată.' };
+  }
+
+  // Check every existing segment along the path so symlinks (including dangling ones) cannot escape workspaceRoot.
+  const parts = normalized.split('/').filter(Boolean);
+  let cursor = absRoot;
+  for (const part of parts) {
+    cursor = path.join(cursor, part);
+    try {
+      const stat = fs.lstatSync(cursor);
+      if (stat.isSymbolicLink()) {
+        let resolvedLink = '';
+        try {
+          resolvedLink = fs.realpathSync(cursor);
+        } catch {
+          return { ok: false, reason: `Symlink invalid sau rupt respins: ${part}` };
+        }
+        if (!isInsideRealRoot(realRoot, resolvedLink)) {
+          return { ok: false, reason: `Symlink în afara proiectului respins: ${part}` };
+        }
+      }
+    } catch (err: any) {
+      if (err?.code === 'ENOENT') {
+        break;
+      }
+      return { ok: false, reason: 'Eroare la verificarea căii pe disc.' };
+    }
+  }
+
+  if (fs.existsSync(absTarget)) {
+    try {
+      const realTarget = fs.realpathSync(absTarget);
+      if (!isInsideRealRoot(realRoot, realTarget)) {
+        return { ok: false, reason: 'Ținta reală iese în afara proiectului.' };
+      }
+    } catch {
+      return { ok: false, reason: 'Ținta pe disc nu poate fi rezolvată sigur.' };
+    }
+  }
+
   return { ok: true, absPath: absTarget };
+}
+
+export interface TelegramCodeWriteSafetyResult {
+  ok: boolean;
+  absPath?: string;
+  normalizedRelPath?: string;
+  byteLength?: number;
+  lineCount?: number;
+  reason?: string;
+}
+
+export function validateTelegramCodeWriteSafety(
+  workspaceRoot: string,
+  relPath: string,
+  content: string
+): TelegramCodeWriteSafetyResult {
+  const cleanRel = String(relPath || '').trim().replace(/^\/+/, '').replace(/\\/g, '/');
+  const confined = isConfinedSafeWorkspaceFile(workspaceRoot, cleanRel);
+  if (!confined.ok || !confined.absPath) {
+    return { ok: false, reason: confined.reason || 'Cale respinsă.' };
+  }
+
+  const ext = path.posix.extname(cleanRel).toLowerCase();
+  if (!ALLOWED_TELEGRAM_CODE_EXTENSIONS.has(ext)) {
+    return {
+      ok: false,
+      reason: `Extensie nepermisă (${ext || 'fără extensie'}). Permise: ${Array.from(ALLOWED_TELEGRAM_CODE_EXTENSIONS).join(', ')}`,
+    };
+  }
+
+  const text = String(content ?? '');
+  const byteLength = Buffer.byteLength(text, 'utf8');
+  if (!text.trim() || byteLength === 0) {
+    return { ok: false, reason: 'Conținutul codului este gol.' };
+  }
+  if (byteLength > MAX_TELEGRAM_CODE_BYTES) {
+    return {
+      ok: false,
+      reason: `Codul depășește limita de siguranță (${byteLength} > ${MAX_TELEGRAM_CODE_BYTES} bytes).`,
+    };
+  }
+
+  return {
+    ok: true,
+    absPath: confined.absPath,
+    normalizedRelPath: path.posix.normalize(cleanRel),
+    byteLength,
+    lineCount: text.split('\n').length,
+  };
+}
+
+export interface NightWindowLogEntryLike {
+  timestamp: string;
+  status?: string;
+  ruleTriggered?: string;
+  senderName?: string;
+  senderPhone?: string;
+  isVip?: boolean;
+  errorReason?: string;
+}
+
+export interface NightWindowSummary {
+  windowStartIso: string;
+  windowEndIso: string;
+  totalEvents: number;
+  vipRepliedCount: number;
+  vipContacts: string[];
+  ignoredNonVipCount: number;
+  errorCount: number;
+  errorSummaries: string[];
+}
+
+export function summarizeNightWindowLogs(
+  logs: NightWindowLogEntryLike[],
+  now: Date = new Date()
+): NightWindowSummary {
+  const todayParts = getBucharestParts(now);
+  const todayUtc = new Date(Date.UTC(Number(todayParts.year), Number(todayParts.month) - 1, Number(todayParts.day)));
+  const yesterdayUtc = new Date(todayUtc.getTime() - 24 * 3600_000);
+
+  const windowStart = makeBucharestWallClockDate(
+    yesterdayUtc.getUTCFullYear(),
+    yesterdayUtc.getUTCMonth() + 1,
+    yesterdayUtc.getUTCDate(),
+    22,
+    0
+  );
+  const windowEnd = makeBucharestWallClockDate(
+    todayUtc.getUTCFullYear(),
+    todayUtc.getUTCMonth() + 1,
+    todayUtc.getUTCDate(),
+    7,
+    0
+  );
+
+  const startMs = windowStart.getTime();
+  const endMs = windowEnd.getTime();
+
+  const vipSet = new Set<string>();
+  const errorSummaries: string[] = [];
+  let totalEvents = 0;
+  let vipRepliedCount = 0;
+  let ignoredNonVipCount = 0;
+  let errorCount = 0;
+
+  for (const item of logs) {
+    const ts = new Date(item.timestamp).getTime();
+    if (!Number.isFinite(ts) || ts < startMs || ts > endMs) continue;
+    totalEvents++;
+
+    const status = String(item.status || '').toLowerCase();
+    const rule = String(item.ruleTriggered || '').toLowerCase();
+    const hasError = status === 'error' || status === 'failed' || Boolean(item.errorReason);
+
+    if (hasError) {
+      errorCount++;
+      const label = item.senderName || 'Contact';
+      const errText = String(item.errorReason || 'eroare livrare').slice(0, 80);
+      if (errorSummaries.length < 5) {
+        errorSummaries.push(`${label}: ${errText}`);
+      }
+      continue;
+    }
+
+    if (status === 'replied' && (item.isVip || rule.includes('vip') || rule.includes('night'))) {
+      vipRepliedCount++;
+      const who = String(item.senderName || '').trim();
+      if (who) vipSet.add(who);
+    } else if (status === 'ignored' || rule.includes('silent') || rule.includes('ignored')) {
+      ignoredNonVipCount++;
+    }
+  }
+
+  return {
+    windowStartIso: windowStart.toISOString(),
+    windowEndIso: windowEnd.toISOString(),
+    totalEvents,
+    vipRepliedCount,
+    vipContacts: Array.from(vipSet).slice(0, 8),
+    ignoredNonVipCount,
+    errorCount,
+    errorSummaries,
+  };
 }
 
 export interface FileBackupEntry {

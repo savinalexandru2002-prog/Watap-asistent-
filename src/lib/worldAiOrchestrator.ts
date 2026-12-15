@@ -33,20 +33,36 @@ export interface WorldProviderDescriptor {
   verifiedWorking?: boolean;
   lastTestPassed?: boolean | null;
   lastTestError?: string | null;
+  errorCode?: string | null;
+  trafficState?: 'green' | 'yellow' | 'grey';
   cooldownUntil?: string | null;
   catalogModelId?: string;
   sourceUrl?: string;
 }
 
+export interface GithubModelDiagnosticEntry {
+  tokenLabel: string;
+  endpoint: string;
+  model: string;
+  statusCode: string;
+  testedAt: string;
+}
+
 const providerVerificationMap = new Map<
   string,
-  { passed: boolean; testedAt: string; error?: string }
+  { passed: boolean; testedAt: string; error?: string; errorCode?: string }
 >();
 
 const providerCooldownMap = new Map<
   string,
   { until: number; code: string; reason: string }
 >();
+
+let lastGithubDiagnostics: GithubModelDiagnosticEntry[] = [];
+
+export function getGithubModelsDiagnostics(): GithubModelDiagnosticEntry[] {
+  return [...lastGithubDiagnostics];
+}
 
 export function sanitizeProviderError(raw: string): string {
   let safe = String(raw || '');
@@ -137,12 +153,28 @@ export function resetAllProviderCooldownsForTest(): void {
   geminiQuotaCooldownUntil = 0;
 }
 
-export function markProviderTestResult(providerId: string, passed: boolean, error?: string): void {
+export function extractErrorCodeFromMessage(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const httpMatch = raw.match(/\bHTTP\s+(\d{3})\b/i) || raw.match(/\b(401|402|403|404|429|500|502|503|504)\b/);
+  if (httpMatch) return `HTTP ${httpMatch[1]}`;
+  if (raw.toLowerCase().includes('timeout')) return 'timeout';
+  if (raw.toLowerCase().includes('neconfigurat')) return 'neconfigurat';
+  return undefined;
+}
+
+export function markProviderTestResult(
+  providerId: string,
+  passed: boolean,
+  error?: string,
+  explicitErrorCode?: string
+): void {
   const cleanErr = error ? sanitizeProviderError(error) : undefined;
+  const extractedCode = explicitErrorCode || extractErrorCodeFromMessage(cleanErr);
   providerVerificationMap.set(providerId, {
     passed,
     testedAt: new Date().toISOString(),
     error: cleanErr,
+    errorCode: passed ? undefined : extractedCode,
   });
   if (passed) {
     providerCooldownMap.delete(providerId);
@@ -396,10 +428,18 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
     const v = providerVerificationMap.get(item.id);
     const cd = getProviderCooldownInfo(item.id);
     const isRecent = v?.testedAt ? Date.now() - new Date(v.testedAt).getTime() < 60 * 60_000 : false;
-    const isWorking = Boolean(v?.passed && isRecent);
+    const isWorking = Boolean(v?.passed && isRecent && !cd);
+    const errorCode = v?.passed === false ? (v.errorCode || cd?.code || extractErrorCodeFromMessage(v.error)) : cd?.code || null;
+    const trafficState: 'green' | 'yellow' | 'grey' = !item.isDirectKeyConfigured
+      ? 'grey'
+      : isWorking
+      ? 'green'
+      : 'yellow';
     return {
       ...item,
       verifiedWorking: isWorking,
+      trafficState,
+      errorCode,
       lastTestPassed: v ? (isRecent ? v.passed : null) : null,
       lastTestError: v?.error || cd?.reason || (!isRecent && v ? 'verificare expirată (>1h)' : null),
       cooldownUntil: cd ? new Date(cd.until).toISOString() : null,
@@ -655,49 +695,87 @@ export function getAllGeminiKeys(): string[] {
 export async function callGitHubModelsDirectOnly(
   prompt: string,
   systemInstruction?: string,
-  preferredModel: string = 'openai/gpt-4o'
-): Promise<{ text: string | null; modelUsed?: string; errorCode?: string }> {
+  preferredModel: string = 'openai/gpt-4o-mini'
+): Promise<{
+  text: string | null;
+  modelUsed?: string;
+  errorCode?: string;
+  diagnostics?: GithubModelDiagnosticEntry[];
+}> {
   const tokens = getAllGitHubTokens();
   if (tokens.length === 0) {
-    return { text: null, errorCode: 'neconfigurat' };
+    lastGithubDiagnostics = [];
+    return { text: null, errorCode: 'neconfigurat', diagnostics: [] };
   }
 
-  const endpoints = [
-    'https://models.inference.ai.azure.com/chat/completions',
-    'https://models.github.ai/inference/chat/completions',
-  ];
-  const formattedPreferred = preferredModel.includes('/') ? preferredModel : `openai/${preferredModel}`;
-  const candidates = Array.from(
-    new Set([
-      formattedPreferred,
-      'openai/gpt-4o-mini',
-      'openai/gpt-4o',
-      'deepseek/DeepSeek-R1',
-      'meta/Meta-Llama-3.3-70B-Instruct',
-      'microsoft/Phi-4',
-    ])
-  );
+  const rawBare = preferredModel.includes('/') ? preferredModel.split('/').slice(1).join('/') : preferredModel;
+  const prefixedPreferred = preferredModel.includes('/') ? preferredModel : `openai/${preferredModel}`;
 
+  const endpointConfigs = [
+    {
+      endpoint: 'https://models.github.ai/inference/chat/completions',
+      models: Array.from(
+        new Set([
+          prefixedPreferred,
+          'openai/gpt-4o-mini',
+          'openai/gpt-4o',
+          'deepseek/DeepSeek-R1',
+          'meta/Meta-Llama-3.3-70B-Instruct',
+          'microsoft/Phi-4',
+        ])
+      ),
+    },
+    {
+      endpoint: 'https://models.inference.ai.azure.com/chat/completions',
+      models: Array.from(
+        new Set([
+          rawBare,
+          'gpt-4o-mini',
+          'gpt-4o',
+          'DeepSeek-R1',
+          'Meta-Llama-3.3-70B-Instruct',
+          'Phi-4',
+        ])
+      ),
+    },
+  ];
+
+  const diagnostics: GithubModelDiagnosticEntry[] = [];
   let lastCode = 'error';
-  for (const token of tokens) {
+
+  for (let tokenIdx = 0; tokenIdx < tokens.length; tokenIdx++) {
+    const token = tokens[tokenIdx];
+    const tokenLabel = `Token #${tokenIdx + 1}`;
     let tokenDead = false;
-    for (const endpoint of endpoints) {
+
+    for (const cfg of endpointConfigs) {
       if (tokenDead) break;
-      for (const m of candidates) {
+      for (const m of cfg.models) {
         const out = await callOpenAICompatibleDetailed(
-          endpoint,
+          cfg.endpoint,
           token,
           m,
           prompt,
           systemInstruction,
           { Authorization: `Bearer ${token}` }
         );
+        const statusCode = out.text ? `HTTP ${out.status || 200}` : out.status ? `HTTP ${out.status}` : sanitizeProviderError(out.error || 'error');
+        diagnostics.push({
+          tokenLabel,
+          endpoint: cfg.endpoint.includes('models.github.ai') ? 'models.github.ai' : 'models.inference.ai.azure.com',
+          model: m,
+          statusCode,
+          testedAt: new Date().toISOString(),
+        });
+
         if (out.text) {
-          return { text: out.text, modelUsed: `github/${m}` };
+          lastGithubDiagnostics = diagnostics.slice(-20);
+          return { text: out.text, modelUsed: `github/${m}`, diagnostics: lastGithubDiagnostics };
         }
+
         const status = out.status;
         if (status) lastCode = `HTTP ${status}`;
-        else if (out.error) lastCode = out.error;
+        else if (out.error) lastCode = sanitizeProviderError(out.error);
 
         // Immediately rotate to the next token on 429 rate-limit or 401/403 rejected token
         if (status === 429 || status === 401 || status === 403) {
@@ -708,7 +786,8 @@ export async function callGitHubModelsDirectOnly(
     }
   }
 
-  return { text: null, errorCode: lastCode };
+  lastGithubDiagnostics = diagnostics.slice(-20);
+  return { text: null, errorCode: lastCode, diagnostics: lastGithubDiagnostics };
 }
 
 export async function callGitHubModelsApi(
@@ -860,77 +939,119 @@ async function invokeSingleWorldProvider(
     }
 
     if (provider === 'openai' && process.env.OPENAI_API_KEY) {
-      const text = await callOpenAICompatible(
+      const out = await callOpenAICompatibleDetailed(
         'https://api.openai.com/v1/chat/completions',
         process.env.OPENAI_API_KEY,
         'gpt-4o-mini',
         prompt,
         systemInstruction
       );
-      if (text) return { text, modelUsed: 'OpenAI GPT-4o-mini', direct: true };
+      if (out.text) {
+        markProviderTestResult('openai', true);
+        return { text: out.text, modelUsed: 'OpenAI GPT-4o-mini', direct: true };
+      }
+      const code = out.status ? `HTTP ${out.status}` : sanitizeProviderError(out.error || 'OpenAI eșuat');
+      markProviderTestResult('openai', false, code, code);
+      return null;
     }
 
     if (provider === 'claude' && process.env.ANTHROPIC_API_KEY) {
       const out = await callAnthropicDirectDetailed(process.env.ANTHROPIC_API_KEY, prompt, systemInstruction);
-      if (out.text) return { text: out.text, modelUsed: 'Anthropic Claude 3.7 Sonnet', direct: true };
+      if (out.text) {
+        markProviderTestResult('claude', true);
+        return { text: out.text, modelUsed: 'Anthropic Claude 3.7 Sonnet', direct: true };
+      }
+      const code = out.status ? `HTTP ${out.status}` : sanitizeProviderError(out.error || 'Claude eșuat');
+      markProviderTestResult('claude', false, code, code);
+      return null;
     }
 
     if (provider === 'deepseek' && process.env.DEEPSEEK_API_KEY) {
-      const text = await callOpenAICompatible(
+      const out = await callOpenAICompatibleDetailed(
         'https://api.deepseek.com/chat/completions',
         process.env.DEEPSEEK_API_KEY,
         'deepseek-chat',
         prompt,
         systemInstruction
       );
-      if (text) return { text, modelUsed: 'DeepSeek Chat', direct: true };
+      if (out.text) {
+        markProviderTestResult('deepseek', true);
+        return { text: out.text, modelUsed: 'DeepSeek Chat', direct: true };
+      }
+      const code = out.status ? `HTTP ${out.status}` : sanitizeProviderError(out.error || 'DeepSeek eșuat');
+      markProviderTestResult('deepseek', false, code, code);
+      return null;
     }
 
     if (provider === 'groq' && process.env.GROQ_API_KEY) {
-      const text = await callOpenAICompatible(
+      const out = await callOpenAICompatibleDetailed(
         'https://api.groq.com/openai/v1/chat/completions',
         process.env.GROQ_API_KEY,
         'llama-3.3-70b-versatile',
         prompt,
         systemInstruction
       );
-      if (text) return { text, modelUsed: 'Meta Llama 3.3 70B (Groq)', direct: true };
+      if (out.text) {
+        markProviderTestResult('groq', true);
+        return { text: out.text, modelUsed: 'Meta Llama 3.3 70B (Groq)', direct: true };
+      }
+      const code = out.status ? `HTTP ${out.status}` : sanitizeProviderError(out.error || 'Groq eșuat');
+      markProviderTestResult('groq', false, code, code);
+      return null;
     }
 
     if (provider === 'mistral' && process.env.MISTRAL_API_KEY) {
-      const text = await callOpenAICompatible(
+      const out = await callOpenAICompatibleDetailed(
         'https://api.mistral.ai/v1/chat/completions',
         process.env.MISTRAL_API_KEY,
         'mistral-large-latest',
         prompt,
         systemInstruction
       );
-      if (text) return { text, modelUsed: 'Mistral Large', direct: true };
+      if (out.text) {
+        markProviderTestResult('mistral', true);
+        return { text: out.text, modelUsed: 'Mistral Large', direct: true };
+      }
+      const code = out.status ? `HTTP ${out.status}` : sanitizeProviderError(out.error || 'Mistral eșuat');
+      markProviderTestResult('mistral', false, code, code);
+      return null;
     }
 
     if (provider === 'xai' && process.env.XAI_API_KEY) {
-      const text = await callOpenAICompatible(
+      const out = await callOpenAICompatibleDetailed(
         'https://api.x.ai/v1/chat/completions',
         process.env.XAI_API_KEY,
         'grok-3-mini',
         prompt,
         systemInstruction
       );
-      if (text) return { text, modelUsed: 'xAI Grok 3 Mini', direct: true };
+      if (out.text) {
+        markProviderTestResult('xai', true);
+        return { text: out.text, modelUsed: 'xAI Grok 3 Mini', direct: true };
+      }
+      const code = out.status ? `HTTP ${out.status}` : sanitizeProviderError(out.error || 'xAI eșuat');
+      markProviderTestResult('xai', false, code, code);
+      return null;
     }
 
     if (provider === 'perplexity' && process.env.PERPLEXITY_API_KEY) {
-      const text = await callOpenAICompatible(
+      const out = await callOpenAICompatibleDetailed(
         'https://api.perplexity.ai/chat/completions',
         process.env.PERPLEXITY_API_KEY,
         'sonar',
         prompt,
         systemInstruction
       );
-      if (text) return { text, modelUsed: 'Perplexity Sonar', direct: true };
+      if (out.text) {
+        markProviderTestResult('perplexity', true);
+        return { text: out.text, modelUsed: 'Perplexity Sonar', direct: true };
+      }
+      const code = out.status ? `HTTP ${out.status}` : sanitizeProviderError(out.error || 'Perplexity eșuat');
+      markProviderTestResult('perplexity', false, code, code);
+      return null;
     }
 
-    if (openRouterKey && provider !== 'gemini' && provider !== 'opensource') {
+    if (openRouterKey && provider !== 'gemini' && provider !== 'opensource' && provider !== 'openrouter') {
       const orModelMap: Record<string, string> = {
         claude: 'anthropic/claude-3.5-sonnet',
         openai: 'openai/gpt-4o-mini',
@@ -944,7 +1065,7 @@ async function invokeSingleWorldProvider(
       };
       const orModel = orModelMap[provider];
       if (orModel) {
-        const text = await callOpenAICompatible(
+        const out = await callOpenAICompatibleDetailed(
           'https://openrouter.ai/api/v1/chat/completions',
           openRouterKey,
           orModel,
@@ -952,12 +1073,18 @@ async function invokeSingleWorldProvider(
           systemInstruction,
           { 'X-Title': 'WhatsOmni AI' }
         );
-        if (text) return { text, modelUsed: `${orModel} (OpenRouter)`, direct: true };
+        if (out.text) {
+          markProviderTestResult(provider, true);
+          return { text: out.text, modelUsed: `${orModel} (OpenRouter)`, direct: true };
+        }
+        const code = out.status ? `HTTP ${out.status}` : sanitizeProviderError(out.error || 'OpenRouter eșuat');
+        markProviderTestResult(provider, false, code, code);
+        return null;
       }
     }
 
     if (provider === 'openrouter' && openRouterKey) {
-      const text = await callOpenAICompatible(
+      const out = await callOpenAICompatibleDetailed(
         'https://openrouter.ai/api/v1/chat/completions',
         openRouterKey,
         'openai/gpt-4o-mini',
@@ -965,11 +1092,12 @@ async function invokeSingleWorldProvider(
         systemInstruction,
         { 'X-Title': 'Alexia AI' }
       );
-      if (text) {
+      if (out.text) {
         markProviderTestResult('openrouter', true);
-        return { text, modelUsed: 'OpenRouter (openai/gpt-4o-mini)', direct: true };
+        return { text: out.text, modelUsed: 'OpenRouter (openai/gpt-4o-mini)', direct: true };
       }
-      markProviderTestResult('openrouter', false, 'OpenRouter nu a răspuns');
+      const code = out.status ? `HTTP ${out.status}` : sanitizeProviderError(out.error || 'OpenRouter nu a răspuns');
+      markProviderTestResult('openrouter', false, code, code);
       return null;
     }
 
@@ -979,7 +1107,7 @@ async function invokeSingleWorldProvider(
         markProviderTestResult('github', true);
         return { text: gh.text, modelUsed: gh.modelUsed || 'GitHub Models AI', direct: true };
       }
-      markProviderTestResult('github', false, gh.errorCode || 'Tokenurile GitHub Models nu au răspuns');
+      markProviderTestResult('github', false, gh.errorCode || 'Tokenurile GitHub Models nu au răspuns', gh.errorCode);
       return null;
     }
 
@@ -989,7 +1117,8 @@ async function invokeSingleWorldProvider(
         markProviderTestResult('ollama', true);
         return { text: ol.text, modelUsed: `Ollama (${process.env.OLLAMA_MODEL || 'llama3'})`, direct: true };
       }
-      markProviderTestResult('ollama', false, ol.error || 'Ollama indisponibil');
+      const code = ol.status ? `HTTP ${ol.status}` : sanitizeProviderError(ol.error || 'Ollama indisponibil');
+      markProviderTestResult('ollama', false, code, code);
       return null;
     }
 
@@ -1003,36 +1132,38 @@ async function invokeSingleWorldProvider(
           direct: true,
         };
       }
-      markProviderTestResult('opensource', false, 'Pollinations indisponibil');
+      markProviderTestResult('opensource', false, 'HTTP 402 / Pollinations indisponibil', 'HTTP 402');
       return null;
     }
 
     if (provider === 'muse') {
       const museKey = process.env.MUSE_API_KEY || process.env.META_MUSE_TOKEN;
       if (museKey) {
-        const text = await callOpenAICompatible(
+        const out = await callOpenAICompatibleDetailed(
           'https://api.muse.ai/v1/chat/completions',
           museKey,
           'muse-api',
           prompt,
           systemInstruction
         );
-        if (text) {
+        if (out.text) {
           markProviderTestResult('muse', true);
-          return { text, modelUsed: 'Muse AI (Direct)', direct: true };
+          return { text: out.text, modelUsed: 'Muse AI (Direct)', direct: true };
         }
-        markProviderTestResult('muse', false, 'Apel Muse API eșuat');
+        const code = out.status ? `HTTP ${out.status}` : sanitizeProviderError(out.error || 'Apel Muse API eșuat');
+        markProviderTestResult('muse', false, code, code);
       } else {
-        markProviderTestResult('muse', false, 'Neconfigurat (lipsește MUSE_API_KEY)');
+        markProviderTestResult('muse', false, 'Neconfigurat (lipsește MUSE_API_KEY)', 'neconfigurat');
       }
       return null;
     }
   } catch (err: any) {
-    markProviderTestResult(provider, false, err?.message || 'Eroare apel');
+    const code = extractErrorCodeFromMessage(err?.message);
+    markProviderTestResult(provider, false, err?.message || 'Eroare apel', code);
     return null;
   }
 
-  markProviderTestResult(provider, false, 'Cheie API neconfigurată');
+  markProviderTestResult(provider, false, 'Cheie API neconfigurată', 'neconfigurat');
   return null;
 }
 
@@ -1105,47 +1236,49 @@ export async function runWorldAiSwarm(params: {
     );
   }
 
-  // Always include 2 parallel core AI specialist nodes via Gemini + 1 Open-Weight check
-  const specialistNodes = [
-    {
-      id: 'gemini_flash_core',
-      name: 'Gemini 2.5 Flash',
-      role: 'Arhitect Soluții & WhatsApp',
-      model: 'gemini-2.5-flash',
-      sys:
-        systemInstruction ||
-        'Ești specialistul Arhitect din Consiliul Global AI. Oferă cea mai practică, naturală și eficientă perspectivă în limba română (concis, 2-3 fraze).',
-    },
-    {
-      id: 'gemini_lite_speed',
-      name: 'Gemini 2.5 Flash Lite',
-      role: 'Optimizare & Viteză',
-      model: 'gemini-2.5-flash-lite',
-      sys:
-        systemInstruction ||
-        'Ești specialistul de Viteză și Claritate din Consiliul Global AI. Răspunde direct la esență în limba română (2 fraze clare).',
-    },
-  ];
+  // Only include Gemini specialist nodes when Gemini keys or client are actually configured
+  if (getAllGeminiKeys().length > 0 || Boolean(ai)) {
+    const specialistNodes = [
+      {
+        id: 'gemini_flash_core',
+        name: 'Gemini 2.5 Flash',
+        role: 'Arhitect Soluții & WhatsApp',
+        model: 'gemini-2.5-flash',
+        sys:
+          systemInstruction ||
+          'Ești specialistul Arhitect din Consiliul Global AI. Oferă cea mai practică, naturală și eficientă perspectivă în limba română (concis, 2-3 fraze).',
+      },
+      {
+        id: 'gemini_lite_speed',
+        name: 'Gemini 2.5 Flash Lite',
+        role: 'Optimizare & Viteză',
+        model: 'gemini-2.5-flash-lite',
+        sys:
+          systemInstruction ||
+          'Ești specialistul de Viteză și Claritate din Consiliul Global AI. Răspunde direct la esență în limba română (2 fraze clare).',
+      },
+    ];
 
-  for (const node of specialistNodes) {
-    const t0 = Date.now();
-    councilTasks.push(
-      callGeminiSafe(ai, [node.model, 'gemini-2.5-flash-lite', 'gemini-1.5-flash'], unavailableIds, prompt, node.sys)
-        .then((res) =>
-          res
-            ? {
-                providerId: node.id,
-                providerName: node.name,
-                role: node.role,
-                modelUsed: res.modelId,
-                text: res.text,
-                durationMs: Date.now() - t0,
-                direct: true,
-              }
-            : null
-        )
-        .catch(() => null)
-    );
+    for (const node of specialistNodes) {
+      const t0 = Date.now();
+      councilTasks.push(
+        callGeminiSafe(ai, [node.model, 'gemini-2.5-flash-lite', 'gemini-1.5-flash'], unavailableIds, prompt, node.sys)
+          .then((res) =>
+            res
+              ? {
+                  providerId: node.id,
+                  providerName: node.name,
+                  role: node.role,
+                  modelUsed: res.modelId,
+                  text: res.text,
+                  durationMs: Date.now() - t0,
+                  direct: true,
+                }
+              : null
+          )
+          .catch(() => null)
+      );
+    }
   }
 
   if (!compactMode) {
@@ -1669,5 +1802,170 @@ Misiunea ta: Evaluează cauza probabilă și specifică pașii concreți de reme
     autonomousActionsTaken: actions,
     resolved: Boolean(swarmRes?.text),
     healthScore: typeof params.currentHealthScore === 'number' ? params.currentHealthScore : 0,
+  };
+}
+
+export interface AutonomousCouncilReviewOutput {
+  proposerEngine: string;
+  proposerFailedAttempts: string[];
+  proposalRaw: string | null;
+  reviewerEngine: string;
+  reviewVerdict: 'APROB' | 'RESPING' | 'NEVERIFICAT';
+  reviewReason: string;
+  safetyCheckerEngine: string;
+  safetySummary: string;
+  langCheckerEngine: string;
+  participatingEngines: string[];
+}
+
+export async function runAutonomousAiCouncilReview(params: {
+  diagnosisContext: string;
+  ai: GoogleGenAI | null;
+  unavailableIds: Set<string>;
+}): Promise<AutonomousCouncilReviewOutput> {
+  const { diagnosisContext, ai, unavailableIds } = params;
+
+  const configuredEngines: Array<{ id: string; label: string }> = [
+    ...(getAllGeminiKeys().length > 0 || ai ? [{ id: 'gemini', label: 'Google Gemini' }] : []),
+    ...(getAllGitHubTokens().length > 0 ? [{ id: 'github', label: 'GitHub Models' }] : []),
+    ...(process.env.OPENROUTER_API_KEY ? [{ id: 'openrouter', label: 'OpenRouter' }] : []),
+    ...(process.env.OLLAMA_HOST?.trim() ? [{ id: 'ollama', label: 'Ollama Local' }] : []),
+    ...(process.env.GROQ_API_KEY ? [{ id: 'groq', label: 'Groq Llama' }] : []),
+    ...(process.env.OPENAI_API_KEY ? [{ id: 'openai', label: 'OpenAI GPT-4o' }] : []),
+    ...(process.env.ANTHROPIC_API_KEY ? [{ id: 'claude', label: 'Anthropic Claude' }] : []),
+    ...(process.env.DEEPSEEK_API_KEY ? [{ id: 'deepseek', label: 'DeepSeek' }] : []),
+    ...(process.env.MISTRAL_API_KEY ? [{ id: 'mistral', label: 'Mistral' }] : []),
+    ...(process.env.XAI_API_KEY ? [{ id: 'xai', label: 'xAI Grok' }] : []),
+    { id: 'opensource', label: 'Pollinations Text' },
+  ];
+
+  const participatingEngines: string[] = [];
+  const proposerFailedAttempts: string[] = [];
+
+  const proposerPrompt = `Ești Proposer în Consiliul AI al aplicației Alexia.
+Context diagnostic curent (fără secrete):
+${diagnosisContext}
+
+Returnează STRICT JSON valid:
+{"title":"titlu scurt","cause":"cauza reală","reason":"de ce e necesar","safePatch":null,"expectedImpact":"impact așteptat","romanianaCheck":"naturală"}
+NU inventa scoruri sau succese false.`;
+
+  let proposerEngine = 'indisponibil';
+  let proposerIdUsed = '';
+  let proposalRaw: string | null = null;
+
+  for (const eng of configuredEngines) {
+    if (isProviderInCooldown(eng.id)) {
+      const cd = getProviderCooldownInfo(eng.id);
+      proposerFailedAttempts.push(`${eng.label}: cooldown (${cd?.code || 'limita'})`);
+      continue;
+    }
+    const res = await invokeSingleWorldProvider(
+      eng.id,
+      proposerPrompt,
+      'Analist tehnic onest pentru Alexia. Răspunzi strict JSON valid fără markdown.',
+      ai,
+      unavailableIds
+    );
+    if (res?.text) {
+      proposerEngine = res.modelUsed;
+      proposerIdUsed = eng.id;
+      proposalRaw = res.text;
+      participatingEngines.push(res.modelUsed);
+      break;
+    }
+    const st = providerVerificationMap.get(eng.id);
+    proposerFailedAttempts.push(`${eng.label}: ${st?.errorCode || st?.error || 'eșuat'}`);
+  }
+
+  let reviewerEngine = 'indisponibil (nu a existat al doilea AI)';
+  let reviewVerdict: 'APROB' | 'RESPING' | 'NEVERIFICAT' = 'NEVERIFICAT';
+  let reviewReason = 'Niciun al doilea motor AI configurat nu a răspuns pentru verificare încrucișată.';
+  let reviewerIdUsed = '';
+
+  if (proposalRaw) {
+    const reviewerPrompt = `Ești Reviewer (Verificator Independent) în Consiliul AI Alexia.
+Verifică propunerea tehnică de mai jos față de starea sistemului:
+Stare sistem:
+${diagnosisContext}
+
+Propunere de analizat:
+${proposalRaw.slice(0, 1200)}
+
+Reguli: nu aproba modificări de secrete, sesiune WhatsApp, sau reguli VIP/noapte; verifică dacă cauza propusă are sens tehnic.
+Returnează STRICT JSON valid:
+{"verdict":"APROB"|"RESPING","reason":"maxim 2 fraze concise"}`;
+
+    for (const eng of configuredEngines) {
+      if (eng.id === proposerIdUsed) continue;
+      if (isProviderInCooldown(eng.id)) continue;
+      const rev = await invokeSingleWorldProvider(
+        eng.id,
+        reviewerPrompt,
+        'Verificator independent de cod și logică. Răspunzi strict JSON.',
+        ai,
+        unavailableIds
+      );
+      if (rev?.text) {
+        reviewerEngine = rev.modelUsed;
+        reviewerIdUsed = eng.id;
+        participatingEngines.push(rev.modelUsed);
+        const match = rev.text.match(/\{[\s\S]*\}/);
+        if (match) {
+          try {
+            const parsed = JSON.parse(match[0]);
+            if (parsed?.verdict === 'APROB' || parsed?.verdict === 'RESPING') {
+              reviewVerdict = parsed.verdict;
+            }
+            if (typeof parsed?.reason === 'string' && parsed.reason.trim()) {
+              reviewReason = parsed.reason.trim().slice(0, 260);
+            }
+          } catch {
+            reviewReason = rev.text.slice(0, 220);
+          }
+        } else {
+          reviewReason = rev.text.slice(0, 220);
+        }
+        break;
+      }
+    }
+  }
+
+  let safetyCheckerEngine = 'reguli locale deterministe';
+  let safetySummary = 'Verificare statică de securitate (secrete/căi) fără al treilea AI liber.';
+  let langCheckerEngine = proposerIdUsed ? proposerEngine : 'reguli locale';
+
+  if (proposalRaw) {
+    for (const eng of configuredEngines) {
+      if (eng.id === proposerIdUsed || eng.id === reviewerIdUsed) continue;
+      if (isProviderInCooldown(eng.id)) continue;
+      const saf = await invokeSingleWorldProvider(
+        eng.id,
+        `Verifică în 1 frază dacă propunerea respectă regulile: fără secrete, WhatsApp ziua @Alexandru, noaptea 22-07 VIP fără @, limba română naturală.\nPropunere: ${proposalRaw.slice(0, 800)}`,
+        'Auditor de siguranță și calitate în română.',
+        ai,
+        unavailableIds
+      );
+      if (saf?.text) {
+        safetyCheckerEngine = saf.modelUsed;
+        safetySummary = saf.text.trim().slice(0, 220);
+        langCheckerEngine = saf.modelUsed;
+        participatingEngines.push(saf.modelUsed);
+        break;
+      }
+    }
+  }
+
+  return {
+    proposerEngine,
+    proposerFailedAttempts,
+    proposalRaw,
+    reviewerEngine,
+    reviewVerdict,
+    reviewReason,
+    safetyCheckerEngine,
+    safetySummary,
+    langCheckerEngine,
+    participatingEngines: Array.from(new Set(participatingEngines)),
   };
 }

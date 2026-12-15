@@ -2,28 +2,20 @@ import { withDbRetry } from './index.ts';
 import { appSettings } from './schema.ts';
 import { eq } from 'drizzle-orm';
 
-const memorySettings = new Map<string, string>();
+export interface SettingsStoreAdapter {
+  readFromDb: (key: string) => Promise<string | null>;
+  writeToDb: (key: string, value: string) => Promise<void>;
+}
 
-export async function getSetting(key: string): Promise<string | null> {
-  if (memorySettings.has(key)) {
-    return memorySettings.get(key)!;
-  }
-  try {
+const defaultAdapter: SettingsStoreAdapter = {
+  async readFromDb(key: string): Promise<string | null> {
     const rows = await withDbRetry(
       (db) => db.select().from(appSettings).where(eq(appSettings.key, key)).limit(1),
       `getSetting(${key})`
     );
-    const val = rows[0]?.value ?? null;
-    if (val !== null) memorySettings.set(key, val);
-    return val;
-  } catch (error) {
-    return memorySettings.get(key) ?? null;
-  }
-}
-
-export async function setSetting(key: string, value: string): Promise<boolean> {
-  memorySettings.set(key, value);
-  try {
+    return rows[0]?.value ?? null;
+  },
+  async writeToDb(key: string, value: string): Promise<void> {
     await withDbRetry(
       (db) =>
         db
@@ -42,8 +34,66 @@ export async function setSetting(key: string, value: string): Promise<boolean> {
           }),
       `setSetting(${key})`
     );
+  },
+};
+
+let activeAdapter: SettingsStoreAdapter = defaultAdapter;
+
+interface CachedSettingEntry {
+  value: string;
+  dbSynced: boolean;
+  updatedAt: number;
+}
+
+const memorySettings = new Map<string, CachedSettingEntry>();
+
+export function __setSettingsAdapterForTest(adapter: SettingsStoreAdapter | null): void {
+  activeAdapter = adapter ?? defaultAdapter;
+}
+
+export function __clearMemorySettingsForTest(): void {
+  memorySettings.clear();
+}
+
+export function getSettingSyncStatus(key: string): { cached: boolean; dbSynced: boolean } {
+  const entry = memorySettings.get(key);
+  if (!entry) return { cached: false, dbSynced: true };
+  return { cached: true, dbSynced: entry.dbSynced };
+}
+
+export async function getSetting(key: string): Promise<string | null> {
+  try {
+    const val = await activeAdapter.readFromDb(key);
+    if (val !== null) {
+      memorySettings.set(key, {
+        value: val,
+        dbSynced: true,
+        updatedAt: Date.now(),
+      });
+    } else {
+      memorySettings.delete(key);
+    }
+    return val;
+  } catch {
+    return memorySettings.get(key)?.value ?? null;
+  }
+}
+
+export async function setSetting(key: string, value: string): Promise<boolean> {
+  try {
+    await activeAdapter.writeToDb(key, value);
+    memorySettings.set(key, {
+      value,
+      dbSynced: true,
+      updatedAt: Date.now(),
+    });
     return true;
-  } catch (error) {
-    return true;
+  } catch {
+    memorySettings.set(key, {
+      value,
+      dbSynced: false,
+      updatedAt: Date.now(),
+    });
+    return false;
   }
 }
