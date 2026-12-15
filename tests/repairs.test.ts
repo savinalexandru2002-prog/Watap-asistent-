@@ -31,6 +31,8 @@ import {
   clearExpiredProviderCooldowns,
   resetAllProviderCooldownsForTest,
   sanitizeProviderError,
+  executeAiRotationChain,
+  RotationCandidate,
 } from '../src/lib/worldAiOrchestrator.ts';
 import {
   ContactMemoryRecord,
@@ -773,5 +775,33 @@ test('Telegram syncIncidentAlerts sends once per incident until resolved', async
     else process.env.TELEGRAM_OWNER_CHAT_ID = origOwner;
   }
 });
+
+test('AI rotation re-tries transient failures and succeeds on second AI', async () => {
+  resetAllProviderCooldownsForTest();
+  const candidates: RotationCandidate[] = [
+    {
+      id: 'ai-one',
+      configured: true,
+      execute: async () => {
+        return { text: null, modelUsed: 'ai-one', status: 429, error: 'HTTP 429 quota' };
+      },
+    },
+    {
+      id: 'ai-two',
+      configured: true,
+      execute: async () => {
+        return { text: 'Răspuns succes de la al doilea AI', modelUsed: 'ai-two' };
+      },
+    },
+  ];
+
+  const res = await executeAiRotationChain(candidates, 60_000);
+  assert.equal(res.ok, true);
+  if (res.ok) {
+    assert.equal(res.text, 'Răspuns succes de la al doilea AI');
+    assert.equal(res.providerId, 'ai-two');
+  }
+});
+
 
 

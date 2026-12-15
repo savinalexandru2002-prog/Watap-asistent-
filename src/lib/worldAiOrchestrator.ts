@@ -1169,7 +1169,12 @@ export async function executeAiRotationChain(
 
   for (let attempt = 1; attempt <= 2; attempt++) {
     if (attempt === 2) {
-      await new Promise((r) => setTimeout(r, 1200));
+      await new Promise((r) => setTimeout(r, 1000));
+      for (const [id, entry] of providerCooldownMap.entries()) {
+        if (!entry.code.includes('401') && !entry.code.includes('403')) {
+          providerCooldownMap.delete(id);
+        }
+      }
     }
     const attemptsLog: Array<{ providerId: string; status?: number; error?: string }> = [];
 
