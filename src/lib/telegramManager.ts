@@ -1,4 +1,5 @@
 import { getSetting, setSetting } from '../db/settings.ts';
+import { MAX_AUDIO_BYTES, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES, MAX_VIDEO_SECONDS } from './mediaVisionEngine.ts';
 
 export type TelegramConnectionState = 'unconfigured' | 'connected' | 'stopped' | 'error';
 
@@ -39,12 +40,42 @@ export interface TelegramStatusSnapshot {
   totalLogs: number;
 }
 
+export interface TelegramMediaReplyResult {
+  text: string;
+  modelUsed: string;
+  durationMs: number;
+  voiceNote?: { buffer: Buffer; mimetype: string } | null;
+  photo?: { buffer: Buffer; mimetype: string; caption?: string } | null;
+}
+
 export interface TelegramHooks {
-  onChatReply: (params: { text: string; senderName: string; chatId: string; isOwner: boolean }) => Promise<{
-    text: string;
-    modelUsed: string;
-    durationMs: number;
-  }>;
+  onChatReply: (params: { text: string; senderName: string; chatId: string; isOwner: boolean }) => Promise<TelegramMediaReplyResult>;
+  onVisionReply?: (params: {
+    imageBuffer: Buffer;
+    mimeType: string;
+    caption: string;
+    senderName: string;
+    chatId: string;
+  }) => Promise<TelegramMediaReplyResult>;
+  onAudioReply?: (params: {
+    audioBuffer: Buffer;
+    mimeType: string;
+    filename: string;
+    durationSeconds?: number;
+    fileSize?: number;
+    caption: string;
+    senderName: string;
+    chatId: string;
+  }) => Promise<TelegramMediaReplyResult>;
+  onVideoReply?: (params: {
+    videoBuffer?: Buffer | null;
+    mimeType: string;
+    durationSeconds?: number;
+    fileSize?: number;
+    caption: string;
+    senderName: string;
+    chatId: string;
+  }) => Promise<TelegramMediaReplyResult>;
   onCreateReminder?: (params: { text: string; senderName: string; chatId: string }) => Promise<string | null>;
   onStopCommand: (senderName: string) => Promise<string>;
   onStartCommand: (senderName: string) => Promise<string>;
@@ -201,7 +232,13 @@ class TelegramManager {
     };
     this.logs.unshift(cleanEntry);
     if (this.logs.length > 300) this.logs.pop();
-    setSetting('telegram_logs', JSON.stringify(this.logs.slice(0, 120))).catch(() => {});
+    void setSetting('telegram_logs', JSON.stringify(this.logs.slice(0, 120)))
+      .then((ok) => {
+        if (!ok) {
+          console.warn('[TELEGRAM_DB] telegram_logs nesincronizat în DB — păstrat local cu reîncercare.');
+        }
+      })
+      .catch(() => {});
   }
 
   public async init(hooks: TelegramHooks): Promise<void> {
@@ -265,7 +302,7 @@ class TelegramManager {
 
   public async setEnabledByAdmin(enabled: boolean): Promise<TelegramStatusSnapshot> {
     this.enabledByAdmin = enabled;
-    await setSetting('telegram_bot_enabled', String(enabled));
+    const dbOk = await setSetting('telegram_bot_enabled', String(enabled));
     this.addLog({
       timestamp: new Date().toISOString(),
       chatId: 'dashboard',
@@ -274,7 +311,7 @@ class TelegramManager {
       direction: 'out',
       action: 'command',
       incomingText: enabled ? 'Pornire Telegram din dashboard' : 'Oprire Telegram din dashboard',
-      replyText: enabled ? 'Telegram activat.' : 'Telegram oprit de administrator.',
+      replyText: `${enabled ? 'Telegram activat.' : 'Telegram oprit de administrator.'}${dbOk ? '' : ' (⚠️ DB offline — reținut în cache nesincronizat)'}`,
     });
     await this.refreshAndMaybeStartPolling();
     return this.getStatus();
@@ -283,7 +320,7 @@ class TelegramManager {
   public async setOwnerChatIdAdmin(chatId: string | null): Promise<TelegramStatusSnapshot> {
     const cleaned = chatId ? chatId.trim() : '';
     this.persistedOwnerChatId = cleaned || null;
-    await setSetting('telegram_owner_chat_id', cleaned);
+    const dbOk = await setSetting('telegram_owner_chat_id', cleaned);
     this.addLog({
       timestamp: new Date().toISOString(),
       chatId: 'dashboard',
@@ -292,7 +329,7 @@ class TelegramManager {
       direction: 'out',
       action: 'command',
       incomingText: cleaned ? `Actualizare Chat ID proprietar (${maskChatId(cleaned)})` : 'Resetare Chat ID proprietar',
-      replyText: cleaned ? 'Chat ID proprietar salvat.' : 'Chat ID proprietar eliminat.',
+      replyText: `${cleaned ? 'Chat ID proprietar salvat.' : 'Chat ID proprietar eliminat.'}${dbOk ? '' : ' (⚠️ DB offline — reținut în cache nesincronizat)'}`,
     });
     return this.getStatus();
   }
@@ -641,9 +678,25 @@ class TelegramManager {
     }
 
     const msg = upd.message;
-    if (!msg || typeof msg.text !== 'string') return;
-    const text = msg.text.trim();
-    if (!text) return;
+    if (!msg) return;
+
+    const text = typeof msg.text === 'string' ? msg.text.trim() : '';
+    const caption = typeof msg.caption === 'string' ? msg.caption.trim() : '';
+    const photoArr = Array.isArray(msg.photo) && msg.photo.length > 0 ? msg.photo : null;
+    const voiceObj = msg.voice || null;
+    const audioObj = msg.audio || null;
+    const videoObj = msg.video || msg.video_note || null;
+    const docObj = msg.document || null;
+    const docMime = String(docObj?.mime_type || '').toLowerCase();
+    const hasDocImage = Boolean(docObj && docMime.startsWith('image/'));
+    const hasDocAudio = Boolean(docObj && docMime.startsWith('audio/'));
+    const hasDocVideo = Boolean(docObj && docMime.startsWith('video/'));
+
+    const hasPhoto = Boolean(photoArr || hasDocImage);
+    const hasAudio = Boolean(voiceObj || audioObj || hasDocAudio);
+    const hasVideo = Boolean(videoObj || hasDocVideo);
+
+    if (!text && !hasPhoto && !hasAudio && !hasVideo) return;
 
     const chatId = String(msg.chat?.id || '');
     const fromId = String(msg.from?.id || '');
@@ -652,10 +705,10 @@ class TelegramManager {
       [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ') || msg.from?.username || 'Utilizator Telegram';
     const username = msg.from?.username;
 
-    const parts = text.split(/\s+/);
-    const normalizedCmd = parts[0].split('@')[0].toLowerCase();
+    const parts = text ? text.split(/\s+/) : [];
+    const normalizedCmd = parts[0] ? parts[0].split('@')[0].toLowerCase() : '';
     const cmdArg = (parts[1] || '').trim().toUpperCase();
-    const isCommand = text.startsWith('/');
+    const isCommand = Boolean(text && text.startsWith('/'));
 
     // Pair owner in private chat ONLY via valid, unexpired one-time pairing code generated from dashboard
     let ownerInfo = this.getOwnerChatId();
@@ -673,12 +726,161 @@ class TelegramManager {
       this.persistedOwnerChatId = chatId;
       this.ownerPairingCode = null;
       this.ownerPairingExpiresAt = 0;
-      await setSetting('telegram_owner_chat_id', chatId);
+      const savedOwner = await setSetting('telegram_owner_chat_id', chatId);
+      if (!savedOwner) {
+        console.warn('[TELEGRAM_DB] telegram_owner_chat_id nesincronizat în DB — reținut în cache nesincronizat.');
+      }
       ownerInfo = { chatId, source: 'db' };
       justLinkedOwner = true;
     }
 
     const isOwner = this.isSenderOwner(chatId, fromId);
+
+    // Handle incoming Telegram media (photo, audio/voice, video) — OWNER ONLY before downloading any file
+    if (!text && (hasPhoto || hasAudio || hasVideo)) {
+      if (!isOwner) {
+        const deniedMsg = 'Acces rezervat proprietarului.';
+        await this.sendTextMessage(chatId, deniedMsg);
+        this.addLog({
+          timestamp: new Date().toISOString(),
+          chatId: maskChatId(chatId) || 'anon',
+          senderName,
+          username,
+          isOwner: false,
+          direction: 'in',
+          action: 'command_denied',
+          incomingText: `[media ${hasVideo ? 'video' : hasAudio ? 'audio' : 'poză'}]`,
+          replyText: deniedMsg,
+          reason: 'Media ignorată fără descărcare/AI: expeditorul nu este proprietarul.',
+        });
+        return;
+      }
+
+      const t0 = Date.now();
+      if (hasPhoto && this.hooks.onVisionReply) {
+        const bestPhoto = photoArr ? photoArr[photoArr.length - 1] : docObj;
+        const dl = await this.downloadTelegramFile(String(bestPhoto.file_id), MAX_IMAGE_BYTES);
+        if (!dl.ok || !dl.buffer) {
+          const errMsg = dl.error || 'Nu am putut descărca poza trimisă.';
+          await this.sendTextMessage(chatId, errMsg);
+          return;
+        }
+        const aiRes = await this.hooks.onVisionReply({
+          imageBuffer: dl.buffer,
+          mimeType: hasDocImage ? docMime : 'image/jpeg',
+          caption,
+          senderName,
+          chatId,
+        });
+        await this.sendTextMessage(chatId, aiRes.text);
+        if (aiRes.voiceNote) {
+          await this.sendVoiceMessage(chatId, aiRes.voiceNote.buffer);
+        }
+        this.addLog({
+          timestamp: new Date().toISOString(),
+          chatId: maskChatId(chatId) || 'owner',
+          senderName,
+          username,
+          isOwner: true,
+          direction: 'in',
+          action: 'chat_reply',
+          incomingText: caption ? `[Poză Telegram] ${caption}` : '[Poză Telegram]',
+          replyText: aiRes.text,
+          modelUsed: aiRes.modelUsed,
+          durationMs: aiRes.durationMs || Date.now() - t0,
+        });
+        return;
+      }
+
+      if (hasAudio && this.hooks.onAudioReply) {
+        const src = voiceObj || audioObj || docObj;
+        const fileSize = typeof src?.file_size === 'number' ? src.file_size : undefined;
+        const durationSeconds = typeof src?.duration === 'number' ? src.duration : undefined;
+        const dl = await this.downloadTelegramFile(String(src.file_id), MAX_AUDIO_BYTES);
+        if (!dl.ok || !dl.buffer) {
+          await this.sendTextMessage(chatId, dl.error || 'Nu am putut descărca fișierul audio.');
+          return;
+        }
+        const mimeType = String(src?.mime_type || (voiceObj ? 'audio/ogg' : 'audio/mpeg'));
+        const filename = String(src?.file_name || dl.filePath?.split('/').pop() || (voiceObj ? 'voice.ogg' : 'audio.mp3'));
+        const aiRes = await this.hooks.onAudioReply({
+          audioBuffer: dl.buffer,
+          mimeType,
+          filename,
+          durationSeconds,
+          fileSize: fileSize ?? dl.buffer.length,
+          caption,
+          senderName,
+          chatId,
+        });
+        await this.sendTextMessage(chatId, aiRes.text);
+        if (aiRes.voiceNote) {
+          await this.sendVoiceMessage(chatId, aiRes.voiceNote.buffer);
+        }
+        this.addLog({
+          timestamp: new Date().toISOString(),
+          chatId: maskChatId(chatId) || 'owner',
+          senderName,
+          username,
+          isOwner: true,
+          direction: 'in',
+          action: 'chat_reply',
+          incomingText: caption ? `[Audio Telegram] ${caption}` : '[Mesaj vocal Telegram]',
+          replyText: aiRes.text,
+          modelUsed: aiRes.modelUsed,
+          durationMs: aiRes.durationMs || Date.now() - t0,
+        });
+        return;
+      }
+
+      if (hasVideo && this.hooks.onVideoReply) {
+        const src = videoObj || docObj;
+        const fileSize = typeof src?.file_size === 'number' ? src.file_size : undefined;
+        const durationSeconds = typeof src?.duration === 'number' ? src.duration : undefined;
+        if (typeof fileSize === 'number' && fileSize > MAX_VIDEO_BYTES) {
+          const maxMb = Math.round(MAX_VIDEO_BYTES / (1024 * 1024));
+          await this.sendTextMessage(chatId, `Videoclipul depășește limita de ${maxMb} MB.`);
+          return;
+        }
+        if (typeof durationSeconds === 'number' && durationSeconds > MAX_VIDEO_SECONDS) {
+          await this.sendTextMessage(chatId, `Videoclipul are ${durationSeconds}s și depășește limita de ${MAX_VIDEO_SECONDS}s.`);
+          return;
+        }
+        const dl = await this.downloadTelegramFile(String(src.file_id), MAX_VIDEO_BYTES);
+        if (!dl.ok || !dl.buffer) {
+          await this.sendTextMessage(chatId, dl.error || 'Nu am putut descărca videoclipul.');
+          return;
+        }
+        const aiRes = await this.hooks.onVideoReply({
+          videoBuffer: dl.buffer,
+          mimeType: String(src?.mime_type || 'video/mp4'),
+          durationSeconds,
+          fileSize: fileSize ?? dl.buffer.length,
+          caption,
+          senderName,
+          chatId,
+        });
+        await this.sendTextMessage(chatId, aiRes.text);
+        if (aiRes.voiceNote) {
+          await this.sendVoiceMessage(chatId, aiRes.voiceNote.buffer);
+        }
+        this.addLog({
+          timestamp: new Date().toISOString(),
+          chatId: maskChatId(chatId) || 'owner',
+          senderName,
+          username,
+          isOwner: true,
+          direction: 'in',
+          action: 'chat_reply',
+          incomingText: caption ? `[Video Telegram] ${caption}` : '[Video Telegram]',
+          replyText: aiRes.text,
+          modelUsed: aiRes.modelUsed,
+          durationMs: aiRes.durationMs || Date.now() - t0,
+        });
+        return;
+      }
+      return;
+    }
 
     if (isCommand) {
       if (normalizedCmd === '/start') {
@@ -930,6 +1132,12 @@ class TelegramManager {
     // Normal chat message from owner: single AI call, short & warm Romanian Alexia style
     const aiRes = await this.hooks.onChatReply({ text, senderName, chatId, isOwner });
     await this.sendTextMessage(chatId, aiRes.text);
+    if (aiRes.voiceNote) {
+      await this.sendVoiceMessage(chatId, aiRes.voiceNote.buffer);
+    }
+    if (aiRes.photo) {
+      await this.sendPhotoMessage(chatId, aiRes.photo.buffer, aiRes.photo.caption);
+    }
     this.addLog({
       timestamp: new Date().toISOString(),
       chatId: maskChatId(chatId) || 'owner',
@@ -943,6 +1151,88 @@ class TelegramManager {
       modelUsed: aiRes.modelUsed,
       durationMs: aiRes.durationMs,
     });
+  }
+
+  public async downloadTelegramFile(
+    fileId: string,
+    maxBytes: number = MAX_VIDEO_BYTES
+  ): Promise<{ ok: boolean; buffer?: Buffer; filePath?: string; fileSize?: number; error?: string }> {
+    const token = this.getToken();
+    if (!token) return { ok: false, error: 'Bot Telegram neconfigurat.' };
+    try {
+      const info = await this.callTelegramApi<{ file_id: string; file_size?: number; file_path?: string }>(
+        'getFile',
+        { file_id: fileId },
+        10_000
+      );
+      if (!info.ok || !info.result?.file_path) {
+        return { ok: false, error: sanitizeForLogs(info.description || 'Nu am putut obține fișierul de pe Telegram.') };
+      }
+      const fileSize = typeof info.result.file_size === 'number' ? info.result.file_size : undefined;
+      if (fileSize !== undefined && fileSize > maxBytes) {
+        return {
+          ok: false,
+          fileSize,
+          error: `Fișierul depășește limita de ${Math.round(maxBytes / (1024 * 1024))} MB.`,
+        };
+      }
+      const fileUrl = `https://api.telegram.org/file/bot${token}/${info.result.file_path}`;
+      const res = await fetch(fileUrl, { signal: AbortSignal.timeout(25_000) });
+      if (!res.ok) {
+        return { ok: false, error: `Descărcare Telegram HTTP ${res.status}` };
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > maxBytes) {
+        return {
+          ok: false,
+          fileSize: buf.length,
+          error: `Fișierul depășește limita de ${Math.round(maxBytes / (1024 * 1024))} MB.`,
+        };
+      }
+      return { ok: true, buffer: buf, filePath: info.result.file_path, fileSize: buf.length };
+    } catch (err: any) {
+      return { ok: false, error: sanitizeForLogs(err?.message || 'Eroare descărcare Telegram') };
+    }
+  }
+
+  public async sendVoiceMessage(chatId: string, audioBuffer: Buffer, caption?: string): Promise<boolean> {
+    const token = this.getToken();
+    if (!token || !this.enabledByAdmin) return false;
+    try {
+      const form = new FormData();
+      form.append('chat_id', chatId);
+      form.append('voice', new Blob([new Uint8Array(audioBuffer)], { type: 'audio/ogg' }), 'alexia_voice.ogg');
+      if (caption) form.append('caption', caption.slice(0, 900));
+      const res = await fetch(`https://api.telegram.org/bot${token}/sendVoice`, {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(15_000),
+      });
+      const json: any = await res.json().catch(() => null);
+      return Boolean(res.ok && json?.ok);
+    } catch {
+      return false;
+    }
+  }
+
+  public async sendPhotoMessage(chatId: string, imageBuffer: Buffer, caption?: string): Promise<boolean> {
+    const token = this.getToken();
+    if (!token || !this.enabledByAdmin) return false;
+    try {
+      const form = new FormData();
+      form.append('chat_id', chatId);
+      form.append('photo', new Blob([new Uint8Array(imageBuffer)], { type: 'image/jpeg' }), 'alexia_image.jpg');
+      if (caption) form.append('caption', caption.slice(0, 900));
+      const res = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(15_000),
+      });
+      const json: any = await res.json().catch(() => null);
+      return Boolean(res.ok && json?.ok);
+    } catch {
+      return false;
+    }
   }
 
   public async sendTextMessage(
@@ -1040,7 +1330,13 @@ class TelegramManager {
       }
 
       if (changed) {
-        void setSetting('telegram_active_incidents', JSON.stringify(Array.from(this.activeIncidents))).catch(() => {});
+        void setSetting('telegram_active_incidents', JSON.stringify(Array.from(this.activeIncidents)))
+          .then((ok) => {
+            if (!ok) {
+              console.warn('[TELEGRAM_DB] telegram_active_incidents nesincronizat în DB — păstrat local cu reîncercare.');
+            }
+          })
+          .catch(() => {});
       }
       return { sentKeys, clearedKeys };
     });

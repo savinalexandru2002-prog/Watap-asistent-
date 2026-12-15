@@ -45,7 +45,23 @@ import {
   sanitizeProviderError,
   executeAiRotationChain,
   RotationCandidate,
+  ensurePollinationsProbed,
+  getProvidersForCapability,
+  routeVisionAnalysis,
+  routeAudioTranscription,
+  routeImageGeneration,
 } from '../src/lib/worldAiOrchestrator.ts';
+import {
+  analyzePhotoBuffer,
+  analyzeVideoBuffer,
+  transcribeIncomingAudioBuffer,
+  detectVoiceReplyIntent,
+  recordOwnerStyleSelection,
+  enhanceImagePromptWithStyle,
+  DEFAULT_OWNER_VISUAL_STYLE_PROFILE,
+  MAX_VIDEO_BYTES,
+  MAX_VIDEO_SECONDS,
+} from '../src/lib/mediaVisionEngine.ts';
 import {
   ContactMemoryRecord,
   TelegramOwnerMemoryRecord,
@@ -1667,4 +1683,304 @@ test('Provider failure drops verifiedWorking immediately (no green after failure
     assert.equal(st.trafficState, 'yellow');
   }
 });
+
+test('Vision analysis fails over from Gemini 429 to Groq Vision and fails honestly when all vision AIs fail', async () => {
+  const origFetch = globalThis.fetch;
+  const origGem = process.env.GEMINI_API_KEY;
+  const origGroq = process.env.GROQ_API_KEY;
+  const origOr = process.env.OPENROUTER_API_KEY;
+  resetAllProviderCooldownsForTest();
+
+  try {
+    process.env.GEMINI_API_KEY = 'gem-test-key-vision';
+    process.env.GROQ_API_KEY = 'gsk_test_vision_key';
+    delete process.env.OPENROUTER_API_KEY;
+
+    __setGeminiClientFactoryForTest((() => ({
+      models: {
+        generateContent: async () => {
+          const e: any = new Error('HTTP 429 RESOURCE_EXHAUSTED');
+          e.status = 429;
+          throw e;
+        },
+      },
+    })) as any);
+
+    globalThis.fetch = (async (input: any) => {
+      if (String(input).includes('api.groq.com')) {
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'În poză apare o pisică portocalie pe o canapea.' } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('Not found', { status: 404 });
+    }) as any;
+
+    const fakeImg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+    const okRes = await analyzePhotoBuffer({ buffer: fakeImg, mimeType: 'image/jpeg', senderName: 'Ana' });
+    assert.equal(okRes.ok, true);
+    assert.ok(okRes.description?.includes('pisică'));
+    assert.equal(okRes.modelUsed, 'Groq Vision (Llama 4 Scout)');
+
+    // Now simulate all vision AIs unconfigured -> honest failure message
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.GROQ_API_KEY;
+    resetAllProviderCooldownsForTest();
+    const failRes = await analyzePhotoBuffer({ buffer: fakeImg, mimeType: 'image/jpeg', senderName: 'Ana' });
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.description, null);
+    assert.ok(failRes.honestMessage.toLowerCase().includes('nu pot vedea poza acum'));
+  } finally {
+    __setGeminiClientFactoryForTest(null);
+    globalThis.fetch = origFetch;
+    if (origGem === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = origGem;
+    if (origGroq === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = origGroq;
+    if (origOr === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = origOr;
+    resetAllProviderCooldownsForTest();
+  }
+});
+
+test('Video analysis enforces size/duration limits honestly and combines frames + audio transcript', async () => {
+  const origFetch = globalThis.fetch;
+  const origGroq = process.env.GROQ_API_KEY;
+  const origOr = process.env.OPENROUTER_API_KEY;
+  resetAllProviderCooldownsForTest();
+
+  try {
+    // 1. Over byte limit -> short honest error
+    const bigRes = await analyzeVideoBuffer({
+      buffer: Buffer.from('x'),
+      reportedFileLength: MAX_VIDEO_BYTES + 1024,
+    });
+    assert.equal(bigRes.ok, false);
+    assert.equal(bigRes.limitExceeded, true);
+    assert.ok(bigRes.honestMessage.includes('MB'));
+
+    // 2. Over duration limit -> short honest error
+    const longRes = await analyzeVideoBuffer({
+      buffer: Buffer.from('x'),
+      reportedDurationSeconds: MAX_VIDEO_SECONDS + 15,
+    });
+    assert.equal(longRes.ok, false);
+    assert.equal(longRes.limitExceeded, true);
+    assert.ok(longRes.honestMessage.includes('60s'));
+
+    // 3. Valid video -> processes extracted frames + audio transcript
+    process.env.GROQ_API_KEY = 'gsk_test_video_audio';
+    process.env.OPENROUTER_API_KEY = 'sk-or-v1-test-video';
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      if (url.includes('audio/transcriptions')) {
+        return new Response(JSON.stringify({ text: 'Salut, uite ce apus frumos!' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('openrouter.ai')) {
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'Cer portocaliu de apus peste mare.' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('bad', { status: 500 });
+    }) as any;
+
+    const vidRes = await analyzeVideoBuffer({
+      buffer: Buffer.from('fake-mp4-data'),
+      mimeType: 'video/mp4',
+      caption: 'Ce părere ai?',
+      extractMediaFn: async () => ({
+        durationSeconds: 12,
+        frames: [Buffer.from([0xff, 0xd8, 0xff]), Buffer.from([0xff, 0xd8, 0xff])],
+        audioBuffer: Buffer.from('fake-mp3-audio'),
+        audioMimeType: 'audio/mpeg',
+      }),
+    });
+
+    assert.equal(vidRes.ok, true);
+    assert.equal(vidRes.audioTranscript, 'Salut, uite ce apus frumos!');
+    assert.ok(vidRes.visualSummary?.includes('apus peste mare'));
+    assert.ok(vidRes.combinedContext?.includes('Ce se vede:'));
+    assert.ok(vidRes.combinedContext?.includes('Ce se aude:'));
+    assert.ok(vidRes.combinedContext?.includes('Ce părere ai?'));
+
+    // 4. WhatsApp pre-AI filter obeys @Alexandru & night VIP rules on video
+    const grpVideoNoMention = evaluatePreAiMessageFilter({
+      isFromMe: false,
+      isBotSentMessage: false,
+      isGroup: true,
+      body: '',
+      hasAudio: false,
+      hasImage: false,
+      hasVideo: true,
+      mentionedJids: [],
+      ownPhoneDigits: '40700000000',
+      quietFromHour: 22,
+      quietUntilHour: 7,
+      currentHour: 14,
+      autoUpdateEnabled: true,
+    });
+    assert.equal(grpVideoNoMention.allow, false);
+
+    const nightNonVipVideo = evaluatePreAiMessageFilter({
+      isFromMe: false,
+      isBotSentMessage: false,
+      isGroup: false,
+      body: '',
+      hasAudio: false,
+      hasImage: false,
+      hasVideo: true,
+      mentionedJids: [],
+      ownPhoneDigits: '40700000000',
+      quietFromHour: 22,
+      quietUntilHour: 7,
+      currentHour: 23,
+      matchedVip: undefined,
+      autoUpdateEnabled: true,
+    });
+    assert.equal(nightNonVipVideo.allow, false);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origGroq === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = origGroq;
+    if (origOr === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = origOr;
+    resetAllProviderCooldownsForTest();
+  }
+});
+
+test('Audio transcription supports Hugging Face Whisper, detects voice reply intent & masks hf_/csk- secrets', async () => {
+  const origFetch = globalThis.fetch;
+  const origHf = process.env.HF_TOKEN;
+  const origCer = process.env.CEREBRAS_API_KEY;
+  resetAllProviderCooldownsForTest();
+
+  try {
+    process.env.HF_TOKEN = 'hf_SecretMockToken1234567890';
+    process.env.CEREBRAS_API_KEY = 'csk-secretmockcerebras123456';
+
+    const masked = sanitizeProviderError(
+      'Eroare cu hf_SecretMockToken1234567890 și csk-secretmockcerebras123456'
+    );
+    assert.equal(masked.includes('SecretMock'), false);
+    assert.equal(masked.includes('secretmockcerebras'), false);
+
+    const audioCaps = getProvidersForCapability('audio', true).map((p) => p.id);
+    assert.ok(audioCaps.includes('huggingface'));
+
+    const textCaps = getProvidersForCapability('text', true).map((p) => p.id);
+    assert.ok(textCaps.includes('cerebras'));
+    assert.ok(textCaps.includes('huggingface'));
+
+    globalThis.fetch = (async (input: any) => {
+      if (String(input).includes('whisper-large-v3-turbo')) {
+        return new Response(JSON.stringify({ text: 'Alexandru, răspunde-mi vocal te rog la mesaj.' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('err', { status: 500 });
+    }) as any;
+
+    const tr = await transcribeIncomingAudioBuffer({
+      buffer: Buffer.from('ogg-voice-note'),
+      mimeType: 'audio/ogg; codecs=opus',
+    });
+    assert.equal(tr.ok, true);
+    assert.equal(tr.transcript, 'Alexandru, răspunde-mi vocal te rog la mesaj.');
+    assert.equal(detectVoiceReplyIntent(tr.transcript), true);
+    assert.equal(detectVoiceReplyIntent('Bună dimineața!'), false);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origHf === undefined) delete process.env.HF_TOKEN;
+    else process.env.HF_TOKEN = origHf;
+    if (origCer === undefined) delete process.env.CEREBRAS_API_KEY;
+    else process.env.CEREBRAS_API_KEY = origCer;
+    resetAllProviderCooldownsForTest();
+  }
+});
+
+test('Style-enhanced image prompt + real image generation honesty + Pollinations non-netestat probe', async () => {
+  const origFetch = globalThis.fetch;
+  const origHf = process.env.HF_TOKEN;
+  const origGemini = process.env.GEMINI_API_KEY;
+  const origGroq = process.env.GROQ_API_KEY;
+  const origOr = process.env.OPENROUTER_API_KEY;
+  resetAllProviderCooldownsForTest();
+
+  try {
+    delete process.env.HF_TOKEN;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.GROQ_API_KEY;
+    delete process.env.OPENROUTER_API_KEY;
+    globalThis.fetch = (async () => new Response('offline-mock', { status: 503 })) as any;
+
+    let profile = recordOwnerStyleSelection(DEFAULT_OWNER_VISUAL_STYLE_PROFILE, 'munte nocturn neon');
+    profile = recordOwnerStyleSelection(profile, 'munte cyberpunk apus');
+    const enhanced = await enhanceImagePromptWithStyle({
+      rawPrompt: 'o mașină sport',
+      styleProfile: profile,
+    });
+    assert.ok(enhanced.enhancedPrompt.includes('o mașină sport'));
+    assert.ok(enhanced.enhancedPrompt.toLowerCase().includes('munte'));
+
+    // Without image provider configured -> routeImageGeneration returns ok: false honestly
+    delete process.env.HF_TOKEN;
+    const noImg = await routeImageGeneration({ prompt: enhanced.enhancedPrompt });
+    assert.equal(noImg.ok, false);
+    assert.equal(noImg.buffer, null);
+
+    // With HF_TOKEN + mock FLUX PNG response -> succeeds cleanly, and ensurePollinationsProbed updates timestamp
+    process.env.HF_TOKEN = 'hf_imageMockToken999';
+    const fakePng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.alloc(700, 1),
+    ]);
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = String(input);
+      if (url.includes('FLUX.1-schnell')) {
+        return new Response(fakePng, { status: 200, headers: { 'Content-Type': 'image/png' } });
+      }
+      if (url.endsWith('/models')) {
+        return new Response(JSON.stringify([{ name: 'openai-fast' }]), { status: 200 });
+      }
+      if (url.includes('text.pollinations.ai') && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'OK' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('err', { status: 500 });
+    }) as any;
+
+    const yesImg = await routeImageGeneration({ prompt: enhanced.enhancedPrompt });
+    assert.equal(yesImg.ok, true);
+    assert.equal(yesImg.mimetype, 'image/png');
+    assert.equal(yesImg.modelUsed, 'Hugging Face FLUX.1-schnell');
+
+    await ensurePollinationsProbed(true);
+    const openSt = getWorldAiProvidersStatus().find((p) => p.id === 'opensource');
+    assert.ok(openSt);
+    assert.equal(openSt.trafficState, 'green');
+    assert.ok(openSt.lastVerifiedAt);
+    assert.notEqual(openSt.errorCode, 'netestat');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origHf === undefined) delete process.env.HF_TOKEN;
+    else process.env.HF_TOKEN = origHf;
+    if (origGemini === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = origGemini;
+    if (origGroq === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = origGroq;
+    if (origOr === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = origOr;
+    resetAllProviderCooldownsForTest();
+  }
+});
+
 

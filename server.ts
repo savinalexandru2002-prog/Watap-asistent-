@@ -40,6 +40,8 @@ import {
   markProviderTestResult,
   clearExpiredProviderCooldowns,
   sanitizeProviderError,
+  ensurePollinationsProbed,
+  routeImageGeneration,
   AutonomousRepairReport,
   AiEvolutionRecord,
   WorldProviderDescriptor,
@@ -58,6 +60,19 @@ import {
   sanitizeTunnelError,
 } from './src/lib/zrokManager.ts';
 import { generateWhatsAppVoiceNote, generateWhatsAppVideoClip } from './src/lib/mediaGenerator.ts';
+import {
+  analyzePhotoBuffer,
+  analyzeVideoBuffer,
+  transcribeIncomingAudioBuffer,
+  detectVoiceReplyIntent,
+  detectImageRequestIntent,
+  enhanceImagePromptWithStyle,
+  recordOwnerStyleSelection,
+  OwnerVisualStyleProfile,
+  DEFAULT_OWNER_VISUAL_STYLE_PROFILE,
+  MAX_VIDEO_BYTES,
+  MAX_VIDEO_SECONDS,
+} from './src/lib/mediaVisionEngine.ts';
 import {
   searchWebImagesMultiSource,
   fetchVerifiedImageBuffer,
@@ -219,7 +234,10 @@ async function backupCredsToDb() {
     if (fs.existsSync(credsPath)) {
       const data = await fs.promises.readFile(credsPath, 'utf-8');
       if (data && data.length > 50) {
-        await setSetting('baileys_creds_v2', data);
+        const saved = await setSetting('baileys_creds_v2', data);
+        if (!saved) {
+          addWaLog('⚠️ DB offline: backup-ul sesiunii baileys_creds_v2 este reținut pentru reîncercare automată.');
+        }
       }
     }
   } catch {}
@@ -253,8 +271,12 @@ async function cleanAuthDirAsync(clearDbBackup = false) {
       addWaLog('Folderul de sesiune baileys_auth a fost curățat.');
     }
     if (clearDbBackup) {
-      await setSetting('baileys_creds_v2', '').catch(() => {});
-      addWaLog('Backupul de sesiune din baza de date a fost resetat.');
+      const saved = await setSetting('baileys_creds_v2', '').catch(() => false);
+      addWaLog(
+        saved
+          ? 'Backupul de sesiune din baza de date a fost resetat.'
+          : '⚠️ Baza de date nu a confirmat resetarea backup-ului de sesiune (se va reîncerca automat).'
+      );
     }
   } catch (err: any) {
     console.error('Eroare curățare baileys_auth:', err?.message || err);
@@ -338,7 +360,7 @@ export interface DetailedWaLogItem {
   replyText?: string;
   modelUsed?: string;
   durationMs?: number;
-  mediaType?: 'text' | 'audio' | 'image';
+  mediaType?: 'text' | 'audio' | 'image' | 'video';
 }
 
 const detailedWaLogs: DetailedWaLogItem[] = [];
@@ -350,7 +372,11 @@ function addDetailedWaLog(item: Omit<DetailedWaLogItem, 'id'>) {
   };
   detailedWaLogs.unshift(fullItem);
   if (detailedWaLogs.length > 300) detailedWaLogs.pop();
-  setSetting('detailed_wa_logs', JSON.stringify(detailedWaLogs.slice(0, 100))).catch(() => {});
+  setSetting('detailed_wa_logs', JSON.stringify(detailedWaLogs.slice(0, 100)))
+    .then((ok) => {
+      if (!ok) addWaLog('⚠️ DB offline: jurnalul detailed_wa_logs este păstrat în cache pentru reîncercare.');
+    })
+    .catch(() => {});
 }
 
 // Contact Memory (strictly isolated per contact) & Separate Telegram Owner Memory
@@ -364,6 +390,18 @@ let telegramOwnerMemory: TelegramOwnerMemoryRecord = {
   lastInteractionAt: '',
   interactionCount: 0,
 };
+let ownerVisualStyleProfile: OwnerVisualStyleProfile = { ...DEFAULT_OWNER_VISUAL_STYLE_PROFILE };
+
+async function trackOwnerVisualStyle(topicOrQuery: string): Promise<void> {
+  if (!topicOrQuery || !topicOrQuery.trim()) return;
+  ownerVisualStyleProfile = recordOwnerStyleSelection(ownerVisualStyleProfile, topicOrQuery);
+  await persistSettingWithLocalFallback(
+    'owner_visual_style_profile',
+    JSON.stringify(ownerVisualStyleProfile),
+    ownerVisualStyleProfile,
+    'owner_visual_style_profile'
+  );
+}
 
 const systemReminders: SystemReminderItem[] = [];
 
@@ -375,12 +413,18 @@ async function recordContactMemoryTurn(
 ) {
   if (!contactKey) return;
   appendContactConversationTurn(contactMemoriesMap, contactKey, name, role, messageText);
-  setSetting('contact_memories', JSON.stringify(Array.from(contactMemoriesMap.values()))).catch(() => {});
+  const ok = await setSetting('contact_memories', JSON.stringify(Array.from(contactMemoriesMap.values()))).catch(() => false);
+  if (!ok) {
+    addWaLog('⚠️ DB offline: memoria contactului este păstrată în cache/reîncercare automată.');
+  }
 }
 
 async function recordTelegramMemoryTurn(chatId: string, role: 'user' | 'assistant', messageText: string) {
   telegramOwnerMemory = appendTelegramOwnerTurn(telegramOwnerMemory, chatId, role, messageText);
-  setSetting('telegram_owner_memory', JSON.stringify(telegramOwnerMemory)).catch(() => {});
+  const ok = await setSetting('telegram_owner_memory', JSON.stringify(telegramOwnerMemory)).catch(() => false);
+  if (!ok) {
+    addWaLog('⚠️ DB offline: memoria Telegram proprietar este păstrată în cache/reîncercare automată.');
+  }
 }
 
 // Pending replies for non-VIP approval
@@ -528,7 +572,8 @@ async function getScpMissions(): Promise<ScpMission[]> {
 }
 
 async function saveScpMissions(missions: ScpMission[]): Promise<boolean> {
-  return setSetting('scp_missions', JSON.stringify(missions));
+  const res = await persistSettingWithLocalFallback('scp_missions', JSON.stringify(missions), missions, 'scp_missions');
+  return res.dbOk;
 }
 
 async function loadEvolutionHistory(): Promise<AiEvolutionRecord[]> {
@@ -588,7 +633,8 @@ async function designGlobalAiVisualPrompts(topic: string, count: number = 4): Pr
 async function generateVideoHelper(
   promptText: string,
   replyText?: string,
-  providedScenePrompts?: string[]
+  providedScenePrompts?: string[],
+  options?: { allowFallbackVisuals?: boolean }
 ) {
   let finalNarration = String(replyText || '').trim();
   let scenePrompts = Array.isArray(providedScenePrompts) ? providedScenePrompts : [];
@@ -600,7 +646,7 @@ async function generateVideoHelper(
     prompt: `Creează pentru tema "${promptText}":\n1) O narațiune audio expresivă în limba română (2-4 fraze naturale).\n2) 3 descrieri scurte de scene video vizuale în engleză pe linii separate prefixate cu SCENE:.`,
     provider: 'swarm',
     systemInstruction:
-      'Ești regizorul Consiliului Global AI (Gemini, Claude, GPT-4o, DeepSeek, Llama). Scrie narațiunea în română și exact 3 linii care încep cu SCENE: urmate de descrierea vizuală în engleză.',
+      'Ești regizorul Consiliului Global AI. Scrie narațiunea în română și exact 3 linii care încep cu SCENE: urmate de descrierea vizuală în engleză.',
     ai,
     unavailableIds: unavailableModelIds,
     compactMode: false,
@@ -628,7 +674,7 @@ async function generateVideoHelper(
   }
 
   if (!finalNarration) {
-    finalNarration = `Clip video creat de Consiliul Global AI pentru tema: ${promptText}.`;
+    finalNarration = `Clip video creat pentru tema: ${promptText}.`;
   }
   if (scenePrompts.length === 0) {
     scenePrompts = [
@@ -648,7 +694,7 @@ async function generateVideoHelper(
     });
     return res.urls;
   };
-  const fetchImageBuffer = async (url: string, allowFallback: boolean = true) => {
+  const fetchImageBuffer = async (url: string, allowFallback: boolean = false) => {
     const verified = await fetchVerifiedImageBuffer(url, {
       fallbackTheme: promptText,
       aiClient: ai,
@@ -657,13 +703,43 @@ async function generateVideoHelper(
     return verified.buffer;
   };
 
+  const generateAiFrameBuffers = async (promptsList: string[]) => {
+    const results: Array<{ buffer: Buffer; engine: string }> = [];
+    for (const p of promptsList.slice(0, 3)) {
+      const enhanced = await enhanceImagePromptWithStyle({
+        rawPrompt: p,
+        styleProfile: ownerVisualStyleProfile,
+        ai,
+        unavailableIds: unavailableModelIds,
+      });
+      const gen = await routeImageGeneration({
+        prompt: enhanced.enhancedPrompt,
+        width: 720,
+        height: 720,
+        ai,
+      });
+      if (gen.ok && gen.buffer) {
+        results.push({ buffer: gen.buffer, engine: gen.modelUsed || 'AI Image' });
+        if (gen.modelUsed && !enginesUsed.includes(gen.modelUsed)) {
+          enginesUsed.push(gen.modelUsed);
+        }
+      } else if (results.length === 0) {
+        // Dacă primul apel a picat fără cheie/serviciu de imagine configurat, nu repetăm apeluri inutile
+        break;
+      }
+    }
+    return results;
+  };
+
   const video = await generateWhatsAppVideoClip({
     promptText,
     replyText: finalNarration,
     aiClient: ai,
     fetchImages,
     fetchImageBuffer,
+    generateAiFrameBuffers,
     scenePrompts,
+    allowFallbackVisuals: Boolean(options?.allowFallbackVisuals),
   });
 
   return {
@@ -715,7 +791,10 @@ async function getDailySyncHelper(trigger: 'startup' | 'daily' | 'manual' = 'dai
     },
   });
   dailySyncCache = fresh;
-  setSetting('daily_global_sync', JSON.stringify(fresh)).catch(() => {});
+  const syncSaved = await setSetting('daily_global_sync', JSON.stringify(fresh)).catch(() => false);
+  if (!syncSaved) {
+    addWaLog('⚠️ DB offline: snapshot-ul daily_global_sync este reținut în cache/reîncercare automată.');
+  }
   return fresh;
 }
 
@@ -990,8 +1069,10 @@ async function initWhatsAppSocket() {
         }
 
         const inner = unwrapWaMessage(m.message);
-        const hasAudio = Boolean(inner?.audioMessage);
-        const hasImage = Boolean(inner?.imageMessage);
+        const docMime = String(inner?.documentMessage?.mimetype || '').toLowerCase();
+        const hasAudio = Boolean(inner?.audioMessage || docMime.startsWith('audio/'));
+        const hasImage = Boolean(inner?.imageMessage || docMime.startsWith('image/'));
+        const hasVideo = Boolean(inner?.videoMessage || docMime.startsWith('video/'));
 
         let body = (
           inner?.conversation ||
@@ -1030,10 +1111,16 @@ async function initWhatsAppSocket() {
         const quietUntilHour = Number(matchedVip?.quietUntilHour ?? aiSettings.quietUntilHour ?? 7);
         const currentHour = getBucharestHour();
 
-        let mediaType: 'text' | 'audio' | 'image' = hasAudio ? 'audio' : hasImage ? 'image' : 'text';
+        let mediaType: 'text' | 'audio' | 'image' | 'video' = hasAudio
+          ? 'audio'
+          : hasVideo
+          ? 'video'
+          : hasImage
+          ? 'image'
+          : 'text';
         const isBotTextEcho = Boolean(m.key.fromMe && body && botSentTexts.has(body));
 
-        // 1. Pre-AI & pre-media filter (before downloading media, calling Gemini, saving to DB, or counting spam)
+        // 1. Pre-AI & pre-media filter (before downloading media, calling AI, saving to DB, or counting spam)
         const preDecision = evaluatePreAiMessageFilter({
           isFromMe: Boolean(m.key.fromMe),
           isBotSentMessage: isBotTextEcho,
@@ -1041,6 +1128,7 @@ async function initWhatsAppSocket() {
           body,
           hasAudio,
           hasImage,
+          hasVideo,
           mentionedJids,
           ownPhoneDigits,
           ownLidDigits,
@@ -1064,7 +1152,7 @@ async function initWhatsAppSocket() {
               reason: preDecision.reason,
               mediaType,
             });
-          } else if (!m.key.fromMe && !isBotTextEcho && (body || hasAudio || hasImage)) {
+          } else if (!m.key.fromMe && !isBotTextEcho && (body || hasAudio || hasImage || hasVideo)) {
             addWaLog(`⏭️ ${preDecision.reason}`);
             addDetailedWaLog({
               timestamp: new Date().toISOString(),
@@ -1085,10 +1173,17 @@ async function initWhatsAppSocket() {
           const stopStart = parseStopStartCommand(body);
           const nextBotState = stopStart === 'start';
           aiSettings.autoUpdateEnabled = nextBotState;
-          await setSetting('ai_settings', JSON.stringify(aiSettings));
-          const confirmText = nextBotState
-            ? '🟢 Răspunsurile automate Alexia au fost PORNITE de administratorul VIP.'
-            : '🔴 Răspunsurile automate Alexia au fost OPRITE de administratorul VIP.';
+          const savedToggle = await persistSettingWithLocalFallback(
+            'ai_settings',
+            JSON.stringify(aiSettings),
+            aiSettings,
+            'ai_settings'
+          );
+          const confirmText =
+            (nextBotState
+              ? '🟢 Răspunsurile automate Alexia au fost PORNITE de administratorul VIP.'
+              : '🔴 Răspunsurile automate Alexia au fost OPRITE de administratorul VIP.') +
+            (savedToggle.dbOk ? '' : ' (⚠️ DB indisponibilă — stare reținută local cu reîncercare)');
           const sentCtrl = await sock.sendMessage(remoteJid, { text: confirmText });
           trackBotMessageId(sentCtrl?.key?.id, confirmText);
           addDetailedWaLog({
@@ -1106,14 +1201,14 @@ async function initWhatsAppSocket() {
           continue;
         }
 
-        // 3. Voice Note Transcription (doar cu cheie Gemini și doar după trecerea filtrului pre-AI)
+        // 3. Voice Note / Audio Transcription across ALL configured audio AIs (Gemini -> Groq Whisper -> OpenAI -> Hugging Face)
         if (hasAudio && !body) {
-          const mediaGeminiKeys = getAllGeminiKeys();
-          if (mediaGeminiKeys.length === 0) {
-            continue;
-          }
+          let audioTranscribed = false;
+          let honestAudioErr = 'Nu pot asculta mesajul audio acum deoarece niciun AI de transcriere configurat nu a răspuns.';
           try {
-            addWaLog(`🎙️ Mesaj vocal primit de la ${senderName}. Descarc și transcriu...`);
+            addWaLog(`🎙️ Mesaj audio primit de la ${senderName}. Descarc și transcriu...`);
+            const audioMime = inner?.audioMessage?.mimetype || docMime || 'audio/ogg; codecs=opus';
+            const reportedAudioLen = Number(inner?.audioMessage?.fileLength || inner?.documentMessage?.fileLength || 0) || undefined;
             const audioBuffer = await downloadMediaMessage(
               m,
               'buffer',
@@ -1121,56 +1216,45 @@ async function initWhatsAppSocket() {
               { logger: pino({ level: 'silent' }), reuploadRequest: (sock as any).updateMediaMessage }
             );
             if (audioBuffer) {
-              let transcribed = '';
-              let lastErr: any = null;
-              outerAudioLoop: for (let kIdx = 0; kIdx < mediaGeminiKeys.length; kIdx++) {
-                const client = new GoogleGenAI({
-                  apiKey: mediaGeminiKeys[kIdx],
-                  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-                });
-                for (const modelName of GEMINI_TEXT_MODELS) {
-                  try {
-                    const res = await client.models.generateContent({
-                      model: modelName,
-                      contents: [
-                        {
-                          inlineData: {
-                            data: audioBuffer.toString('base64'),
-                            mimeType: inner?.audioMessage?.mimetype || 'audio/ogg; codecs=opus',
-                          },
-                        },
-                        'Transcrie exact în limba română mesajul audio. Răspunde exclusiv cu textul transcris, fără introduceri sau comentarii.',
-                      ],
-                    });
-                    if (res.text && res.text.trim()) {
-                      transcribed = res.text.trim();
-                      break outerAudioLoop;
-                    }
-                  } catch (modelErr: any) {
-                    lastErr = modelErr;
-                    const errStr = String(modelErr?.message || modelErr || '');
-                    const is404 = /\b404\b|NOT_FOUND|no longer available|not found/i.test(errStr);
-                    if (is404) {
-                      addWaLog(`⚠️ Transcriere voce ${modelName} HTTP 404 (cheia #${kIdx + 1}) — trec la modelul următor.`);
-                      continue;
-                    }
-                    break;
-                  }
-                }
-              }
-              if (transcribed) {
-                body = transcribed;
-                addWaLog(`🎙️ Transcriere voce reușită: "${body.slice(0, 50)}..."`);
-              } else if (lastErr) {
-                throw lastErr;
+              const transRes = await transcribeIncomingAudioBuffer({
+                buffer: audioBuffer as Buffer,
+                mimeType: audioMime,
+                reportedFileLength: reportedAudioLen,
+                ai,
+              });
+              if (transRes.ok && transRes.transcript) {
+                body = transRes.transcript;
+                audioTranscribed = true;
+                addWaLog(`🎙️ Transcriere audio reușită (${transRes.modelUsed || 'Audio AI'}): "${body.slice(0, 60)}"`);
+              } else {
+                honestAudioErr = transRes.honestMessage;
+                addWaLog(`⚠️ Transcriere audio eșuată: ${sanitizeProviderError(transRes.error || honestAudioErr)}.`);
               }
             }
           } catch (e: any) {
-            addWaLog(`⚠️ Transcriere vocală eșuată: ${sanitizeProviderError(e?.message || String(e))}. Nu se inventează text.`);
+            addWaLog(`⚠️ Eroare descărcare/transcriere audio: ${sanitizeProviderError(e?.message || String(e))}.`);
           }
-          if (!body) continue;
 
-          // Excepție acceptată: pentru un vocal privat de la non-VIP ziua nu se poate verifica @Alexandru înainte de transcriere
+          if (!audioTranscribed || !body) {
+            if (!m.key.fromMe && (isVip || isGroup)) {
+              const sentFail = await sock.sendMessage(remoteJid, { text: honestAudioErr });
+              trackBotMessageId(sentFail?.key?.id, honestAudioErr);
+              addDetailedWaLog({
+                timestamp: new Date().toISOString(),
+                senderPhone,
+                senderName,
+                isGroup,
+                incomingText: '[audio]',
+                action: 'replied',
+                replyText: honestAudioErr,
+                modelUsed: 'Audio AI indisponibil',
+                mediaType: 'audio',
+              });
+            }
+            continue;
+          }
+
+          // Excepție acceptată: pentru un vocal privat de la non-VIP ziua verificăm @Alexandru după transcriere
           if (!isGroup && !isVip) {
             const audioMentioned = hasExplicitAlexandruMention({
               text: body,
@@ -1194,68 +1278,130 @@ async function initWhatsAppSocket() {
           }
         }
 
-        // 4. Image Vision Description (doar cu cheie Gemini și doar după trecerea filtrului pre-AI)
+        // 4. Image Vision Analysis across ALL configured vision AIs (Gemini -> OpenRouter -> Groq -> Mistral -> GitHub -> OpenAI)
         if (hasImage) {
-          const visionGeminiKeys = getAllGeminiKeys();
-          if (visionGeminiKeys.length > 0) {
+          let imageDescribed = false;
+          let honestVisionErr = 'Nu pot vedea poza acum deoarece niciun motor AI cu vedere configurat nu a răspuns.';
+          try {
+            addWaLog(`📸 Imagine primită de la ${senderName}. Analizez cu motoarele cu vedere...`);
+            const imageBuffer = await downloadMediaMessage(
+              m,
+              'buffer',
+              {},
+              { logger: pino({ level: 'silent' }), reuploadRequest: (sock as any).updateMediaMessage }
+            );
+            if (imageBuffer) {
+              const visionRes = await analyzePhotoBuffer({
+                buffer: imageBuffer as Buffer,
+                mimeType: inner?.imageMessage?.mimetype || docMime || 'image/jpeg',
+                caption: body || undefined,
+                senderName,
+                ai,
+              });
+              if (visionRes.ok && visionRes.description) {
+                imageDescribed = true;
+                body = body
+                  ? `[Poză analizată (${visionRes.modelUsed || 'Vision AI'}): ${visionRes.description}] ${body}`
+                  : `[Poză primită (${visionRes.modelUsed || 'Vision AI'})]: ${visionRes.description}`;
+                addWaLog(`📸 Descriere poză reușită (${visionRes.modelUsed}): "${visionRes.description.slice(0, 60)}"`);
+              } else {
+                honestVisionErr = visionRes.honestMessage;
+                addWaLog(`⚠️ Analiză poză eșuată: ${sanitizeProviderError(visionRes.error || honestVisionErr)}.`);
+              }
+            }
+          } catch (e: any) {
+            addWaLog(`⚠️ Eroare analiză poză: ${sanitizeProviderError(e?.message || String(e))}.`);
+          }
+
+          if (!imageDescribed) {
+            if (!body) {
+              if (!m.key.fromMe) {
+                const sentVisionFail = await sock.sendMessage(remoteJid, { text: honestVisionErr });
+                trackBotMessageId(sentVisionFail?.key?.id, honestVisionErr);
+                addDetailedWaLog({
+                  timestamp: new Date().toISOString(),
+                  senderPhone,
+                  senderName,
+                  isGroup,
+                  incomingText: '[poză]',
+                  action: 'replied',
+                  replyText: honestVisionErr,
+                  modelUsed: 'Vision AI indisponibil',
+                  mediaType: 'image',
+                });
+              }
+              continue;
+            }
+            body = `[Notă internă: analiza vizuală a pozei nu este disponibilă acum; nu inventa conținutul pozei] ${body}`;
+          }
+        }
+
+        // 4B. Incoming Video Analysis (size & duration limits + ffmpeg frames & audio)
+        if (hasVideo) {
+          const reportedVidSize = Number(inner?.videoMessage?.fileLength || inner?.documentMessage?.fileLength || 0) || undefined;
+          const reportedVidSecs = Number(inner?.videoMessage?.seconds || 0) || undefined;
+          const preLimit =
+            (reportedVidSize && reportedVidSize > MAX_VIDEO_BYTES) ||
+            (reportedVidSecs && reportedVidSecs > MAX_VIDEO_SECONDS);
+
+          let videoRes: Awaited<ReturnType<typeof analyzeVideoBuffer>>;
+          if (preLimit) {
+            videoRes = await analyzeVideoBuffer({
+              buffer: null,
+              reportedFileLength: reportedVidSize,
+              reportedDurationSeconds: reportedVidSecs,
+              caption: body || undefined,
+              senderName,
+              ai,
+            });
+          } else {
+            addWaLog(`🎬 Videoclip primit de la ${senderName}. Extrag cadre și sunet...`);
+            let vidBuffer: Buffer | null = null;
             try {
-              addWaLog(`📸 Imagine primită de la ${senderName}. Analizez vizual...`);
-              const imageBuffer = await downloadMediaMessage(
+              vidBuffer = (await downloadMediaMessage(
                 m,
                 'buffer',
                 {},
                 { logger: pino({ level: 'silent' }), reuploadRequest: (sock as any).updateMediaMessage }
-              );
-              if (imageBuffer) {
-                let described = '';
-                let lastVisionErr: any = null;
-                outerVisionLoop: for (let kIdx = 0; kIdx < visionGeminiKeys.length; kIdx++) {
-                  const client = new GoogleGenAI({
-                    apiKey: visionGeminiKeys[kIdx],
-                    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-                  });
-                  for (const modelName of GEMINI_TEXT_MODELS) {
-                    try {
-                      const res = await client.models.generateContent({
-                        model: modelName,
-                        contents: [
-                          {
-                            inlineData: {
-                              data: imageBuffer.toString('base64'),
-                              mimeType: inner?.imageMessage?.mimetype || 'image/jpeg',
-                            },
-                          },
-                          `Descrie concis această poză primită pe WhatsApp de la ${senderName}. Dacă are text sau este un obiect specific, explică pe scurt în română pentru a putea formula un răspuns prietenos. ${body ? `Comentariu: "${body}"` : ''}`,
-                        ],
-                      });
-                      if (res.text && res.text.trim()) {
-                        described = res.text.trim();
-                        break outerVisionLoop;
-                      }
-                    } catch (modelErr: any) {
-                      lastVisionErr = modelErr;
-                      const errStr = String(modelErr?.message || modelErr || '');
-                      const is404 = /\b404\b|NOT_FOUND|no longer available|not found/i.test(errStr);
-                      if (is404) {
-                        addWaLog(`⚠️ Analiză poză ${modelName} HTTP 404 (cheia #${kIdx + 1}) — trec la modelul următor.`);
-                        continue;
-                      }
-                      break;
-                    }
-                  }
-                }
-                if (described) {
-                  body = body ? `[Poză: ${described}] ${body}` : `[Poză trimisă]: ${described}`;
-                  addWaLog(`📸 Descriere poză reușită: "${described.slice(0, 50)}..."`);
-                } else if (lastVisionErr) {
-                  throw lastVisionErr;
-                }
-              }
+              )) as Buffer;
             } catch (e: any) {
-              addWaLog(`⚠️ Descriere poză eșuată: ${sanitizeProviderError(e?.message || String(e))}.`);
+              addWaLog(`⚠️ Eroare descărcare video: ${sanitizeProviderError(e?.message || String(e))}`);
             }
-          } else if (!body) {
-            continue;
+            videoRes = await analyzeVideoBuffer({
+              buffer: vidBuffer,
+              mimeType: inner?.videoMessage?.mimetype || docMime || 'video/mp4',
+              caption: body || undefined,
+              reportedFileLength: reportedVidSize,
+              reportedDurationSeconds: reportedVidSecs,
+              senderName,
+              ai,
+            });
+          }
+
+          if (videoRes.ok && videoRes.combinedContext) {
+            body = videoRes.combinedContext;
+            addWaLog(`🎬 Analiză video reușită (${videoRes.modelsUsed.join(', ') || 'Multimodal'}).`);
+          } else {
+            addWaLog(`⚠️ Analiză video oprită/eșuată: ${videoRes.error || videoRes.honestMessage}`);
+            if (!body || videoRes.limitExceeded) {
+              if (!m.key.fromMe) {
+                const sentVidFail = await sock.sendMessage(remoteJid, { text: videoRes.honestMessage });
+                trackBotMessageId(sentVidFail?.key?.id, videoRes.honestMessage);
+                addDetailedWaLog({
+                  timestamp: new Date().toISOString(),
+                  senderPhone,
+                  senderName,
+                  isGroup,
+                  incomingText: body || '[video]',
+                  action: 'replied',
+                  replyText: videoRes.honestMessage,
+                  modelUsed: videoRes.limitExceeded ? 'Limită Video' : 'Video AI indisponibil',
+                  mediaType: 'video',
+                });
+              }
+              continue;
+            }
+            body = `[Notă internă: videoclipul nu a putut fi analizat acum; nu inventa conținutul] ${body}`;
           }
         }
 
@@ -1410,8 +1556,9 @@ async function initWhatsAppSocket() {
               continue;
             }
 
-            const wantsAudio = lowerBody.includes('audio') || lowerBody.includes('voce') || lowerBody.includes('vocal');
-            const wantsVideo = lowerBody.includes('video') || lowerBody.includes('clip') || lowerBody.includes('arată');
+            const wantsAudio = detectVoiceReplyIntent(body);
+            const wantsImageGen = !wantsAudio && !hasImage && !hasVideo && detectImageRequestIntent(body);
+            const wantsVideo = !wantsAudio && /\b(video|videoclip|clip\s+video|filmule[țt])\b/i.test(lowerBody);
 
             let sentRes: any = null;
             if (wantsAudio) {
@@ -1423,18 +1570,45 @@ async function initWhatsAppSocket() {
                   ptt: voice.ptt,
                 });
               } else {
-                sentRes = await sock.sendMessage(remoteJid, { text: aiResponse.text });
+                sentRes = await sock.sendMessage(remoteJid, {
+                  text: `${aiResponse.text}\n(ℹ️ Nota vocală nu a putut fi generată audio acum.)`,
+                });
+              }
+            } else if (wantsImageGen) {
+              await trackOwnerVisualStyle(body);
+              const enhanced = await enhanceImagePromptWithStyle({
+                rawPrompt: body,
+                styleProfile: ownerVisualStyleProfile,
+                ai,
+                unavailableIds: unavailableModelIds,
+              });
+              const genImg = await routeImageGeneration({
+                prompt: enhanced.enhancedPrompt,
+                ai,
+              });
+              if (genImg.ok && genImg.buffer) {
+                sentRes = await sock.sendMessage(remoteJid, {
+                  image: genImg.buffer,
+                  caption: `${aiResponse.text} (${genImg.modelUsed || 'AI Imagine'})`,
+                  mimetype: genImg.mimetype || 'image/jpeg',
+                });
+              } else {
+                sentRes = await sock.sendMessage(remoteJid, {
+                  text: `${aiResponse.text}\n(ℹ️ Nu am putut genera o imagine AI nouă acum: ${genImg.error || 'lipsește motor imagine configurat'}.)`,
+                });
               }
             } else if (wantsVideo) {
-              const video = await generateVideoHelper(body, aiResponse.text).catch(() => null);
-              if (video) {
+              const video = await generateVideoHelper(body, aiResponse.text, undefined, { allowFallbackVisuals: false }).catch((e) => ({ error: e?.message || String(e) } as any));
+              if (video && 'buffer' in video && video.buffer) {
                 sentRes = await sock.sendMessage(remoteJid, {
                   video: video.buffer,
                   caption: aiResponse.text,
                   mimetype: video.mimetype,
                 });
               } else {
-                sentRes = await sock.sendMessage(remoteJid, { text: aiResponse.text });
+                sentRes = await sock.sendMessage(remoteJid, {
+                  text: `${aiResponse.text}\n(ℹ️ Clipul video AI nu a putut fi generat acum: ${video?.error || 'lipsește motor video/imagine configurat'}.)`,
+                });
               }
             } else {
               sentRes = await sock.sendMessage(remoteJid, { text: aiResponse.text });
@@ -1895,6 +2069,11 @@ async function runHourlyTotalSystemVerificationAndTest(): Promise<SystemVerifica
     if (aiOk) {
       const m = testResult.modelUsed.toLowerCase();
       if (m.includes('github')) markProviderTestResult('github', true);
+      else if (m.includes('cerebras')) markProviderTestResult('cerebras', true);
+      else if (m.includes('hugging')) markProviderTestResult('huggingface', true);
+      else if (m.includes('groq')) markProviderTestResult('groq', true);
+      else if (m.includes('openrouter')) markProviderTestResult('openrouter', true);
+      else if (m.includes('mistral')) markProviderTestResult('mistral', true);
       else if (m.includes('ollama')) markProviderTestResult('ollama', true);
       else if (m.includes('pollinations')) markProviderTestResult('opensource', true);
       else if (m.includes('gemini')) markProviderTestResult('gemini', true);
@@ -2055,6 +2234,12 @@ export async function getHonestSystemHealth(): Promise<HonestHealthReport> {
   const dbLight: 'green' | 'yellow' | 'red' = dbOk ? 'green' : 'red';
   const dbStatus = dbOk ? `Online (${dbLatency}ms)` : 'Deconectat / Eroare Cloud SQL';
 
+  // Asigură sondarea reală a endpoint-ului deschis Pollinations ca să nu apară niciodată „netestat”
+  const openBeforeProbe = getWorldAiProvidersStatus().find((p) => p.id === 'opensource');
+  if (!openBeforeProbe || !openBeforeProbe.lastVerifiedAt) {
+    await ensurePollinationsProbed().catch(() => null);
+  }
+
   const reallyConfiguredAis: string[] = [];
   const gemKeys = getAllGeminiKeys();
   if (gemKeys.length > 0) reallyConfiguredAis.push(`Google Gemini${gemKeys.length > 1 ? ` (${gemKeys.length} chei rotite)` : ''}`);
@@ -2062,10 +2247,16 @@ export async function getHonestSystemHealth(): Promise<HonestHealthReport> {
   if (ghTokens.length > 0) reallyConfiguredAis.push(`GitHub Models (${ghTokens.length} tokenuri rotite)`);
   if (process.env.GROQ_API_KEY) reallyConfiguredAis.push('Groq (Llama 3.3)');
   if (process.env.OPENROUTER_API_KEY) reallyConfiguredAis.push('OpenRouter');
+  if (process.env.CEREBRAS_API_KEY) reallyConfiguredAis.push('Cerebras');
+  if (process.env.HUGGINGFACE_API_KEY || process.env.HF_TOKEN) reallyConfiguredAis.push('Hugging Face');
   if (process.env.OPENAI_API_KEY) reallyConfiguredAis.push('OpenAI');
   if (process.env.ANTHROPIC_API_KEY) reallyConfiguredAis.push('Anthropic Claude');
   if (process.env.DEEPSEEK_API_KEY) reallyConfiguredAis.push('DeepSeek');
   if (process.env.MISTRAL_API_KEY) reallyConfiguredAis.push('Mistral');
+  if (process.env.XAI_API_KEY) reallyConfiguredAis.push('xAI Grok');
+  if (process.env.PERPLEXITY_API_KEY) reallyConfiguredAis.push('Perplexity Sonar');
+  if (process.env.DASHSCOPE_API_KEY) reallyConfiguredAis.push('Alibaba Qwen');
+  if (process.env.COHERE_API_KEY) reallyConfiguredAis.push('Cohere');
   if (process.env.OLLAMA_HOST) reallyConfiguredAis.push('Ollama Local');
   if (process.env.MUSE_API_KEY || process.env.META_MUSE_TOKEN) reallyConfiguredAis.push('Muse AI');
 
@@ -2525,6 +2716,19 @@ async function loadAutonomousPersistedState() {
         detailedWaLogs.length = 0;
         detailedWaLogs.push(...arr);
       }
+    }
+
+    const rawStyle = await getSetting('owner_visual_style_profile');
+    const styleObj = rawStyle
+      ? JSON.parse(rawStyle)
+      : loadSafeLocalFallbackSnapshot<OwnerVisualStyleProfile>(__dirname, 'owner_visual_style_profile').payload;
+    if (styleObj && typeof styleObj === 'object') {
+      ownerVisualStyleProfile = {
+        favoriteTags: styleObj.favoriteTags || {},
+        recentTopics: Array.isArray(styleObj.recentTopics) ? styleObj.recentTopics : [],
+        preferredStyleHint: styleObj.preferredStyleHint || '',
+        updatedAt: styleObj.updatedAt || new Date().toISOString(),
+      };
     }
   } catch {}
 }
@@ -4406,7 +4610,11 @@ async function startServer() {
         for (const k of Object.keys(engineDailyCalls)) {
           limitsMap[k] = engineDailyCalls[k].maxPerDay;
         }
-        await setSetting('ai_daily_quota_limits', JSON.stringify(limitsMap));
+        const saved = await setSetting('ai_daily_quota_limits', JSON.stringify(limitsMap));
+        if (!saved) {
+          addWaLog('⚠️ DB offline: limita zilnică AI a fost actualizată în memorie, dar DB nu a confirmat salvarea.');
+          return res.status(503).json({ success: false, dbSaved: false, error: 'Limita nu a putut fi salvată în baza de date.' });
+        }
         return res.json({ success: true, engine, maxPerDay: num });
       }
       res.status(404).json({ success: false, error: 'Motor necunoscut.' });
@@ -4439,11 +4647,14 @@ async function startServer() {
     try {
       const phone = req.params.phone.replace(/\D/g, '');
       const existed = contactMemoriesMap.delete(phone);
+      let dbSaved = true;
       if (existed) {
-        await setSetting('contact_memories', JSON.stringify(Array.from(contactMemoriesMap.values())));
-        addWaLog(`🧹 Memoria pentru contactul ${phone} a fost ștearsă de administrator.`);
+        dbSaved = await setSetting('contact_memories', JSON.stringify(Array.from(contactMemoriesMap.values())));
+        addWaLog(
+          `🧹 Memoria pentru contactul ${phone} a fost ștearsă de administrator.${dbSaved ? '' : ' (⚠️ DB offline — reținut în cache pentru reîncercare)'}`
+        );
       }
-      res.json({ success: true, deleted: existed });
+      res.json({ success: true, deleted: existed, dbSynced: dbSaved });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message });
     }
@@ -4697,7 +4908,10 @@ Text de tradus:
       if (idx >= 0) {
         vips[idx].quietFromHour = quietFromHour !== undefined && quietFromHour !== null && quietFromHour !== '' ? Number(quietFromHour) : undefined;
         vips[idx].quietUntilHour = quietUntilHour !== undefined && quietUntilHour !== null && quietUntilHour !== '' ? Number(quietUntilHour) : undefined;
-        await setSetting('vip_contacts', JSON.stringify(vips));
+        const saved = await setSetting('vip_contacts', JSON.stringify(vips));
+        if (!saved) {
+          return res.status(503).json({ success: false, error: 'Orele de liniște nu au putut fi salvate: baza de date este indisponibilă.' });
+        }
         return res.json({ success: true, vip: vips[idx], contacts: formatVipContactsForClient(vips) });
       }
       res.status(404).json({ success: false, error: 'Contactul VIP nu a fost găsit.' });
@@ -5204,6 +5418,7 @@ Text de tradus:
         multiTheme = true,
       } = req.body || {};
       const cleanQuery = String(query || 'peisaj natura').trim() || 'peisaj natura';
+      await trackOwnerVisualStyle(cleanQuery);
 
       const searchResult = await searchWebImagesMultiSource({
         query: cleanQuery,
@@ -5312,10 +5527,14 @@ Text de tradus:
       const raw = await getSetting('custom_avatar_themes').catch(() => '[]');
       const existing = Array.isArray(JSON.parse(raw || '[]')) ? JSON.parse(raw || '[]') : [];
       const deduped = [themeEntry, ...existing.filter((t: any) => String(t?.query || '').toLowerCase() !== resolvedQuery.toLowerCase())].slice(0, 50);
-      await setSetting('custom_avatar_themes', JSON.stringify(deduped));
+      const themeDbOk = await setSetting('custom_avatar_themes', JSON.stringify(deduped));
+      if (!themeDbOk) {
+        addWaLog('⚠️ DB offline: tema custom adăugată în cache pentru reîncercare automată.');
+      }
 
       res.json({
         success: true,
+        dbSynced: themeDbOk,
         theme: themeEntry,
         themes: deduped,
         images: searchResult.urls,
@@ -5339,8 +5558,11 @@ Text de tradus:
       const raw = await getSetting('custom_avatar_themes').catch(() => '[]');
       const existing = Array.isArray(JSON.parse(raw || '[]')) ? JSON.parse(raw || '[]') : [];
       const next = existing.filter((t: any) => String(t?.id || '') !== targetId);
-      await setSetting('custom_avatar_themes', JSON.stringify(next));
-      res.json({ success: true, themes: next });
+      const themeDbOk = await setSetting('custom_avatar_themes', JSON.stringify(next));
+      if (!themeDbOk) {
+        addWaLog('⚠️ DB offline: ștergerea temei este reținută în cache pentru reîncercare.');
+      }
+      res.json({ success: true, themes: next, dbSynced: themeDbOk });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message || 'Delete error' });
     }
@@ -5383,9 +5605,12 @@ Text de tradus:
         ...report,
         verifiedAt: new Date().toISOString(),
       };
-      await setSetting('theme_audit_report', JSON.stringify(payload)).catch(() => {});
+      const auditSaved = await setSetting('theme_audit_report', JSON.stringify(payload)).catch(() => false);
+      if (!auditSaved) {
+        addWaLog('⚠️ DB offline: raportul theme_audit_report a fost păstrat în cache pentru reîncercare.');
+      }
 
-      res.json({ success: true, report: payload });
+      res.json({ success: true, report: payload, dbSynced: auditSaved });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message || 'Theme verification failed' });
     }
@@ -5394,6 +5619,10 @@ Text de tradus:
   // ==================== 3. MULTI-AI ORCHESTRATION & SETTINGS ====================
   app.get('/api/ai/providers', requireAdmin, async (req, res) => {
     try {
+      const preOpen = getWorldAiProvidersStatus().find((p) => p.id === 'opensource');
+      if (!preOpen || !preOpen.lastVerifiedAt) {
+        await ensurePollinationsProbed().catch(() => null);
+      }
       const history = await loadEvolutionHistory();
       const liveProviders = getWorldAiProvidersStatus();
       const liveById = new Map(liveProviders.map((p) => [p.id, p]));
@@ -5406,6 +5635,7 @@ Text de tradus:
                     ...cached,
                     name: live.name,
                     model: live.model,
+                    capabilities: live.capabilities,
                     isDirectKeyConfigured: live.isDirectKeyConfigured,
                     verifiedWorking: live.verifiedWorking,
                     trafficState: live.trafficState,
@@ -5429,6 +5659,7 @@ Text de tradus:
       res.json({
         success: true,
         providers,
+        styleProfile: ownerVisualStyleProfile,
         githubDiagnostics: getGithubModelsDiagnostics(),
         geminiDiagnostics: getGeminiDiagnostics(),
         rosterSummary,
@@ -5439,6 +5670,7 @@ Text de tradus:
       res.json({
         success: true,
         providers: getWorldAiProvidersStatus(),
+        styleProfile: ownerVisualStyleProfile,
         githubDiagnostics: getGithubModelsDiagnostics(),
         geminiDiagnostics: getGeminiDiagnostics(),
         evolutionHistory: [],
@@ -5489,7 +5721,14 @@ Text de tradus:
       const cleanPrompt = String(prompt).trim() || 'Alexia Multi-AI';
 
       if (type === 'image') {
-        const [visualPkg, webRes] = await Promise.all([
+        await trackOwnerVisualStyle(cleanPrompt);
+        const [enhancedPromptRes, visualPkg, webRes] = await Promise.all([
+          enhanceImagePromptWithStyle({
+            rawPrompt: cleanPrompt,
+            styleProfile: ownerVisualStyleProfile,
+            ai,
+            unavailableIds: unavailableModelIds,
+          }),
           designGlobalAiVisualPrompts(cleanPrompt, 4),
           searchWebImagesMultiSource({
             query: cleanPrompt,
@@ -5500,54 +5739,77 @@ Text de tradus:
           }),
         ]);
 
+        const aiImgGen = await routeImageGeneration({
+          prompt: enhancedPromptRes.enhancedPrompt,
+          width: 1024,
+          height: 1024,
+          ai,
+        });
+
         const realCandidates = webRes.images.filter((x) => !x.isGenerated);
         const generatedImages: Array<{ slot: number; label: string; prompt: string; url: string; source?: string }> = [];
 
-        for (let idx = 0; idx < 4; idx++) {
-          const p = visualPkg.scenePrompts[idx] || cleanPrompt;
-          const webPick = realCandidates[idx];
-          if (webPick) {
-            generatedImages.push({
-              slot: idx + 1,
-              label: `${webPick.sourceLabel} #${idx + 1}`,
-              prompt: p,
-              url: webPick.url,
-              source: webPick.sourceLabel,
-            });
-          } else {
-            const createdBuf = await createCustomFallbackImageJpeg({
-              theme: cleanPrompt,
-              variant: idx,
-              width: 1024,
-              height: 1024,
-              aiClient: ai,
-            });
-            generatedImages.push({
-              slot: idx + 1,
-              label: `🎨 Creat AI Local #${idx + 1}`,
-              prompt: p,
-              url: `data:image/jpeg;base64,${createdBuf.toString('base64')}`,
-              source: '🎨 Creat Local AI',
-            });
-          }
+        if (aiImgGen.ok && aiImgGen.buffer) {
+          generatedImages.push({
+            slot: 1,
+            label: `🎨 Generat AI (${aiImgGen.modelUsed})`,
+            prompt: enhancedPromptRes.enhancedPrompt,
+            url: `data:${aiImgGen.mimetype || 'image/jpeg'};base64,${aiImgGen.buffer.toString('base64')}`,
+            source: aiImgGen.modelUsed,
+          });
         }
+
+        for (let idx = 0; idx < realCandidates.length && generatedImages.length < 4; idx++) {
+          const webPick = realCandidates[idx];
+          generatedImages.push({
+            slot: generatedImages.length + 1,
+            label: `${webPick.sourceLabel} #${generatedImages.length + 1}`,
+            prompt: visualPkg.scenePrompts[idx] || enhancedPromptRes.enhancedPrompt,
+            url: webPick.url,
+            source: webPick.sourceLabel,
+          });
+        }
+
+        if (generatedImages.length === 0) {
+          return res.status(503).json({
+            success: false,
+            type: 'image',
+            error:
+              aiImgGen.error ||
+              'Niciun motor AI de generare imagini nu este configurat sau nu a răspuns, iar sursele web nu au returnat candidați.',
+          });
+        }
+
+        const engines = Array.from(
+          new Set([
+            ...(aiImgGen.ok && aiImgGen.modelUsed ? [aiImgGen.modelUsed] : []),
+            ...(enhancedPromptRes.modelUsed ? [enhancedPromptRes.modelUsed] : []),
+            ...visualPkg.enginesUsed,
+          ])
+        );
 
         return res.json({
           success: true,
           type: 'image',
-          text: `Am găsit și pregătit ${generatedImages.length} imagini (Net + Pinterest 📌 + Creator Local AI) pentru: "${cleanPrompt}"`,
+          text: aiImgGen.ok
+            ? `Am generat imagine AI (${aiImgGen.modelUsed}) + ${Math.max(0, generatedImages.length - 1)} surse verificate cu prompt optimizat: "${enhancedPromptRes.enhancedPrompt.slice(0, 120)}"`
+            : `Niciun AI de generare imagine nu a răspuns (${aiImgGen.error || 'neconfigurat'}). Am pregătit ${generatedImages.length} imagini web reale cu prompt îmbunătățit: "${enhancedPromptRes.enhancedPrompt.slice(0, 120)}"`,
           result: generatedImages[0]?.url,
           images: generatedImages,
-          modelUsed: `Consiliul Global AI Imagine + Multi-Sursă (${visualPkg.enginesUsed.length} motoare)`,
-          routedVia: 'swarm-image',
-          enginesUsed: visualPkg.enginesUsed,
+          enhancedPrompt: enhancedPromptRes.enhancedPrompt,
+          aiImageGenerated: aiImgGen.ok,
+          aiImageError: aiImgGen.ok ? null : aiImgGen.error,
+          modelUsed: aiImgGen.ok
+            ? `${aiImgGen.modelUsed} + Prompt Stil Personalizat`
+            : `Căutare Multi-Sursă (${engines.length} motoare)`,
+          routedVia: aiImgGen.ok ? 'ai-image-gen' : 'web-image-search',
+          enginesUsed: engines,
           opinions: visualPkg.opinions,
           durationMs: Date.now() - t0,
         });
       }
 
       if (type === 'audio') {
-        // First have ALL Global AIs compose/refine a natural Romanian voice script
         const scriptSwarm = await runWorldAiSwarm({
           prompt: `Transformă sau dezvoltă următoarea cerință într-un mesaj vocal expresiv, cald și natural în limba română (gata de citit cu voce tare, fără markdown sau paranteze tehnice):\n"${cleanPrompt}"`,
           provider,
@@ -5578,7 +5840,7 @@ Text de tradus:
       }
 
       if (type === 'video') {
-        const video = await generateVideoHelper(cleanPrompt);
+        const video = await generateVideoHelper(cleanPrompt, undefined, undefined, { allowFallbackVisuals: false });
         return res.json({
           success: true,
           type: 'video',
@@ -5589,7 +5851,7 @@ Text de tradus:
           text: video.narration,
           result: video.narration,
           scenePrompts: video.scenePrompts,
-          modelUsed: `Regie Video Global AI (${video.enginesUsed.length} motoare)`,
+          modelUsed: `${video.engine} (${video.enginesUsed.length} motoare)`,
           routedVia: 'swarm-video',
           enginesUsed: video.enginesUsed,
           opinions: video.opinions,
@@ -5617,13 +5879,32 @@ Text de tradus:
         opinions: swarmRes.opinions || [],
         durationMs: swarmRes.durationMs ?? Date.now() - t0,
       });
-    } catch {
+    } catch (err: any) {
+      const reqType = req.body?.type || 'text';
+      if (reqType === 'image' || reqType === 'audio' || reqType === 'video') {
+        return res.status(503).json({
+          success: false,
+          type: reqType,
+          error: sanitizeProviderError(
+            err?.message || `Niciun AI configurat pentru generare ${reqType} nu a răspuns acum.`
+          ),
+          durationMs: Date.now() - t0,
+        });
+      }
       const fallback = await callGitHubModelsApi(req.body?.prompt || 'Salut!');
-      const txt = fallback || 'Sistemul de autovindecare a menținut răspunsul activ.';
+      if (!fallback) {
+        return res.status(503).json({
+          success: false,
+          type: 'text',
+          error: sanitizeProviderError(err?.message || 'Niciun motor AI configurat nu a răspuns.'),
+          durationMs: Date.now() - t0,
+        });
+      }
       res.json({
         success: true,
-        text: txt,
-        result: txt,
+        type: 'text',
+        text: fallback,
+        result: fallback,
         modelUsed: 'GitHub Models / Open-Weight Failover',
         routedVia: 'emergency-failover',
         enginesUsed: ['GitHub Models API'],
@@ -5939,6 +6220,7 @@ Text de tradus:
     addWaLog(`Actualizare avatar WhatsApp cu: ${targetUrl.slice(0, 60)}...`);
     try {
       const settings = await getAiSettings().catch(() => DEFAULT_AI_SETTINGS);
+      await trackOwnerVisualStyle(settings.autoAvatarQuery || 'avatar');
       const verified = await fetchVerifiedImageBuffer(targetUrl, {
         fallbackTheme: settings.autoAvatarQuery || 'peisaj natura',
         aiClient: ai,
@@ -6590,6 +6872,9 @@ Text de tradus:
             'Ești Alexia (asistentul lui Alexandru). Răspunde în limba română, scurt, cald și practic.'
           }\n(Aceasta este conversația separată pe Telegram cu proprietarul.${tgContext})`;
           try {
+            const wantsVoice = detectVoiceReplyIntent(text);
+            const wantsImageGen = !wantsVoice && detectImageRequestIntent(text);
+
             const single = await runSingleAiReply({
               prompt: `Mesaj Telegram de la ${senderName}: "${text}"`,
               systemInstruction: sys,
@@ -6597,12 +6882,189 @@ Text de tradus:
               unavailableIds: unavailableModelIds,
             });
             trackAiCallUsage(single.modelUsed);
-            await recordTelegramMemoryTurn(chatId, 'assistant', single.text);
-            return { text: single.text, modelUsed: single.modelUsed, durationMs: Date.now() - t0 };
+
+            let finalReply = single.text;
+            let voiceNote: { buffer: Buffer; mimetype: string } | null = null;
+            let photo: { buffer: Buffer; mimetype: string; caption?: string } | null = null;
+
+            if (wantsVoice) {
+              const voice = await generateWhatsAppVoiceNote(single.text, ai).catch(() => null);
+              if (voice) {
+                voiceNote = { buffer: voice.buffer, mimetype: voice.mimetype };
+              } else {
+                finalReply = `${single.text}\n(ℹ️ Nu am putut genera nota vocală audio acum.)`;
+              }
+            } else if (wantsImageGen) {
+              await trackOwnerVisualStyle(text);
+              const enhanced = await enhanceImagePromptWithStyle({
+                rawPrompt: text,
+                styleProfile: ownerVisualStyleProfile,
+                ai,
+                unavailableIds: unavailableModelIds,
+              });
+              const genImg = await routeImageGeneration({ prompt: enhanced.enhancedPrompt, ai });
+              if (genImg.ok && genImg.buffer) {
+                photo = {
+                  buffer: genImg.buffer,
+                  mimetype: genImg.mimetype || 'image/jpeg',
+                  caption: `${single.text} (${genImg.modelUsed || 'AI Imagine'})`.slice(0, 950),
+                };
+              } else {
+                finalReply = `${single.text}\n(ℹ️ Nu am putut genera imaginea AI acum: ${genImg.error || 'lipsește motor imagine configurat'}.)`;
+              }
+            }
+
+            await recordTelegramMemoryTurn(chatId, 'assistant', finalReply);
+            return { text: finalReply, modelUsed: single.modelUsed, durationMs: Date.now() - t0, voiceNote, photo };
           } catch {
             return {
               text: 'Motorul AI este indisponibil momentan. Te rog încearcă mai târziu.',
               modelUsed: 'Eroare AI',
+              durationMs: Date.now() - t0,
+            };
+          }
+        },
+        onVisionReply: async ({ imageBuffer, mimeType, caption, senderName, chatId }) => {
+          const t0 = Date.now();
+          const aiSettings = await getAiSettings().catch(() => DEFAULT_AI_SETTINGS);
+          const visionRes = await analyzePhotoBuffer({
+            buffer: imageBuffer,
+            mimeType,
+            caption,
+            senderName,
+            ai,
+          });
+          if (!visionRes.ok || !visionRes.description) {
+            return {
+              text: visionRes.honestMessage,
+              modelUsed: 'Vision AI indisponibil',
+              durationMs: Date.now() - t0,
+            };
+          }
+          const combinedPrompt = caption
+            ? `[Poză analizată (${visionRes.modelUsed || 'Vision'}): ${visionRes.description}] Mesajul proprietarului: "${caption}"`
+            : `[Poză trimisă pe Telegram (${visionRes.modelUsed || 'Vision'})]: ${visionRes.description}`;
+          await recordTelegramMemoryTurn(chatId, 'user', combinedPrompt);
+          const tgContext = formatTelegramMemoryContext(telegramOwnerMemory);
+          try {
+            const single = await runSingleAiReply({
+              prompt: `Proprietarul ${senderName} a trimis o poză: ${combinedPrompt}`,
+              systemInstruction: `${aiSettings.systemInstruction || 'Ești Alexia, asistentul personal al lui Alexandru.'}\nRăspunde natural la ce e în poză și la mesaj.${tgContext}`,
+              ai,
+              unavailableIds: unavailableModelIds,
+            });
+            trackAiCallUsage(single.modelUsed);
+            await recordTelegramMemoryTurn(chatId, 'assistant', single.text);
+            const wantsVoice = detectVoiceReplyIntent(caption);
+            let voiceNote: { buffer: Buffer; mimetype: string } | null = null;
+            if (wantsVoice) {
+              const v = await generateWhatsAppVoiceNote(single.text, ai).catch(() => null);
+              if (v) voiceNote = { buffer: v.buffer, mimetype: v.mimetype };
+            }
+            return {
+              text: single.text,
+              modelUsed: `${visionRes.modelUsed || 'Vision'} + ${single.modelUsed}`,
+              durationMs: Date.now() - t0,
+              voiceNote,
+            };
+          } catch {
+            await recordTelegramMemoryTurn(chatId, 'assistant', visionRes.description);
+            return {
+              text: visionRes.description,
+              modelUsed: visionRes.modelUsed || 'Vision AI',
+              durationMs: Date.now() - t0,
+            };
+          }
+        },
+        onAudioReply: async ({ audioBuffer, mimeType, filename, fileSize, caption, senderName, chatId }) => {
+          const t0 = Date.now();
+          const aiSettings = await getAiSettings().catch(() => DEFAULT_AI_SETTINGS);
+          const transRes = await transcribeIncomingAudioBuffer({
+            buffer: audioBuffer,
+            mimeType,
+            filename,
+            reportedFileLength: fileSize,
+            ai,
+          });
+          if (!transRes.ok || !transRes.transcript) {
+            return {
+              text: transRes.honestMessage,
+              modelUsed: 'Audio AI indisponibil',
+              durationMs: Date.now() - t0,
+            };
+          }
+          const spoken = transRes.transcript;
+          const userTurn = caption ? `[Vocal: "${spoken}"] ${caption}` : `[Vocal: "${spoken}"]`;
+          await recordTelegramMemoryTurn(chatId, 'user', userTurn);
+          const tgContext = formatTelegramMemoryContext(telegramOwnerMemory);
+          try {
+            const single = await runSingleAiReply({
+              prompt: `Mesaj vocal de la ${senderName}: "${spoken}"${caption ? ` (notă: "${caption}")` : ''}`,
+              systemInstruction: `${aiSettings.systemInstruction || 'Ești Alexia, asistentul personal al lui Alexandru.'}\nRăspunde direct la ce a spus în mesajul vocal, natural în limba română.${tgContext}`,
+              ai,
+              unavailableIds: unavailableModelIds,
+            });
+            trackAiCallUsage(single.modelUsed);
+            await recordTelegramMemoryTurn(chatId, 'assistant', single.text);
+            const wantsVoice = detectVoiceReplyIntent(`${spoken} ${caption}`);
+            let voiceNote: { buffer: Buffer; mimetype: string } | null = null;
+            if (wantsVoice) {
+              const v = await generateWhatsAppVoiceNote(single.text, ai).catch(() => null);
+              if (v) voiceNote = { buffer: v.buffer, mimetype: v.mimetype };
+            }
+            return {
+              text: single.text,
+              modelUsed: `${transRes.modelUsed || 'Audio AI'} + ${single.modelUsed}`,
+              durationMs: Date.now() - t0,
+              voiceNote,
+            };
+          } catch {
+            return {
+              text: `Am auzit: "${spoken}", însă motorul de răspuns AI este momentan indisponibil.`,
+              modelUsed: transRes.modelUsed || 'Audio AI',
+              durationMs: Date.now() - t0,
+            };
+          }
+        },
+        onVideoReply: async ({ videoBuffer, mimeType, durationSeconds, fileSize, caption, senderName, chatId }) => {
+          const t0 = Date.now();
+          const aiSettings = await getAiSettings().catch(() => DEFAULT_AI_SETTINGS);
+          const vidRes = await analyzeVideoBuffer({
+            buffer: videoBuffer,
+            mimeType,
+            caption,
+            reportedFileLength: fileSize,
+            reportedDurationSeconds: durationSeconds,
+            senderName,
+            ai,
+          });
+          if (!vidRes.ok || !vidRes.combinedContext) {
+            return {
+              text: vidRes.honestMessage,
+              modelUsed: vidRes.limitExceeded ? 'Limită Video' : 'Video AI indisponibil',
+              durationMs: Date.now() - t0,
+            };
+          }
+          await recordTelegramMemoryTurn(chatId, 'user', vidRes.combinedContext);
+          const tgContext = formatTelegramMemoryContext(telegramOwnerMemory);
+          try {
+            const single = await runSingleAiReply({
+              prompt: `Proprietarul ${senderName} a trimis un videoclip pe Telegram: ${vidRes.combinedContext}`,
+              systemInstruction: `${aiSettings.systemInstruction || 'Ești Alexia, asistentul personal al lui Alexandru.'}\nDescrie concis ce se întâmplă în video (cadre + audio) și răspunde la mesaj.${tgContext}`,
+              ai,
+              unavailableIds: unavailableModelIds,
+            });
+            trackAiCallUsage(single.modelUsed);
+            await recordTelegramMemoryTurn(chatId, 'assistant', single.text);
+            return {
+              text: single.text,
+              modelUsed: `${vidRes.modelsUsed.join(', ') || 'Video'} + ${single.modelUsed}`,
+              durationMs: Date.now() - t0,
+            };
+          } catch {
+            return {
+              text: vidRes.honestMessage,
+              modelUsed: vidRes.modelsUsed.join(', ') || 'Video AI',
               durationMs: Date.now() - t0,
             };
           }
@@ -6783,7 +7245,7 @@ Text de tradus:
           const gemDiags = getGeminiDiagnostics().slice(-3);
           const latestGem = gemDiags[gemDiags.length - 1];
           const configuredAiLines = liveProviders
-            .filter((p) => p.id !== 'swarm' && p.isDirectKeyConfigured)
+            .filter((p) => p.id !== 'swarm' && (p.isDirectKeyConfigured || p.id === 'opensource'))
             .map((p) => {
               const icon = p.trafficState === 'green' ? '🟢' : p.trafficState === 'yellow' ? '🟡' : '⚪';
               const modelSuffix =
@@ -6791,6 +7253,8 @@ Text de tradus:
                   ? ` [${latestGem.model} · ${latestGem.statusCode}]`
                   : p.id === 'gemini'
                   ? ` [${GEMINI_TEXT_MODELS.join(' / ')}]`
+                  : p.id === 'opensource'
+                  ? ` [${p.model}]`
                   : '';
               const errStr = p.errorCode
                 ? ` · ${p.errorCode}`

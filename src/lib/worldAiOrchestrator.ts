@@ -1,5 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 
+export type AiCapability = 'text' | 'vision' | 'audio' | 'image';
+
 export type WorldAiProviderId =
   | 'swarm'
   | 'world_council'
@@ -9,6 +11,8 @@ export type WorldAiProviderId =
   | 'openai'
   | 'deepseek'
   | 'groq'
+  | 'cerebras'
+  | 'huggingface'
   | 'mistral'
   | 'xai'
   | 'perplexity'
@@ -24,6 +28,7 @@ export interface WorldProviderDescriptor {
   organization: string;
   model: string;
   specialty: string;
+  capabilities?: AiCapability[];
   secretEnvVar: string | null;
   isDirectKeyConfigured: boolean;
   executionMode: 'direct-api' | 'gemini-primary' | 'open-gateway' | 'universal-router';
@@ -103,12 +108,17 @@ export function sanitizeProviderError(raw: string): string {
     process.env.ANTHROPIC_API_KEY,
     process.env.OPENROUTER_API_KEY,
     process.env.GROQ_API_KEY,
+    process.env.CEREBRAS_API_KEY,
+    process.env.HUGGINGFACE_API_KEY,
+    process.env.HF_TOKEN,
     process.env.DEEPSEEK_API_KEY,
     process.env.MISTRAL_API_KEY,
     process.env.XAI_API_KEY,
     process.env.PERPLEXITY_API_KEY,
     process.env.DASHSCOPE_API_KEY,
     process.env.COHERE_API_KEY,
+    process.env.MUSE_API_KEY,
+    process.env.META_MUSE_TOKEN,
     process.env.TELEGRAM_BOT_TOKEN,
   ];
   for (const s of secretKeys) {
@@ -117,7 +127,7 @@ export function sanitizeProviderError(raw: string): string {
     }
   }
   return safe.replace(
-    /(AIza[A-Za-z0-9_-]{20,}|AQ\.?[A-Za-z0-9_\.-]{12,}|ghp_[A-Za-z0-9]{15,}|gho_[A-Za-z0-9]{15,}|github_pat_[A-Za-z0-9_]{15,}|sk-[A-Za-z0-9_-]{15,}|gsk_[A-Za-z0-9]{15,})/g,
+    /(AIza[A-Za-z0-9_-]{20,}|AQ\.?[A-Za-z0-9_\.-]{12,}|ghp_[A-Za-z0-9]{15,}|gho_[A-Za-z0-9]{15,}|github_pat_[A-Za-z0-9_]{15,}|sk-[A-Za-z0-9_-]{15,}|gsk_[A-Za-z0-9]{15,}|csk-[A-Za-z0-9_-]{15,}|hf_[A-Za-z0-9]{15,})/g,
     '[SECRET_ASCUNS]'
   );
 }
@@ -174,6 +184,7 @@ export function isGeminiKeyInCooldown(key: string, nowMs: number = Date.now()): 
 
 export function resetAllProviderCooldownsForTest(): void {
   providerCooldownMap.clear();
+  providerVerificationMap.clear();
   geminiKeyCooldownMap.clear();
   geminiQuotaCooldownUntil = 0;
 }
@@ -261,6 +272,8 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
   const hasAnthropic = Boolean(process.env.ANTHROPIC_API_KEY);
   const hasDeepSeek = Boolean(process.env.DEEPSEEK_API_KEY);
   const hasGroq = Boolean(process.env.GROQ_API_KEY);
+  const hasCerebras = Boolean(process.env.CEREBRAS_API_KEY);
+  const hasHuggingFace = Boolean(process.env.HUGGINGFACE_API_KEY || process.env.HF_TOKEN);
   const hasMistral = Boolean(process.env.MISTRAL_API_KEY);
   const hasXai = Boolean(process.env.XAI_API_KEY);
   const hasPerplexity = Boolean(process.env.PERPLEXITY_API_KEY);
@@ -279,8 +292,10 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       organization: 'Multi-Agent Orchestrator',
       model: 'Parallel Multi-Specialist Consensus',
       specialty: 'Combină simultan motoarele AI configurate și sintetizează răspunsul optim',
+      capabilities: ['text', 'vision', 'audio', 'image'],
       secretEnvVar: null,
-      isDirectKeyConfigured: hasGemini || hasOpenAI || hasAnthropic || hasOpenRouter || hasGithub || hasGroq || hasOllama,
+      isDirectKeyConfigured:
+        hasGemini || hasOpenAI || hasAnthropic || hasOpenRouter || hasGithub || hasGroq || hasCerebras || hasHuggingFace || hasOllama,
       executionMode: 'gemini-primary',
       lifecycle: 'active',
     },
@@ -289,7 +304,8 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       name: `Google Gemini${geminiKeysCount > 1 ? ` (${geminiKeysCount} chei)` : ''}`,
       organization: 'Google DeepMind',
       model: 'gemini-3.5-flash-lite / gemini-3.8-flash',
-      specialty: 'Raționament multimodal rapid cu fallback 3.5 -> 3.8 și rotație între cheile Gemini multiple',
+      specialty: 'Text, vedere poze/video și transcriere audio cu rotație 3.5 -> 3.8 și chei multiple',
+      capabilities: ['text', 'vision', 'audio', 'image'],
       secretEnvVar: 'GEMINI_API_KEY',
       isDirectKeyConfigured: hasGemini,
       executionMode: hasGemini ? 'direct-api' : 'universal-router',
@@ -300,7 +316,8 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       name: `GitHub Models AI${hasGithub ? ` (${githubTokensCount} tokenuri)` : ''}`,
       organization: 'GitHub & Azure AI',
       model: 'gpt-4o / gpt-4o-mini / DeepSeek-R1 / Meta-Llama-3.3-70B-Instruct',
-      specialty: 'Catalog GitHub Models cu rotație automată a tokenurilor secret (scope models:read)',
+      specialty: 'Catalog GitHub Models text + vedere cu rotație automată a tokenurilor secret',
+      capabilities: ['text', 'vision'],
       secretEnvVar: 'GITHUB_TOKEN',
       isDirectKeyConfigured: hasGithub,
       executionMode: hasGithub ? 'direct-api' : 'universal-router',
@@ -311,11 +328,36 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       name: 'OpenRouter Gateway',
       organization: 'OpenRouter',
       model: 'openai/gpt-4o-mini / meta-llama/llama-3.3-70b-instruct',
-      specialty: 'Router multi-model cu acces direct prin OPENROUTER_API_KEY',
+      specialty: 'Router multi-model text & vedere prin OPENROUTER_API_KEY',
+      capabilities: ['text', 'vision'],
       secretEnvVar: 'OPENROUTER_API_KEY',
       isDirectKeyConfigured: hasOpenRouter,
       executionMode: hasOpenRouter ? 'open-gateway' : 'universal-router',
       lifecycle: 'active',
+    },
+    {
+      id: 'cerebras',
+      name: 'Cerebras Inference',
+      organization: 'Cerebras Systems',
+      model: 'llama-3.3-70b / llama3.1-8b',
+      specialty: 'Inferență gratuită ultra-rapidă pe WSE (CEREBRAS_API_KEY)',
+      capabilities: ['text'],
+      secretEnvVar: 'CEREBRAS_API_KEY',
+      isDirectKeyConfigured: hasCerebras,
+      executionMode: hasCerebras ? 'direct-api' : 'universal-router',
+      lifecycle: 'new',
+    },
+    {
+      id: 'huggingface',
+      name: 'Hugging Face Inference',
+      organization: 'Hugging Face Hub',
+      model: 'Qwen2.5 / Whisper-large-v3 / FLUX.1-schnell',
+      specialty: 'Text, transcriere audio Whisper și generare imagini FLUX (HUGGINGFACE_API_KEY / HF_TOKEN)',
+      capabilities: ['text', 'audio', 'image'],
+      secretEnvVar: 'HUGGINGFACE_API_KEY',
+      isDirectKeyConfigured: hasHuggingFace,
+      executionMode: hasHuggingFace ? 'direct-api' : 'universal-router',
+      lifecycle: 'new',
     },
     {
       id: 'ollama',
@@ -323,6 +365,7 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       organization: 'Local Self-Hosted LLM',
       model: process.env.OLLAMA_MODEL || 'llama3',
       specialty: 'Inferență locală privată dacă OLLAMA_HOST este configurat în secrete',
+      capabilities: ['text'],
       secretEnvVar: 'OLLAMA_HOST',
       isDirectKeyConfigured: hasOllama,
       executionMode: hasOllama ? 'direct-api' : 'universal-router',
@@ -334,6 +377,7 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       organization: 'Anthropic',
       model: 'claude-3-7-sonnet-latest',
       specialty: 'Arhitectură software, nuanță conversațională și revizie de cod',
+      capabilities: ['text', 'vision'],
       secretEnvVar: 'ANTHROPIC_API_KEY',
       isDirectKeyConfigured: hasAnthropic || hasOpenRouter,
       executionMode: hasAnthropic ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
@@ -343,8 +387,9 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       id: 'openai',
       name: 'OpenAI GPT-4o',
       organization: 'OpenAI',
-      model: 'gpt-4o-mini / gpt-4o',
-      specialty: 'Sinteză generală, planificare de produs și automatizări structurate',
+      model: 'gpt-4o-mini / gpt-4o / whisper-1',
+      specialty: 'Text, analiză vizuală, transcriere Whisper și imagini (dacă există cheie)',
+      capabilities: ['text', 'vision', 'audio', 'image'],
       secretEnvVar: 'OPENAI_API_KEY',
       isDirectKeyConfigured: hasOpenAI || hasOpenRouter,
       executionMode: hasOpenAI ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
@@ -356,6 +401,7 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       organization: 'DeepSeek AI',
       model: 'deepseek-chat',
       specialty: 'Analiză tehnică profundă, algoritmică și diagnosticare erori',
+      capabilities: ['text'],
       secretEnvVar: 'DEEPSEEK_API_KEY',
       isDirectKeyConfigured: hasDeepSeek || hasOpenRouter,
       executionMode: hasDeepSeek ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
@@ -363,10 +409,11 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
     },
     {
       id: 'groq',
-      name: 'Meta Llama 3.3 (Groq LPU)',
+      name: 'Meta Llama 3.3 + Whisper (Groq LPU)',
       organization: 'Meta & Groq',
-      model: 'llama-3.3-70b-versatile',
-      specialty: 'Inferență ultra-rapidă pentru fluxuri live și răspunsuri scurte',
+      model: 'llama-3.3-70b-versatile / whisper-large-v3-turbo / llama-4-scout',
+      specialty: 'Text instant, vedere multimodală și transcriere vocală Whisper gratuită',
+      capabilities: ['text', 'vision', 'audio'],
       secretEnvVar: 'GROQ_API_KEY',
       isDirectKeyConfigured: hasGroq || hasOpenRouter,
       executionMode: hasGroq ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
@@ -374,10 +421,11 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
     },
     {
       id: 'mistral',
-      name: 'Mistral Large',
+      name: 'Mistral Large / Pixtral',
       organization: 'Mistral AI',
-      model: 'mistral-large-latest',
-      specialty: 'Procesare multilingvă europeană și structurare precisă în română',
+      model: 'mistral-large-latest / pixtral-12b-2409',
+      specialty: 'Procesare multilingvă europeană în română și analiză vizuală Pixtral',
+      capabilities: ['text', 'vision'],
       secretEnvVar: 'MISTRAL_API_KEY',
       isDirectKeyConfigured: hasMistral || hasOpenRouter,
       executionMode: hasMistral ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
@@ -389,6 +437,7 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       organization: 'xAI',
       model: 'grok-3-mini',
       specialty: 'Perspectivă directă, verificare rapidă de fapte și tone adaptive',
+      capabilities: ['text'],
       secretEnvVar: 'XAI_API_KEY',
       isDirectKeyConfigured: hasXai || hasOpenRouter,
       executionMode: hasXai ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
@@ -400,6 +449,7 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       organization: 'Perplexity AI',
       model: 'sonar',
       specialty: 'Cercetare web live cu surse verificate și actualizări de cunoștințe',
+      capabilities: ['text'],
       secretEnvVar: 'PERPLEXITY_API_KEY',
       isDirectKeyConfigured: hasPerplexity || hasOpenRouter,
       executionMode: hasPerplexity ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
@@ -411,6 +461,7 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       organization: 'Alibaba Cloud',
       model: 'qwen-max / qwen-2.5-72b',
       specialty: 'Multilingv global, cod complex și sinteză matematică avansată',
+      capabilities: ['text'],
       secretEnvVar: 'DASHSCOPE_API_KEY',
       isDirectKeyConfigured: hasQwen || hasOpenRouter,
       executionMode: hasQwen ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
@@ -422,6 +473,7 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       organization: 'Cohere',
       model: 'command-a-03-2025 / command-r-plus',
       specialty: 'RAG enterprise, căutare pe documente și rezumate verificate',
+      capabilities: ['text'],
       secretEnvVar: 'COHERE_API_KEY',
       isDirectKeyConfigured: hasCohere || hasOpenRouter,
       executionMode: hasCohere ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
@@ -433,6 +485,7 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       organization: 'Pollinations Open Endpoint',
       model: 'text.pollinations.ai (catalog / openai-fast)',
       specialty: 'Redundanță text open-weight fără cheie API necesară',
+      capabilities: ['text'],
       secretEnvVar: null,
       isDirectKeyConfigured: true,
       executionMode: 'open-gateway',
@@ -444,6 +497,7 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       organization: 'Muse API',
       model: 'muse-api (necesită MUSE_API_KEY)',
       specialty: 'Asistent creativ extern (activ doar când există MUSE_API_KEY sau META_MUSE_TOKEN)',
+      capabilities: ['text'],
       secretEnvVar: 'MUSE_API_KEY',
       isDirectKeyConfigured: hasMuse,
       executionMode: hasMuse ? 'direct-api' : 'universal-router',
@@ -764,6 +818,45 @@ export async function callPollinationsDirectDetailed(
     status: lastStatus,
     error: `Pollinations endpoint indisponibil (${lastError || (lastStatus ? `HTTP ${lastStatus}` : 'timeout')})`,
   };
+}
+
+let pollinationsProbeInFlight: Promise<OpenAICallOutcome> | null = null;
+
+/**
+ * Ensures Pollinations ('opensource') has a live verified HTTP status code & timestamp
+ * so `/status` and dashboard never report "netestat" when Pollinations is visible.
+ */
+export async function ensurePollinationsProbed(force: boolean = false): Promise<OpenAICallOutcome> {
+  const existing = providerVerificationMap.get('opensource');
+  const isFresh =
+    existing?.testedAt && Date.now() - new Date(existing.testedAt).getTime() < PROVIDER_VERIFICATION_TTL_MS;
+  if (!force && existing && isFresh) {
+    return {
+      text: existing.passed ? 'OK' : null,
+      status: existing.errorCode?.startsWith('HTTP ') ? Number(existing.errorCode.slice(5)) : existing.passed ? 200 : undefined,
+      error: existing.error,
+    };
+  }
+  if (pollinationsProbeInFlight) return pollinationsProbeInFlight;
+  pollinationsProbeInFlight = (async () => {
+    try {
+      const out = await callPollinationsDirectDetailed('Spune doar OK.');
+      if (out.text) {
+        markProviderTestResult('opensource', true);
+      } else {
+        const code = out.status
+          ? `HTTP ${out.status}`
+          : out.error?.toLowerCase().includes('timeout')
+          ? 'timeout'
+          : extractErrorCodeFromMessage(out.error) || 'eșuat';
+        markProviderTestResult('opensource', false, out.error || code, code);
+      }
+      return out;
+    } finally {
+      pollinationsProbeInFlight = null;
+    }
+  })();
+  return pollinationsProbeInFlight;
 }
 
 export async function callOpenSourcePollinationsDetailed(
@@ -1188,6 +1281,45 @@ async function invokeSingleWorldProvider(
       return null;
     }
 
+    if (provider === 'cerebras' && process.env.CEREBRAS_API_KEY) {
+      const out = await callOpenAICompatibleDetailed(
+        'https://api.cerebras.ai/v1/chat/completions',
+        process.env.CEREBRAS_API_KEY,
+        'llama-3.3-70b',
+        prompt,
+        systemInstruction
+      );
+      if (out.text) {
+        markProviderTestResult('cerebras', true);
+        return { text: out.text, modelUsed: 'Cerebras Llama 3.3 70B', direct: true };
+      }
+      const code = out.status ? `HTTP ${out.status}` : sanitizeProviderError(out.error || 'Cerebras eșuat');
+      markProviderTestResult('cerebras', false, code, code);
+      return null;
+    }
+
+    if (provider === 'huggingface') {
+      const hfToken = process.env.HUGGINGFACE_API_KEY || process.env.HF_TOKEN;
+      if (hfToken) {
+        const out = await callOpenAICompatibleDetailed(
+          'https://router.huggingface.co/v1/chat/completions',
+          hfToken,
+          'Qwen/Qwen2.5-72B-Instruct',
+          prompt,
+          systemInstruction
+        );
+        if (out.text) {
+          markProviderTestResult('huggingface', true);
+          return { text: out.text, modelUsed: 'Hugging Face (Qwen2.5-72B)', direct: true };
+        }
+        const code = out.status ? `HTTP ${out.status}` : sanitizeProviderError(out.error || 'Hugging Face eșuat');
+        markProviderTestResult('huggingface', false, code, code);
+      } else {
+        markProviderTestResult('huggingface', false, 'Lipsă HUGGINGFACE_API_KEY / HF_TOKEN', 'neconfigurat');
+      }
+      return null;
+    }
+
     if (provider === 'mistral' && process.env.MISTRAL_API_KEY) {
       const out = await callOpenAICompatibleDetailed(
         'https://api.mistral.ai/v1/chat/completions',
@@ -1387,6 +1519,8 @@ export async function runWorldAiSwarm(params: {
     configured: boolean;
   }> = [
     { id: 'github', label: 'GitHub Models AI', role: 'Failover Quota & Diagnoză', configured: getAllGitHubTokens().length > 0 },
+    { id: 'cerebras', label: 'Cerebras Inference', role: 'Ultra-Fast WSE LLM', configured: Boolean(process.env.CEREBRAS_API_KEY) },
+    { id: 'huggingface', label: 'Hugging Face Router', role: 'Open Models & Media', configured: Boolean(process.env.HUGGINGFACE_API_KEY || process.env.HF_TOKEN) },
     { id: 'openai', label: 'OpenAI GPT-4o', role: 'Structură & Produs', configured: Boolean(process.env.OPENAI_API_KEY || hasOpenRouter) },
     { id: 'claude', label: 'Anthropic Claude', role: 'Arhitectură & Nuanță', configured: Boolean(process.env.ANTHROPIC_API_KEY || hasOpenRouter) },
     { id: 'deepseek', label: 'DeepSeek R1/Chat', role: 'Inginerie & Logică', configured: Boolean(process.env.DEEPSEEK_API_KEY || hasOpenRouter) },
@@ -1839,6 +1973,45 @@ export async function runSingleAiReply(params: {
       },
     },
     {
+      id: 'cerebras',
+      configured: Boolean(process.env.CEREBRAS_API_KEY),
+      execute: async () => {
+        const out = await callOpenAICompatibleDetailed(
+          'https://api.cerebras.ai/v1/chat/completions',
+          process.env.CEREBRAS_API_KEY,
+          'llama-3.3-70b',
+          prompt,
+          systemInstruction
+        );
+        return {
+          text: out.text,
+          modelUsed: 'Cerebras Llama 3.3 70B',
+          status: out.status,
+          error: out.error,
+        };
+      },
+    },
+    {
+      id: 'huggingface',
+      configured: Boolean(process.env.HUGGINGFACE_API_KEY || process.env.HF_TOKEN),
+      execute: async () => {
+        const hfToken = process.env.HUGGINGFACE_API_KEY || process.env.HF_TOKEN;
+        const out = await callOpenAICompatibleDetailed(
+          'https://router.huggingface.co/v1/chat/completions',
+          hfToken,
+          'Qwen/Qwen2.5-72B-Instruct',
+          prompt,
+          systemInstruction
+        );
+        return {
+          text: out.text,
+          modelUsed: 'Hugging Face (Qwen2.5-72B)',
+          status: out.status,
+          error: out.error,
+        };
+      },
+    },
+    {
       id: 'openai',
       configured: Boolean(process.env.OPENAI_API_KEY),
       execute: async () => {
@@ -2051,6 +2224,8 @@ export async function runAutonomousAiCouncilReview(params: {
     ...(process.env.OPENROUTER_API_KEY ? [{ id: 'openrouter', label: 'OpenRouter' }] : []),
     ...(process.env.OLLAMA_HOST?.trim() ? [{ id: 'ollama', label: 'Ollama Local' }] : []),
     ...(process.env.GROQ_API_KEY ? [{ id: 'groq', label: 'Groq Llama' }] : []),
+    ...(process.env.CEREBRAS_API_KEY ? [{ id: 'cerebras', label: 'Cerebras Llama' }] : []),
+    ...(process.env.HUGGINGFACE_API_KEY || process.env.HF_TOKEN ? [{ id: 'huggingface', label: 'Hugging Face' }] : []),
     ...(process.env.OPENAI_API_KEY ? [{ id: 'openai', label: 'OpenAI GPT-4o' }] : []),
     ...(process.env.ANTHROPIC_API_KEY ? [{ id: 'claude', label: 'Anthropic Claude' }] : []),
     ...(process.env.DEEPSEEK_API_KEY ? [{ id: 'deepseek', label: 'DeepSeek' }] : []),
@@ -2234,3 +2409,730 @@ Returnează STRICT JSON valid:
     failedAiCallsCount,
   };
 }
+
+export function getProvidersForCapability(capability: AiCapability, onlyConfigured: boolean = true): WorldProviderDescriptor[] {
+  return getWorldAiProvidersStatus().filter(
+    (p) =>
+      p.id !== 'swarm' &&
+      Array.isArray(p.capabilities) &&
+      p.capabilities.includes(capability) &&
+      (!onlyConfigured || p.isDirectKeyConfigured)
+  );
+}
+
+export interface VisionRouteResult {
+  ok: boolean;
+  text: string | null;
+  modelUsed?: string;
+  providerId?: string;
+  error?: string;
+  attemptsLog: Array<{ providerId: string; status?: number; error?: string }>;
+}
+
+async function callOpenAiCompatibleVision(params: {
+  endpoint: string;
+  apiKey: string;
+  model: string;
+  prompt: string;
+  systemInstruction?: string;
+  imageBase64: string;
+  mimeType: string;
+  extraHeaders?: Record<string, string>;
+}): Promise<OpenAICallOutcome> {
+  const dataUrl = `data:${params.mimeType || 'image/jpeg'};base64,${params.imageBase64}`;
+  const messages: Array<any> = [];
+  if (params.systemInstruction) {
+    messages.push({ role: 'system', content: params.systemInstruction });
+  }
+  messages.push({
+    role: 'user',
+    content: [
+      { type: 'text', text: params.prompt },
+      { type: 'image_url', image_url: { url: dataUrl } },
+    ],
+  });
+
+  try {
+    const res = await fetch(params.endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.apiKey}`,
+        ...params.extraHeaders,
+      },
+      body: JSON.stringify({
+        model: params.model,
+        messages,
+        max_tokens: 700,
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) {
+      return { text: null, status: res.status, error: `HTTP ${res.status}` };
+    }
+    const json: any = await res.json().catch(() => null);
+    const content = json?.choices?.[0]?.message?.content;
+    if (typeof content === 'string' && content.trim()) {
+      return { text: content.trim(), status: res.status };
+    }
+    return { text: null, status: res.status, error: 'Răspuns gol' };
+  } catch (err: any) {
+    const msg = String(err?.name === 'TimeoutError' ? 'timeout' : err?.message || 'Eroare rețea');
+    return { text: null, error: sanitizeProviderError(msg) };
+  }
+}
+
+/**
+ * Analizează o imagine (sau cadru video) folosind doar AI configurate cu capabilitate 'vision'.
+ * Răspunde cinstit cu ok: false dacă niciun motor cu vedere nu este configurat sau nu răspunde.
+ */
+export async function routeVisionAnalysis(params: {
+  imageBuffer: Buffer;
+  mimeType?: string;
+  prompt: string;
+  systemInstruction?: string;
+  ai?: GoogleGenAI | null;
+}): Promise<VisionRouteResult> {
+  const mimeType = params.mimeType || 'image/jpeg';
+  const base64 = params.imageBuffer.toString('base64');
+  const attemptsLog: Array<{ providerId: string; status?: number; error?: string }> = [];
+
+  const geminiKeys = getAllGeminiKeys();
+  const hasGemini = geminiKeys.length > 0 || Boolean(params.ai);
+  const candidates: Array<{
+    id: string;
+    configured: boolean;
+    execute: () => Promise<{ text: string | null; modelUsed: string; status?: number; error?: string }>;
+  }> = [
+    {
+      id: 'gemini',
+      configured: hasGemini,
+      execute: async () => {
+        const clientEntries: { client: GoogleGenAI; key?: string; keyLabel: string }[] = [];
+        if (geminiKeys.length > 0) {
+          for (let i = 0; i < geminiKeys.length; i++) {
+            const k = geminiKeys[i];
+            if (isGeminiKeyInCooldown(k)) continue;
+            clientEntries.push({ key: k, keyLabel: `Cheie #${i + 1}`, client: geminiClientFactory(k) });
+          }
+        } else if (params.ai) {
+          clientEntries.push({ client: params.ai, keyLabel: 'Cheie implicită' });
+        }
+
+        if (clientEntries.length === 0) {
+          return { text: null, modelUsed: 'gemini', status: 429, error: 'Toate cheile Gemini sunt în cooldown (429)' };
+        }
+
+        let lastStatus: number | undefined;
+        let lastErr = 'Gemini vision nu a returnat răspuns';
+        for (const { client, key, keyLabel } of clientEntries) {
+          for (const modelId of GEMINI_TEXT_MODELS) {
+            try {
+              const res = await client.models.generateContent({
+                model: modelId,
+                contents: [
+                  { inlineData: { data: base64, mimeType } },
+                  params.systemInstruction ? `${params.systemInstruction}\n\n${params.prompt}` : params.prompt,
+                ],
+              });
+              if (res.text && res.text.trim()) {
+                lastGeminiDiagnostics = [
+                  ...lastGeminiDiagnostics,
+                  { keyLabel, model: modelId, statusCode: 'HTTP 200', testedAt: new Date().toISOString() },
+                ].slice(-20);
+                return { text: res.text.trim(), modelUsed: `${modelId} (Vision)` };
+              }
+            } catch (err: any) {
+              const msg = String(err?.message || err);
+              const statusNum = Number(err?.status || err?.code || 0);
+              if (statusNum === 429 || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+                lastStatus = 429;
+                lastErr = `${modelId}: HTTP 429`;
+                lastGeminiDiagnostics = [
+                  ...lastGeminiDiagnostics,
+                  { keyLabel, model: modelId, statusCode: 'HTTP 429', testedAt: new Date().toISOString() },
+                ].slice(-20);
+                if (key) setGeminiKeyCooldown(key, 60_000);
+                break;
+              }
+              if (statusNum === 401 || statusNum === 403 || msg.includes('401') || msg.includes('403')) {
+                lastStatus = statusNum === 403 || msg.includes('403') ? 403 : 401;
+                lastErr = `${modelId}: HTTP ${lastStatus}`;
+                lastGeminiDiagnostics = [
+                  ...lastGeminiDiagnostics,
+                  { keyLabel, model: modelId, statusCode: `HTTP ${lastStatus}`, testedAt: new Date().toISOString() },
+                ].slice(-20);
+                if (key) setGeminiKeyCooldown(key, 5 * 60_000);
+                break;
+              }
+              if (statusNum === 404 || msg.includes('404') || msg.includes('NOT_FOUND')) {
+                lastStatus = 404;
+                lastErr = `${modelId}: HTTP 404`;
+                lastGeminiDiagnostics = [
+                  ...lastGeminiDiagnostics,
+                  { keyLabel, model: modelId, statusCode: 'HTTP 404', testedAt: new Date().toISOString() },
+                ].slice(-20);
+                continue;
+              }
+              lastErr = `${modelId}: ${sanitizeProviderError(msg)}`;
+            }
+          }
+        }
+        return { text: null, modelUsed: 'gemini-vision', status: lastStatus, error: lastErr };
+      },
+    },
+    {
+      id: 'openrouter',
+      configured: Boolean(process.env.OPENROUTER_API_KEY),
+      execute: async () => {
+        const out = await callOpenAiCompatibleVision({
+          endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+          apiKey: process.env.OPENROUTER_API_KEY!,
+          model: 'openai/gpt-4o-mini',
+          prompt: params.prompt,
+          systemInstruction: params.systemInstruction,
+          imageBase64: base64,
+          mimeType,
+          extraHeaders: { 'X-Title': 'Alexia Vision' },
+        });
+        return { text: out.text, modelUsed: 'OpenRouter Vision (gpt-4o-mini)', status: out.status, error: out.error };
+      },
+    },
+    {
+      id: 'groq',
+      configured: Boolean(process.env.GROQ_API_KEY),
+      execute: async () => {
+        const out = await callOpenAiCompatibleVision({
+          endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+          apiKey: process.env.GROQ_API_KEY!,
+          model: 'meta-llama/llama-4-scout-17b-16e-instruct',
+          prompt: params.prompt,
+          systemInstruction: params.systemInstruction,
+          imageBase64: base64,
+          mimeType,
+        });
+        return { text: out.text, modelUsed: 'Groq Vision (Llama 4 Scout)', status: out.status, error: out.error };
+      },
+    },
+    {
+      id: 'mistral',
+      configured: Boolean(process.env.MISTRAL_API_KEY),
+      execute: async () => {
+        const out = await callOpenAiCompatibleVision({
+          endpoint: 'https://api.mistral.ai/v1/chat/completions',
+          apiKey: process.env.MISTRAL_API_KEY!,
+          model: 'pixtral-12b-2409',
+          prompt: params.prompt,
+          systemInstruction: params.systemInstruction,
+          imageBase64: base64,
+          mimeType,
+        });
+        return { text: out.text, modelUsed: 'Mistral Pixtral 12B', status: out.status, error: out.error };
+      },
+    },
+    {
+      id: 'github',
+      configured: getAllGitHubTokens().length > 0,
+      execute: async () => {
+        const tokens = getAllGitHubTokens();
+        let lastErr = 'GitHub Vision eșuat';
+        let lastStatus: number | undefined;
+        for (const token of tokens) {
+          const out = await callOpenAiCompatibleVision({
+            endpoint: 'https://models.github.ai/inference/chat/completions',
+            apiKey: token,
+            model: 'openai/gpt-4o-mini',
+            prompt: params.prompt,
+            systemInstruction: params.systemInstruction,
+            imageBase64: base64,
+            mimeType,
+          });
+          if (out.text) {
+            return { text: out.text, modelUsed: 'GitHub Models Vision (gpt-4o-mini)', status: out.status };
+          }
+          lastStatus = out.status;
+          lastErr = out.error || lastErr;
+        }
+        return { text: null, modelUsed: 'GitHub Models Vision', status: lastStatus, error: lastErr };
+      },
+    },
+    {
+      id: 'openai',
+      configured: Boolean(process.env.OPENAI_API_KEY),
+      execute: async () => {
+        const out = await callOpenAiCompatibleVision({
+          endpoint: 'https://api.openai.com/v1/chat/completions',
+          apiKey: process.env.OPENAI_API_KEY!,
+          model: 'gpt-4o-mini',
+          prompt: params.prompt,
+          systemInstruction: params.systemInstruction,
+          imageBase64: base64,
+          mimeType,
+        });
+        return { text: out.text, modelUsed: 'OpenAI Vision (gpt-4o-mini)', status: out.status, error: out.error };
+      },
+    },
+  ];
+
+  for (const cand of candidates) {
+    if (!cand.configured) continue;
+    if (isProviderInCooldown(cand.id)) {
+      const cd = getProviderCooldownInfo(cand.id);
+      attemptsLog.push({ providerId: cand.id, error: `cooldown (${cd?.code || 'activ'})` });
+      continue;
+    }
+    try {
+      const res = await cand.execute();
+      if (res.text) {
+        markProviderTestResult(cand.id, true);
+        return {
+          ok: true,
+          text: res.text,
+          modelUsed: res.modelUsed,
+          providerId: cand.id,
+          attemptsLog,
+        };
+      }
+      const code = res.status ? `HTTP ${res.status}` : extractErrorCodeFromMessage(res.error);
+      if (res.status === 429 || res.status === 401 || res.status === 403) {
+        setProviderCooldown(cand.id, code || 'HTTP error', res.error || 'failed', res.status === 429 ? 60_000 : 300_000);
+      }
+      markProviderTestResult(cand.id, false, res.error || code, code);
+      attemptsLog.push({ providerId: cand.id, status: res.status, error: sanitizeProviderError(res.error || 'eșuat') });
+    } catch (err: any) {
+      const msg = sanitizeProviderError(err?.message || String(err));
+      markProviderTestResult(cand.id, false, msg, extractErrorCodeFromMessage(msg));
+      attemptsLog.push({ providerId: cand.id, error: msg });
+    }
+  }
+
+  const configuredCount = candidates.filter((c) => c.configured).length;
+  return {
+    ok: false,
+    text: null,
+    error:
+      configuredCount === 0
+        ? 'Niciun AI cu vedere configurat (Gemini / OpenRouter / Groq / Mistral / GitHub / OpenAI).'
+        : attemptsLog.map((a) => `${a.providerId}: ${a.error || a.status || 'eșuat'}`).join('; '),
+    attemptsLog,
+  };
+}
+
+export interface AudioTranscriptionRouteResult {
+  ok: boolean;
+  text: string | null;
+  modelUsed?: string;
+  providerId?: string;
+  error?: string;
+  attemptsLog: Array<{ providerId: string; status?: number; error?: string }>;
+}
+
+/**
+ * Transcrie audio folosind motoarele AI configurate cu capabilitate 'audio'
+ * (Gemini multimodal -> Groq Whisper -> OpenAI Whisper -> Hugging Face Whisper).
+ */
+export async function routeAudioTranscription(params: {
+  audioBuffer: Buffer;
+  mimeType?: string;
+  filename?: string;
+  promptHint?: string;
+  ai?: GoogleGenAI | null;
+}): Promise<AudioTranscriptionRouteResult> {
+  const mimeType = params.mimeType || 'audio/ogg; codecs=opus';
+  const baseMime = mimeType.split(';')[0].trim() || 'audio/ogg';
+  const ext = baseMime.includes('mp4') || baseMime.includes('m4a')
+    ? 'm4a'
+    : baseMime.includes('mpeg') || baseMime.includes('mp3')
+    ? 'mp3'
+    : baseMime.includes('wav')
+    ? 'wav'
+    : baseMime.includes('webm')
+    ? 'webm'
+    : 'ogg';
+  const filename = params.filename || `voice.${ext}`;
+  const attemptsLog: Array<{ providerId: string; status?: number; error?: string }> = [];
+  const hfToken = process.env.HUGGINGFACE_API_KEY || process.env.HF_TOKEN;
+
+  const geminiKeys = getAllGeminiKeys();
+  const hasGemini = geminiKeys.length > 0 || Boolean(params.ai);
+
+  const candidates: Array<{
+    id: string;
+    configured: boolean;
+    execute: () => Promise<{ text: string | null; modelUsed: string; status?: number; error?: string }>;
+  }> = [
+    {
+      id: 'gemini',
+      configured: hasGemini,
+      execute: async () => {
+        const clientEntries: { client: GoogleGenAI; key?: string; keyLabel: string }[] = [];
+        if (geminiKeys.length > 0) {
+          for (let i = 0; i < geminiKeys.length; i++) {
+            const k = geminiKeys[i];
+            if (isGeminiKeyInCooldown(k)) continue;
+            clientEntries.push({ key: k, keyLabel: `Cheie #${i + 1}`, client: geminiClientFactory(k) });
+          }
+        } else if (params.ai) {
+          clientEntries.push({ client: params.ai, keyLabel: 'Cheie implicită' });
+        }
+
+        if (clientEntries.length === 0) {
+          return { text: null, modelUsed: 'gemini-audio', status: 429, error: 'Cheile Gemini sunt în cooldown (429)' };
+        }
+
+        const base64Audio = params.audioBuffer.toString('base64');
+        let lastStatus: number | undefined;
+        let lastErr = 'Gemini audio nu a returnat transcriere';
+        const prompt =
+          params.promptHint ||
+          'Transcrie exact ce se spune în acest mesaj audio (în română sau limba vorbită). Răspunde exclusiv cu textul transcris, fără introduceri.';
+
+        for (const { client, key, keyLabel } of clientEntries) {
+          for (const modelId of GEMINI_TEXT_MODELS) {
+            try {
+              const res = await client.models.generateContent({
+                model: modelId,
+                contents: [
+                  { inlineData: { data: base64Audio, mimeType } },
+                  prompt,
+                ],
+              });
+              if (res.text && res.text.trim()) {
+                lastGeminiDiagnostics = [
+                  ...lastGeminiDiagnostics,
+                  { keyLabel, model: modelId, statusCode: 'HTTP 200', testedAt: new Date().toISOString() },
+                ].slice(-20);
+                return { text: res.text.trim(), modelUsed: `${modelId} (Audio)` };
+              }
+            } catch (err: any) {
+              const msg = String(err?.message || err);
+              const statusNum = Number(err?.status || err?.code || 0);
+              if (statusNum === 429 || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+                lastStatus = 429;
+                lastErr = `${modelId}: HTTP 429`;
+                if (key) setGeminiKeyCooldown(key, 60_000);
+                break;
+              }
+              if (statusNum === 401 || statusNum === 403 || msg.includes('401') || msg.includes('403')) {
+                lastStatus = statusNum === 403 || msg.includes('403') ? 403 : 401;
+                lastErr = `${modelId}: HTTP ${lastStatus}`;
+                if (key) setGeminiKeyCooldown(key, 5 * 60_000);
+                break;
+              }
+              if (statusNum === 404 || msg.includes('404') || msg.includes('NOT_FOUND')) {
+                lastStatus = 404;
+                lastErr = `${modelId}: HTTP 404`;
+                continue;
+              }
+              lastErr = `${modelId}: ${sanitizeProviderError(msg)}`;
+            }
+          }
+        }
+        return { text: null, modelUsed: 'gemini-audio', status: lastStatus, error: lastErr };
+      },
+    },
+    {
+      id: 'groq',
+      configured: Boolean(process.env.GROQ_API_KEY),
+      execute: async () => {
+        try {
+          const form = new FormData();
+          form.append('file', new Blob([new Uint8Array(params.audioBuffer)], { type: baseMime }), filename);
+          form.append('model', 'whisper-large-v3-turbo');
+          form.append('response_format', 'json');
+          const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}` },
+            body: form,
+            signal: AbortSignal.timeout(20_000),
+          });
+          if (!res.ok) {
+            return { text: null, modelUsed: 'Groq Whisper v3 Turbo', status: res.status, error: `HTTP ${res.status}` };
+          }
+          const json: any = await res.json().catch(() => null);
+          const txt = typeof json?.text === 'string' ? json.text.trim() : '';
+          return txt
+            ? { text: txt, modelUsed: 'Groq Whisper v3 Turbo', status: res.status }
+            : { text: null, modelUsed: 'Groq Whisper v3 Turbo', status: res.status, error: 'Transcriere goală' };
+        } catch (err: any) {
+          return { text: null, modelUsed: 'Groq Whisper v3 Turbo', error: sanitizeProviderError(err?.message || 'timeout') };
+        }
+      },
+    },
+    {
+      id: 'openai',
+      configured: Boolean(process.env.OPENAI_API_KEY),
+      execute: async () => {
+        try {
+          const form = new FormData();
+          form.append('file', new Blob([new Uint8Array(params.audioBuffer)], { type: baseMime }), filename);
+          form.append('model', 'whisper-1');
+          form.append('response_format', 'json');
+          const res = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+            body: form,
+            signal: AbortSignal.timeout(20_000),
+          });
+          if (!res.ok) {
+            return { text: null, modelUsed: 'OpenAI Whisper-1', status: res.status, error: `HTTP ${res.status}` };
+          }
+          const json: any = await res.json().catch(() => null);
+          const txt = typeof json?.text === 'string' ? json.text.trim() : '';
+          return txt
+            ? { text: txt, modelUsed: 'OpenAI Whisper-1', status: res.status }
+            : { text: null, modelUsed: 'OpenAI Whisper-1', status: res.status, error: 'Transcriere goală' };
+        } catch (err: any) {
+          return { text: null, modelUsed: 'OpenAI Whisper-1', error: sanitizeProviderError(err?.message || 'timeout') };
+        }
+      },
+    },
+    {
+      id: 'huggingface',
+      configured: Boolean(hfToken),
+      execute: async () => {
+        try {
+          const res = await fetch('https://router.huggingface.co/hf-inference/models/openai/whisper-large-v3-turbo', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${hfToken}`,
+              'Content-Type': baseMime,
+            },
+            body: new Uint8Array(params.audioBuffer),
+            signal: AbortSignal.timeout(25_000),
+          });
+          if (!res.ok) {
+            return { text: null, modelUsed: 'Hugging Face Whisper v3', status: res.status, error: `HTTP ${res.status}` };
+          }
+          const json: any = await res.json().catch(() => null);
+          const txt = typeof json?.text === 'string' ? json.text.trim() : '';
+          return txt
+            ? { text: txt, modelUsed: 'Hugging Face Whisper v3', status: res.status }
+            : { text: null, modelUsed: 'Hugging Face Whisper v3', status: res.status, error: 'Transcriere goală' };
+        } catch (err: any) {
+          return { text: null, modelUsed: 'Hugging Face Whisper v3', error: sanitizeProviderError(err?.message || 'timeout') };
+        }
+      },
+    },
+  ];
+
+  for (const cand of candidates) {
+    if (!cand.configured) continue;
+    if (isProviderInCooldown(cand.id)) {
+      const cd = getProviderCooldownInfo(cand.id);
+      attemptsLog.push({ providerId: cand.id, error: `cooldown (${cd?.code || 'activ'})` });
+      continue;
+    }
+    try {
+      const res = await cand.execute();
+      if (res.text) {
+        markProviderTestResult(cand.id, true);
+        return {
+          ok: true,
+          text: res.text,
+          modelUsed: res.modelUsed,
+          providerId: cand.id,
+          attemptsLog,
+        };
+      }
+      const code = res.status ? `HTTP ${res.status}` : extractErrorCodeFromMessage(res.error);
+      if (res.status === 429 || res.status === 401 || res.status === 403) {
+        setProviderCooldown(cand.id, code || 'HTTP error', res.error || 'failed', res.status === 429 ? 60_000 : 300_000);
+      }
+      markProviderTestResult(cand.id, false, res.error || code, code);
+      attemptsLog.push({ providerId: cand.id, status: res.status, error: sanitizeProviderError(res.error || 'eșuat') });
+    } catch (err: any) {
+      const msg = sanitizeProviderError(err?.message || String(err));
+      markProviderTestResult(cand.id, false, msg, extractErrorCodeFromMessage(msg));
+      attemptsLog.push({ providerId: cand.id, error: msg });
+    }
+  }
+
+  const configuredCount = candidates.filter((c) => c.configured).length;
+  return {
+    ok: false,
+    text: null,
+    error:
+      configuredCount === 0
+        ? 'Niciun AI de transcriere audio configurat (Gemini / Groq / OpenAI / Hugging Face).'
+        : attemptsLog.map((a) => `${a.providerId}: ${a.error || a.status || 'eșuat'}`).join('; '),
+    attemptsLog,
+  };
+}
+
+export interface ImageGenerationRouteResult {
+  ok: boolean;
+  buffer: Buffer | null;
+  mimetype?: string;
+  modelUsed?: string;
+  providerId?: string;
+  error?: string;
+  attemptsLog: Array<{ providerId: string; status?: number; error?: string }>;
+}
+
+function looksLikeRealImageBuffer(buf: Buffer): { valid: boolean; mimetype: string } {
+  if (!buf || buf.length < 512) return { valid: false, mimetype: 'application/octet-stream' };
+  const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  const isWebp = buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP';
+  if (isJpeg) return { valid: true, mimetype: 'image/jpeg' };
+  if (isPng) return { valid: true, mimetype: 'image/png' };
+  if (isWebp) return { valid: true, mimetype: 'image/webp' };
+  return { valid: false, mimetype: 'application/octet-stream' };
+}
+
+/**
+ * Generează imagine EXCLUSIV cu AI de generare imagine configurate și care răspund real
+ * (Hugging Face FLUX / OpenAI Images / Gemini Imagen). Nu pretinde niciodată că un fallback local e AI de imagine.
+ */
+export async function routeImageGeneration(params: {
+  prompt: string;
+  width?: number;
+  height?: number;
+  ai?: GoogleGenAI | null;
+}): Promise<ImageGenerationRouteResult> {
+  const width = Math.max(512, Math.min(1024, Number(params.width || 1024)));
+  const height = Math.max(512, Math.min(1024, Number(params.height || 1024)));
+  const hfToken = process.env.HUGGINGFACE_API_KEY || process.env.HF_TOKEN;
+  const geminiKeys = getAllGeminiKeys();
+  const attemptsLog: Array<{ providerId: string; status?: number; error?: string }> = [];
+
+  // 1. Hugging Face FLUX.1-schnell
+  if (hfToken && !isProviderInCooldown('huggingface')) {
+    try {
+      const res = await fetch('https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${hfToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          inputs: params.prompt,
+          parameters: { width, height },
+        }),
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (res.ok) {
+        const buf = Buffer.from(await res.arrayBuffer());
+        const check = looksLikeRealImageBuffer(buf);
+        if (check.valid) {
+          markProviderTestResult('huggingface', true);
+          return {
+            ok: true,
+            buffer: buf,
+            mimetype: check.mimetype,
+            modelUsed: 'Hugging Face FLUX.1-schnell',
+            providerId: 'huggingface',
+            attemptsLog,
+          };
+        }
+        attemptsLog.push({ providerId: 'huggingface', status: res.status, error: 'Răspuns invalid (nu este imagine)' });
+      } else {
+        const errCode = `HTTP ${res.status}`;
+        if (res.status === 429 || res.status === 401 || res.status === 403) {
+          setProviderCooldown('huggingface', errCode, errCode, res.status === 429 ? 60_000 : 300_000);
+        }
+        attemptsLog.push({ providerId: 'huggingface', status: res.status, error: errCode });
+      }
+    } catch (err: any) {
+      attemptsLog.push({ providerId: 'huggingface', error: sanitizeProviderError(err?.message || 'timeout') });
+    }
+  }
+
+  // 2. OpenAI Images (dacă există OPENAI_API_KEY)
+  if (process.env.OPENAI_API_KEY && !isProviderInCooldown('openai')) {
+    try {
+      const res = await fetch('https://api.openai.com/v1/images/generations', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: 'dall-e-3',
+          prompt: params.prompt.slice(0, 1000),
+          n: 1,
+          size: '1024x1024',
+          response_format: 'b64_json',
+        }),
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (res.ok) {
+        const json: any = await res.json().catch(() => null);
+        const b64 = json?.data?.[0]?.b64_json;
+        if (typeof b64 === 'string' && b64.length > 100) {
+          const buf = Buffer.from(b64, 'base64');
+          const check = looksLikeRealImageBuffer(buf);
+          if (check.valid) {
+            markProviderTestResult('openai', true);
+            return {
+              ok: true,
+              buffer: buf,
+              mimetype: check.mimetype,
+              modelUsed: 'OpenAI DALL-E 3',
+              providerId: 'openai',
+              attemptsLog,
+            };
+          }
+        }
+        attemptsLog.push({ providerId: 'openai', status: res.status, error: 'Imagine lipsă în răspuns' });
+      } else {
+        attemptsLog.push({ providerId: 'openai', status: res.status, error: `HTTP ${res.status}` });
+      }
+    } catch (err: any) {
+      attemptsLog.push({ providerId: 'openai', error: sanitizeProviderError(err?.message || 'timeout') });
+    }
+  }
+
+  // 3. Gemini Imagen (doar dacă cheia gratuită suportă generateImages; fără fallback fals)
+  const gemClients: GoogleGenAI[] = [];
+  for (const k of geminiKeys) {
+    if (!isGeminiKeyInCooldown(k)) gemClients.push(geminiClientFactory(k));
+  }
+  if (gemClients.length === 0 && params.ai) gemClients.push(params.ai);
+
+  for (const client of gemClients) {
+    try {
+      const imgFn = (client.models as any)?.generateImages;
+      if (typeof imgFn === 'function') {
+        const out = await imgFn.call(client.models, {
+          model: 'imagen-3.0-generate-002',
+          prompt: params.prompt.slice(0, 1000),
+          config: { numberOfImages: 1, outputMimeType: 'image/jpeg' },
+        });
+        const b64 = out?.generatedImages?.[0]?.image?.imageBytes;
+        if (typeof b64 === 'string' && b64.length > 100) {
+          const buf = Buffer.from(b64, 'base64');
+          const check = looksLikeRealImageBuffer(buf);
+          if (check.valid) {
+            return {
+              ok: true,
+              buffer: buf,
+              mimetype: check.mimetype,
+              modelUsed: 'Google Imagen 3',
+              providerId: 'gemini',
+              attemptsLog,
+            };
+          }
+        }
+      }
+    } catch (err: any) {
+      attemptsLog.push({
+        providerId: 'gemini-imagen',
+        status: Number(err?.status || err?.code || 0) || undefined,
+        error: sanitizeProviderError(err?.message || 'Imagen indisponibil fără billing/tier'),
+      });
+    }
+  }
+
+  return {
+    ok: false,
+    buffer: null,
+    error:
+      attemptsLog.length > 0
+        ? attemptsLog.map((a) => `${a.providerId}: ${a.error || a.status || 'eșuat'}`).join('; ')
+        : 'Niciun AI de generare imagini configurat (adaugă HF_TOKEN/HUGGINGFACE_API_KEY sau OPENAI_API_KEY în Secrets).',
+    attemptsLog,
+  };
+}
+

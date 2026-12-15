@@ -77,7 +77,38 @@ async function generateRawSpeechFile(
   tempDir: string,
   _aiClient: GoogleGenAI | null
 ): Promise<{ filePath: string; engine: string }> {
-  // Use robust Chunked Google Translate TTS (<=175 chars per chunk)
+  const mp3Path = path.join(tempDir, 'speech.mp3');
+
+  // 1. Real configured AI TTS (OpenAI tts-1 when OPENAI_API_KEY is configured)
+  if (process.env.OPENAI_API_KEY) {
+    try {
+      const res = await fetch('https://api.openai.com/v1/audio/speech', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: 'tts-1',
+          input: cleanText.slice(0, 4000),
+          voice: 'nova',
+          response_format: 'mp3',
+        }),
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (res.ok) {
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length > 256) {
+          fs.writeFileSync(mp3Path, buf);
+          return { filePath: mp3Path, engine: 'OpenAI TTS-1' };
+        }
+      }
+    } catch {
+      // fall through to Google TTS check
+    }
+  }
+
+  // 2. Fallback Google Romanian TTS (only when network returns real audio bytes)
   const chunks = splitSpeechChunks(cleanText, 175);
   const mp3Parts: Buffer[] = [];
   for (const chunk of chunks) {
@@ -97,10 +128,9 @@ async function generateRawSpeechFile(
   }
 
   if (mp3Parts.length === 0) {
-    throw new Error('TTS returned empty audio');
+    throw new Error('Niciun motor TTS disponibil nu a returnat audio real.');
   }
 
-  const mp3Path = path.join(tempDir, 'speech.mp3');
   if (mp3Parts.length === 1) {
     fs.writeFileSync(mp3Path, mp3Parts[0]);
   } else {
@@ -213,7 +243,8 @@ function extractVideoTopic(promptText: string): string {
 }
 
 /**
- * Generates a real H.264 + AAC MP4 Video clip with spoken Romanian voiceover and topic-matched visuals.
+ * Generates a real H.264 + AAC MP4 Video clip with spoken Romanian voiceover and real visual frames.
+ * Fails honestly if neither real TTS nor real visuals could be produced (never fabricates fake silent/AI video).
  */
 export async function generateWhatsAppVideoClip(options: {
   promptText: string;
@@ -221,9 +252,20 @@ export async function generateWhatsAppVideoClip(options: {
   aiClient: GoogleGenAI | null;
   fetchImages: (query: string) => Promise<string[]>;
   fetchImageBuffer: (url: string, allowFallback?: boolean) => Promise<Buffer>;
+  generateAiFrameBuffers?: (scenePrompts: string[]) => Promise<Array<{ buffer: Buffer; engine: string }>>;
   scenePrompts?: string[];
+  allowFallbackVisuals?: boolean;
 }): Promise<GeneratedVideoResult> {
-  const { promptText, replyText, aiClient, fetchImages, fetchImageBuffer, scenePrompts } = options;
+  const {
+    promptText,
+    replyText,
+    aiClient,
+    fetchImages,
+    fetchImageBuffer,
+    generateAiFrameBuffers,
+    scenePrompts,
+    allowFallbackVisuals = false,
+  } = options;
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa_video_'));
   const cleanSpeech = cleanTextForSpeech(replyText) || 'Salut! Iată mesajul tău video de la Alexandru.';
   const topic = extractVideoTopic(promptText);
@@ -234,21 +276,38 @@ export async function generateWhatsAppVideoClip(options: {
         ? scenePrompts[0].trim()
         : topic;
 
-    // Run TTS + Multi-Source Web Image discovery in parallel
-    const [speechResult, fetchedUrls] = await Promise.all([
-      generateRawSpeechFile(cleanSpeech, tempDir, aiClient).catch(async () => {
-        const silentWav = path.join(tempDir, 'silent.wav');
-        await execBinary('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=mono', '-t', '4', silentWav]);
-        return { filePath: silentWav, engine: 'Fallback Silent' };
-      }),
+    const effectiveScenes = Array.isArray(scenePrompts) && scenePrompts.length > 0 ? scenePrompts : [searchTopic, topic];
+
+    // Run real Speech TTS + AI Image Generation + Web Image discovery in parallel
+    const [speechResult, aiFrames, fetchedUrls] = await Promise.all([
+      generateRawSpeechFile(cleanSpeech, tempDir, aiClient),
+      generateAiFrameBuffers ? generateAiFrameBuffers(effectiveScenes.slice(0, 3)).catch(() => []) : Promise.resolve([]),
       fetchImages(searchTopic).catch(() => [] as string[]),
     ]);
 
-    const candidateUrls = fetchedUrls.filter((u) => !String(u).toLowerCase().includes('pollinations.ai'));
     const audioDuration = Math.max(4, Math.min(45, await probeDurationSeconds(speechResult.filePath, 5)));
-
-    // Download and normalize up to 4 visual frames (720x720 JPEG)
     const framePaths: string[] = [];
+    let visualEngine = '';
+
+    // 1. Prefer real AI-generated frames first
+    for (const item of aiFrames) {
+      if (framePaths.length >= 4) break;
+      try {
+        const frameBuf = await sharp(item.buffer, { animated: false, limitInputPixels: false })
+          .rotate()
+          .flatten({ background: { r: 15, g: 23, b: 42 } })
+          .resize(720, 720, { fit: 'cover', position: 'centre' })
+          .jpeg({ quality: 88 })
+          .toBuffer();
+        const framePath = path.join(tempDir, `frame_${framePaths.length}.jpg`);
+        fs.writeFileSync(framePath, frameBuf);
+        framePaths.push(framePath);
+        if (!visualEngine) visualEngine = item.engine;
+      } catch {}
+    }
+
+    // 2. Supplement with real verified web frames if needed
+    const candidateUrls = fetchedUrls.filter((u) => !String(u).toLowerCase().includes('pollinations.ai'));
     for (const url of candidateUrls.slice(0, 10)) {
       if (framePaths.length >= 4) break;
       try {
@@ -262,11 +321,15 @@ export async function generateWhatsAppVideoClip(options: {
         const framePath = path.join(tempDir, `frame_${framePaths.length}.jpg`);
         fs.writeFileSync(framePath, frameBuf);
         framePaths.push(framePath);
+        if (!visualEngine) visualEngine = 'Web Visuals';
       } catch {}
     }
 
-    // Fallback creation: if no web photo succeeded, create custom thematic JPEG frames locally
+    // 3. Only use local fallback frames if explicitly opted-in; otherwise fail honestly
     if (framePaths.length === 0) {
+      if (!allowFallbackVisuals) {
+        throw new Error('Niciun AI de generare imagini sau sursă vizuală reală nu a răspuns pentru a compune clipul video.');
+      }
       for (let i = 0; i < 3; i++) {
         const themeForFrame = scenePrompts?.[i] || topic;
         const createdBuf = await createCustomFallbackImageJpeg({
@@ -280,6 +343,7 @@ export async function generateWhatsAppVideoClip(options: {
         fs.writeFileSync(framePath, createdBuf);
         framePaths.push(framePath);
       }
+      visualEngine = 'Card Vizual Local';
     }
 
     // Build 320x320 JPEG thumbnail for WhatsApp preview
@@ -383,7 +447,7 @@ export async function generateWhatsAppVideoClip(options: {
       seconds: finalSeconds,
       width: 720,
       height: 720,
-      engine: `FFmpeg H.264/AAC + ${speechResult.engine}`,
+      engine: `FFmpeg H.264/AAC + ${speechResult.engine}${visualEngine ? ` + ${visualEngine}` : ''}`,
     };
   } finally {
     try {

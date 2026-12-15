@@ -124,6 +124,7 @@ interface WorldAiProviderItem {
   cooldownUntil?: string | null;
   lastTestPassed?: boolean | null;
   lastTestError?: string | null;
+  capabilities?: Array<'text' | 'vision' | 'audio' | 'image'>;
   catalogModelId?: string;
   sourceUrl?: string;
 }
@@ -1438,9 +1439,11 @@ export default function App() {
           durationMs: data.durationMs || 0,
         });
       } else {
-        setActionNotice({ type: 'error', text: data.error || 'Eroare la Consiliul Multi-AI.' });
+        setCouncilResult(null);
+        setActionNotice({ type: 'error', text: data.error || 'Motorul solicitat nu a răspuns momentan.' });
       }
     } catch {
+      setCouncilResult(null);
       setActionNotice({ type: 'error', text: 'Nu s-a putut contacta orchestratorul Multi-AI.' });
     } finally {
       setCouncilRunning(false);
@@ -2219,9 +2222,9 @@ export default function App() {
       : aiSettings.mode === 'scp'
       ? 'S.C.P. Foundation AI (SCiPNET)'
       : aiSettings.mode === 'flash'
-      ? 'Gemini 2.5 Flash'
+      ? 'Gemini 3.8 Flash'
       : aiSettings.mode === 'lite'
-      ? 'Gemini 2.5 Flash Lite'
+      ? 'Gemini 3.5 Flash Lite'
       : 'Ansamblu Multi-AI (Auto-Switch)';
 
   const displayedMessages = persistentMessages.filter((msg) => {
@@ -3728,22 +3731,22 @@ export default function App() {
                       {
                         id: 'ensemble',
                         name: 'Ansamblu Auto-Switch',
-                        desc: 'Comută automat între Gemini 2.5 Flash Lite, Gemini 2.5 Flash și fallback-urile configurate (GitHub Models, Pollinations) pentru disponibilitate 24/7.',
+                        desc: 'Comută automat între Gemini 3.5 Flash Lite, Gemini 3.8 Flash și fallback-urile configurate (Groq, Cerebras, Hugging Face, GitHub Models, Pollinations) pentru disponibilitate 24/7.',
                         tag: 'Failover 24/7',
                         icon: Cpu,
                       },
                       {
                         id: 'flash',
-                        name: 'Gemini 2.5 Flash',
-                        desc: 'Viteză ridicată și răspunsuri naturale în limba română pentru orice conversație.',
-                        tag: 'Rapid',
+                        name: 'Gemini 3.8 Flash',
+                        desc: 'Viteză ridicată, viziune foto/video și răspunsuri naturale în limba română pentru orice conversație.',
+                        tag: 'Rapid · Multimodal',
                         icon: Zap,
                       },
                       {
                         id: 'lite',
-                        name: 'Gemini 2.5 Flash Lite',
-                        desc: 'Latență minimă și eficiență maximă pentru conversații rapide și grupuri.',
-                        tag: 'Eficient',
+                        name: 'Gemini 3.5 Flash Lite',
+                        desc: 'Latență minimă și eficiență maximă ca prim model pentru conversații rapide, grupuri și audio.',
+                        tag: 'Primar · Eficient',
                         icon: Sparkles,
                       },
                       {
@@ -4073,6 +4076,21 @@ export default function App() {
                                 </div>
                                 <div className="font-mono text-[10px] text-slate-500 truncate">{p.organization}</div>
                                 <p className="text-[11px] text-slate-400 leading-snug line-clamp-2">{p.specialty}</p>
+                                {Array.isArray(p.capabilities) && p.capabilities.length > 0 && (
+                                  <div className="font-mono text-[9px] text-cyan-300/80 pt-0.5 truncate">
+                                    {p.capabilities
+                                      .map((cap) =>
+                                        cap === 'text'
+                                          ? 'Text'
+                                          : cap === 'vision'
+                                          ? 'Vedere'
+                                          : cap === 'audio'
+                                          ? 'Audio'
+                                          : 'Imagine'
+                                      )
+                                      .join(' · ')}
+                                  </div>
+                                )}
                               </div>
                               <div className="pt-2 border-t border-white/[0.06] flex items-center justify-between gap-2 font-mono text-[10px] tabular-nums">
                                 <span className={`${statusColor} truncate`} title={p.lastTestError || undefined}>

@@ -225,6 +225,7 @@ export function evaluatePreAiMessageFilter(params: {
   body: string;
   hasAudio: boolean;
   hasImage: boolean;
+  hasVideo?: boolean;
   mentionedJids: string[];
   ownPhoneDigits: string;
   ownLidDigits?: string;
@@ -238,6 +239,7 @@ export function evaluatePreAiMessageFilter(params: {
     return { allow: false, action: 'ignored', reason: 'Mesaj trimis anterior de bot.' };
   }
 
+  const hasVisualMedia = Boolean(params.hasImage || params.hasVideo);
   const stopStart = parseStopStartCommand(params.body);
   const isVip = Boolean(params.matchedVip);
 
@@ -275,7 +277,7 @@ export function evaluatePreAiMessageFilter(params: {
     return {
       allow: true,
       reason: 'reply_allowed',
-      needsMediaBeforeDecision: params.hasAudio || params.hasImage,
+      needsMediaBeforeDecision: params.hasAudio || hasVisualMedia,
     };
   }
 
@@ -291,14 +293,14 @@ export function evaluatePreAiMessageFilter(params: {
     return {
       allow: true,
       reason: 'reply_allowed',
-      needsMediaBeforeDecision: params.hasAudio || params.hasImage,
+      needsMediaBeforeDecision: params.hasAudio || hasVisualMedia,
     };
   }
 
   // Private chat daytime
   if (!isVip && !explicitMention) {
-    // Only allow audio without text to be transcribed if Gemini key check happens later;
-    // for text or images without caption mention, reject BEFORE downloading/AI!
+    // Only allow audio without text to be transcribed so @Alexandru check can run after;
+    // for text, images, or video without caption mention, reject BEFORE downloading/AI!
     if (!params.hasAudio || Boolean(params.body.trim())) {
       return {
         allow: false,
@@ -311,7 +313,7 @@ export function evaluatePreAiMessageFilter(params: {
   return {
     allow: true,
     reason: 'reply_allowed',
-    needsMediaBeforeDecision: params.hasAudio || params.hasImage,
+    needsMediaBeforeDecision: params.hasAudio || hasVisualMedia,
   };
 }
 
