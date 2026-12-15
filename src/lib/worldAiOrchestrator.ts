@@ -976,7 +976,7 @@ export async function runWorldAiSwarm(params: {
     role: string;
     configured: boolean;
   }> = [
-    { id: 'github', label: 'GitHub Models AI', role: 'Failover Quota & Diagnoză', configured: Boolean(process.env.GITHUB_TOKEN || process.env.GH_TOKEN || process.env.GITHUB_PAT) },
+    { id: 'github', label: 'GitHub Models AI', role: 'Failover Quota & Diagnoză', configured: getAllGitHubTokens().length > 0 },
     { id: 'openai', label: 'OpenAI GPT-4o', role: 'Structură & Produs', configured: Boolean(process.env.OPENAI_API_KEY || hasOpenRouter) },
     { id: 'claude', label: 'Anthropic Claude', role: 'Arhitectură & Nuanță', configured: Boolean(process.env.ANTHROPIC_API_KEY || hasOpenRouter) },
     { id: 'deepseek', label: 'DeepSeek R1/Chat', role: 'Inginerie & Logică', configured: Boolean(process.env.DEEPSEEK_API_KEY || hasOpenRouter) },
@@ -1165,59 +1165,68 @@ export async function executeAiRotationChain(
   ok: false;
   attemptsLog: Array<{ providerId: string; status?: number; error?: string }>;
 }> {
-  const attemptsLog: Array<{ providerId: string; status?: number; error?: string }> = [];
+  let lastAttemptsLog: Array<{ providerId: string; status?: number; error?: string }> = [];
 
-  for (const cand of candidates) {
-    if (!cand.configured) continue;
-    if (isProviderInCooldown(cand.id)) {
-      const info = getProviderCooldownInfo(cand.id);
-      attemptsLog.push({
-        providerId: cand.id,
-        error: `blocat temporar (${info?.code || 'cooldown'})`,
-      });
-      continue;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    if (attempt === 2) {
+      await new Promise((r) => setTimeout(r, 1200));
     }
+    const attemptsLog: Array<{ providerId: string; status?: number; error?: string }> = [];
 
-    try {
-      const out = await cand.execute();
-      if (out.text && out.text.trim()) {
-        markProviderTestResult(cand.id, true);
-        return {
-          ok: true,
-          text: out.text.trim(),
-          modelUsed: out.modelUsed,
+    for (const cand of candidates) {
+      if (!cand.configured) continue;
+      if (isProviderInCooldown(cand.id)) {
+        const info = getProviderCooldownInfo(cand.id);
+        attemptsLog.push({
           providerId: cand.id,
-          attemptsLog,
-        };
+          error: `blocat temporar (${info?.code || 'cooldown'})`,
+        });
+        continue;
       }
 
-      const codeNum = out.status;
-      const errText = sanitizeProviderError(out.error || (codeNum ? `HTTP ${codeNum}` : 'fără răspuns'));
-      const isTimeout = errText.toLowerCase().includes('timeout');
-      const isCooldownCode = codeNum === 429 || codeNum === 401 || codeNum === 403 || codeNum === 404 || isTimeout;
-      if (isCooldownCode) {
-        const blockMs = codeNum === 401 || codeNum === 403 ? 5 * 60_000 : cooldownDurationMs;
-        setProviderCooldown(cand.id, codeNum ? `HTTP ${codeNum}` : 'timeout', errText, blockMs);
+      try {
+        const out = await cand.execute();
+        if (out.text && out.text.trim()) {
+          markProviderTestResult(cand.id, true);
+          return {
+            ok: true,
+            text: out.text.trim(),
+            modelUsed: out.modelUsed,
+            providerId: cand.id,
+            attemptsLog,
+          };
+        }
+
+        const codeNum = out.status;
+        const errText = sanitizeProviderError(out.error || (codeNum ? `HTTP ${codeNum}` : 'fără răspuns'));
+        const isTimeout = errText.toLowerCase().includes('timeout');
+        const isCooldownCode = codeNum === 429 || codeNum === 401 || codeNum === 403 || codeNum === 404 || isTimeout;
+        if (isCooldownCode) {
+          const blockMs = codeNum === 401 || codeNum === 403 ? 5 * 60_000 : cooldownDurationMs;
+          setProviderCooldown(cand.id, codeNum ? `HTTP ${codeNum}` : 'timeout', errText, blockMs);
+        }
+        markProviderTestResult(cand.id, false, errText);
+        attemptsLog.push({ providerId: cand.id, status: codeNum, error: errText });
+      } catch (err: any) {
+        const msg = sanitizeProviderError(err?.message || String(err));
+        const isCooldownErr =
+          msg.includes('429') ||
+          msg.includes('401') ||
+          msg.includes('403') ||
+          msg.includes('404') ||
+          msg.toLowerCase().includes('timeout');
+        if (isCooldownErr) {
+          setProviderCooldown(cand.id, 'err', msg, cooldownDurationMs);
+        }
+        markProviderTestResult(cand.id, false, msg);
+        attemptsLog.push({ providerId: cand.id, error: msg });
       }
-      markProviderTestResult(cand.id, false, errText);
-      attemptsLog.push({ providerId: cand.id, status: codeNum, error: errText });
-    } catch (err: any) {
-      const msg = sanitizeProviderError(err?.message || String(err));
-      const isCooldownErr =
-        msg.includes('429') ||
-        msg.includes('401') ||
-        msg.includes('403') ||
-        msg.includes('404') ||
-        msg.toLowerCase().includes('timeout');
-      if (isCooldownErr) {
-        setProviderCooldown(cand.id, 'err', msg, cooldownDurationMs);
-      }
-      markProviderTestResult(cand.id, false, msg);
-      attemptsLog.push({ providerId: cand.id, error: msg });
     }
+
+    lastAttemptsLog = attemptsLog;
   }
 
-  return { ok: false, attemptsLog };
+  return { ok: false, attemptsLog: lastAttemptsLog };
 }
 
 /**
