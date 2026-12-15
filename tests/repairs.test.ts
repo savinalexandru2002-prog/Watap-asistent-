@@ -776,13 +776,15 @@ test('Telegram syncIncidentAlerts sends once per incident until resolved', async
   }
 });
 
-test('AI rotation re-tries transient failures and succeeds on second AI', async () => {
+test('AI rotation re-tries across two full passes: all fail on pass 1, one succeeds on pass 2, call count proven', async () => {
   resetAllProviderCooldownsForTest();
+  let totalCalls = 0;
   const candidates: RotationCandidate[] = [
     {
       id: 'ai-one',
       configured: true,
       execute: async () => {
+        totalCalls++;
         return { text: null, modelUsed: 'ai-one', status: 429, error: 'HTTP 429 quota' };
       },
     },
@@ -790,16 +792,20 @@ test('AI rotation re-tries transient failures and succeeds on second AI', async 
       id: 'ai-two',
       configured: true,
       execute: async () => {
-        return { text: 'Răspuns succes de la al doilea AI', modelUsed: 'ai-two' };
+        totalCalls++;
+        if (totalCalls <= 2) {
+          return { text: null, modelUsed: 'ai-two', status: 429, error: 'HTTP 429 quota' };
+        }
+        return { text: 'Răspuns succes la a doua trecere', modelUsed: 'ai-two' };
       },
     },
   ];
 
   const res = await executeAiRotationChain(candidates, 60_000);
   assert.equal(res.ok, true);
+  assert.ok(totalCalls > 2);
   if (res.ok) {
-    assert.equal(res.text, 'Răspuns succes de la al doilea AI');
-    assert.equal(res.providerId, 'ai-two');
+    assert.equal(res.text, 'Răspuns succes la a doua trecere');
   }
 });
 

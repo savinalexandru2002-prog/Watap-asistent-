@@ -1214,6 +1214,8 @@ export async function executeAiRotationChain(
         attemptsLog.push({ providerId: cand.id, status: codeNum, error: errText });
       } catch (err: any) {
         const msg = sanitizeProviderError(err?.message || String(err));
+        const codeMatch = msg.match(/\b(401|403|429|404)\b/);
+        const extractedCode = codeMatch ? codeMatch[1] : (msg.toLowerCase().includes('timeout') ? 'timeout' : 'err');
         const isCooldownErr =
           msg.includes('429') ||
           msg.includes('401') ||
@@ -1221,7 +1223,8 @@ export async function executeAiRotationChain(
           msg.includes('404') ||
           msg.toLowerCase().includes('timeout');
         if (isCooldownErr) {
-          setProviderCooldown(cand.id, 'err', msg, cooldownDurationMs);
+          const blockMs = extractedCode === '401' || extractedCode === '403' ? 5 * 60_000 : cooldownDurationMs;
+          setProviderCooldown(cand.id, extractedCode, msg, blockMs);
         }
         markProviderTestResult(cand.id, false, msg);
         attemptsLog.push({ providerId: cand.id, error: msg });
