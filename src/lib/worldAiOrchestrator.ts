@@ -530,13 +530,46 @@ async function callPollinationsDirectDetailed(
   prompt: string,
   systemInstruction?: string
 ): Promise<OpenAICallOutcome> {
-  return await callOpenAICompatibleDetailed(
-    'https://text.pollinations.ai/openai',
-    undefined,
-    'openai',
-    prompt,
-    systemInstruction
-  );
+  const fullPrompt = systemInstruction ? `${systemInstruction}\n\n${prompt}` : prompt;
+  const candidates = [
+    { url: 'https://text.pollinations.ai/openai', body: { model: 'gpt-4o-mini', messages: [{ role: 'user', content: fullPrompt }] } },
+    { url: 'https://text.pollinations.ai/', body: { prompt: fullPrompt, model: 'openai' } },
+    { url: 'https://text.pollinations.ai/openai', body: { model: 'openai', messages: [{ role: 'user', content: fullPrompt }] } },
+  ];
+
+  for (const cand of candidates) {
+    try {
+      const res = await fetch(cand.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(cand.body),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (res.ok) {
+        const json: any = await res.json().catch(() => null);
+        const text = json?.choices?.[0]?.message?.content || json?.text || (typeof json === 'string' ? json : null);
+        if (text && typeof text === 'string' && text.trim()) {
+          return { text: text.trim(), status: res.status };
+        }
+      }
+    } catch {}
+  }
+
+  try {
+    const encoded = encodeURIComponent(fullPrompt);
+    const getRes = await fetch(`https://text.pollinations.ai/${encoded}?model=gpt-4o-mini`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(8000),
+    });
+    if (getRes.ok) {
+      const rawText = await getRes.text();
+      if (rawText && rawText.trim() && !rawText.includes('402') && !rawText.includes('400')) {
+        return { text: rawText.trim(), status: getRes.status };
+      }
+    }
+  } catch {}
+
+  return { text: null, status: 402, error: 'Pollinations endpoint indisponibil (limită 402 sau model invalid)' };
 }
 
 async function callOpenSourcePollinations(
