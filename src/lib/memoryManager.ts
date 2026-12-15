@@ -676,3 +676,108 @@ export function restoreConfinedFileBackup(workspaceRoot: string, backups: FileBa
     }
   }
 }
+
+const LOCAL_STATE_DIR_NAME = '.alexia-local-state';
+const SECRET_FIELD_KEY_REGEX = /(?:api[_-]?key|secret|token|password|passwd|auth|credential|creds|session|cookie|private[_-]?key|owner[_-]?phone|owner[_-]?email|telegram[_-]?bot|zrok[_-]?token|baileys)/i;
+
+export function sanitizeNonSecretBackupValue(value: unknown, depth: number = 0): unknown {
+  if (depth > 8) return '[TRUNCATED]';
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') {
+    return value
+      .replace(/\bAIza[0-9A-Za-z\-_]{20,}\b/g, '[REDACTED_KEY]')
+      .replace(/\bAQ\.[0-9A-Za-z\-_]{20,}\b/g, '[REDACTED_KEY]')
+      .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{20,}\b/g, '[REDACTED_TOKEN]')
+      .replace(/\bgithub_pat_[0-9A-Za-z_]{20,}\b/g, '[REDACTED_TOKEN]')
+      .replace(/\bsk-(?:or-v1-)?[0-9A-Za-z\-_]{16,}\b/g, '[REDACTED_KEY]')
+      .replace(/\bBearer\s+[0-9A-Za-z\-._~+/]+=*/gi, 'Bearer [REDACTED]')
+      .replace(/\+\d{8,15}/g, '[REDACTED_PHONE]');
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (Array.isArray(value)) {
+    return value.slice(0, 250).map((item) => sanitizeNonSecretBackupValue(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (SECRET_FIELD_KEY_REGEX.test(k)) continue;
+      out[k] = sanitizeNonSecretBackupValue(v, depth + 1);
+    }
+    return out;
+  }
+  return String(value);
+}
+
+export function saveSafeLocalFallbackSnapshot(
+  workspaceRoot: string,
+  snapshotName: string,
+  payload: unknown
+): { ok: boolean; filePath?: string; error?: string } {
+  const safeFileName = String(snapshotName || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_.-]/g, '_')
+    .replace(/^\.+/, '');
+  if (!safeFileName) {
+    return { ok: false, error: 'Nume snapshot invalid.' };
+  }
+  const relPath = `${LOCAL_STATE_DIR_NAME}/${safeFileName}.json`;
+  const check = isConfinedSafeWorkspaceFile(workspaceRoot, relPath);
+  if (!check.ok || !check.absPath) {
+    return { ok: false, error: check.reason || 'Cale locală respinsă.' };
+  }
+  try {
+    const sanitized = sanitizeNonSecretBackupValue(payload);
+    fs.mkdirSync(path.dirname(check.absPath), { recursive: true });
+    fs.writeFileSync(
+      check.absPath,
+      JSON.stringify(
+        {
+          savedAt: new Date().toISOString(),
+          sanitized: true,
+          payload: sanitized,
+        },
+        null,
+        2
+      ),
+      'utf-8'
+    );
+    return { ok: true, filePath: relPath };
+  } catch (err: any) {
+    return { ok: false, error: String(err?.message || 'Eroare scriere backup local.') };
+  }
+}
+
+export function loadSafeLocalFallbackSnapshot<T = any>(
+  workspaceRoot: string,
+  snapshotName: string
+): { ok: boolean; payload?: T; savedAt?: string; error?: string } {
+  const safeFileName = String(snapshotName || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_.-]/g, '_')
+    .replace(/^\.+/, '');
+  if (!safeFileName) {
+    return { ok: false, error: 'Nume snapshot invalid.' };
+  }
+  const relPath = `${LOCAL_STATE_DIR_NAME}/${safeFileName}.json`;
+  const check = isConfinedSafeWorkspaceFile(workspaceRoot, relPath);
+  if (!check.ok || !check.absPath) {
+    return { ok: false, error: check.reason || 'Cale locală respinsă.' };
+  }
+  if (!fs.existsSync(check.absPath)) {
+    return { ok: false, error: 'Nu există backup local salvat.' };
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(check.absPath, 'utf-8'));
+    if (!parsed || typeof parsed !== 'object' || !('payload' in parsed)) {
+      return { ok: false, error: 'Format backup local invalid.' };
+    }
+    return {
+      ok: true,
+      payload: parsed.payload as T,
+      savedAt: typeof parsed.savedAt === 'string' ? parsed.savedAt : undefined,
+    };
+  } catch (err: any) {
+    return { ok: false, error: String(err?.message || 'Eroare citire backup local.') };
+  }
+}
+

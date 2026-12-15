@@ -29,7 +29,12 @@ import {
   getAllGeminiKeys,
   setGeminiKeyCooldown,
   isGeminiKeyInCooldown,
+  callGeminiSafe,
+  getGeminiDiagnostics,
+  __setGeminiClientFactoryForTest,
+  GEMINI_TEXT_MODELS,
   callPollinationsDirectDetailed,
+  callOpenSourcePollinationsDetailed,
   callGitHubModelsDirectOnly,
   getGithubModelsDiagnostics,
   runAutonomousAiCouncilReview,
@@ -53,11 +58,15 @@ import {
   isConfinedSafeWorkspaceFile,
   validateTelegramCodeWriteSafety,
   summarizeNightWindowLogs,
+  saveSafeLocalFallbackSnapshot,
+  loadSafeLocalFallbackSnapshot,
 } from '../src/lib/memoryManager.ts';
 import {
   getSetting,
   setSetting,
   getSettingSyncStatus,
+  getUnsyncedSettingKeys,
+  flushPendingSettingsToDb,
   __setSettingsAdapterForTest,
   __clearMemorySettingsForTest,
 } from '../src/db/settings.ts';
@@ -350,8 +359,11 @@ test('AI registry & orchestrator honesty: no invented models, unconfigured retur
   const models = providers.map((p) => p.model);
 
   assert.ok(!models.includes('gemini-4-hydrogen'));
-  assert.ok(!models.includes('gemini-3.5-flash-lite'));
+  assert.ok(!models.includes('gemini-2.5-flash'));
+  assert.ok(!models.includes('gemini-2.5-flash-lite'));
+  assert.ok(!models.includes('gemini-1.5-flash'));
   assert.ok(!models.includes('meta-muse/muse-inn-plus'));
+  assert.ok(models.some((m) => m.includes('gemini-3.5-flash-lite') && m.includes('gemini-3.8-flash')));
 
   const muse = providers.find((p) => p.id === 'muse');
   assert.ok(muse);
@@ -1339,6 +1351,251 @@ test('Tunnel sanitization hides secrets/tokens and Cloudflare fallback requires 
   }
 });
 
+test('Gemini HTTP 404 on gemini-3.5-flash-lite falls back to gemini-3.8-flash without cooling down the key', async () => {
+  const prevK1 = process.env.GEMINI_API_KEY_1;
+  const prevK = process.env.GEMINI_API_KEY;
+  const prevKeys = process.env.GEMINI_API_KEYS;
+  const testKey = 'AIzaSyFakeUnitTestKeyFor404ModelFallback1234';
+  process.env.GEMINI_API_KEY_1 = testKey;
+  delete process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEYS;
+  resetAllProviderCooldownsForTest();
 
+  const modelsTried: string[] = [];
+  __setGeminiClientFactoryForTest((() => ({
+    models: {
+      async generateContent(args: { model: string }) {
+        modelsTried.push(args.model);
+        if (args.model === 'gemini-3.5-flash-lite') {
+          throw new Error('404 NOT_FOUND: models/gemini-3.5-flash-lite is not found');
+        }
+        if (args.model === 'gemini-3.8-flash') {
+          return { text: 'Salut de la gemini-3.8-flash!' };
+        }
+        throw new Error(`Unexpected model ${args.model}`);
+      },
+    },
+  })) as any);
 
+  try {
+    const res = await callGeminiSafe(
+      null,
+      ['gemini-3.5-flash-lite', 'gemini-3.8-flash'],
+      new Set<string>(),
+      'Salut',
+      'Răspunde scurt.'
+    );
 
+    assert.ok(res);
+    assert.equal(res.text, 'Salut de la gemini-3.8-flash!');
+    assert.equal(res.modelId, 'gemini-3.8-flash');
+    assert.deepEqual(modelsTried, ['gemini-3.5-flash-lite', 'gemini-3.8-flash']);
+    assert.equal(isGeminiKeyInCooldown(testKey), false);
+
+    const gemDiags = getGeminiDiagnostics();
+    assert.ok(gemDiags.some((d) => d.model === 'gemini-3.5-flash-lite' && d.statusCode === 'HTTP 404'));
+    assert.ok(gemDiags.some((d) => d.model === 'gemini-3.8-flash' && d.statusCode === 'HTTP 200'));
+    assert.equal(JSON.stringify(gemDiags).includes(testKey), false);
+    assert.deepEqual(Array.from(GEMINI_TEXT_MODELS), ['gemini-3.5-flash-lite', 'gemini-3.8-flash']);
+  } finally {
+    __setGeminiClientFactoryForTest(null);
+    resetAllProviderCooldownsForTest();
+    if (prevK1 === undefined) delete process.env.GEMINI_API_KEY_1; else process.env.GEMINI_API_KEY_1 = prevK1;
+    if (prevK === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = prevK;
+    if (prevKeys === undefined) delete process.env.GEMINI_API_KEYS; else process.env.GEMINI_API_KEYS = prevKeys;
+  }
+});
+
+test('Pollinations HTTP 400 checks public catalog, preserves HTTP 400 errorCode, and never shows netestat', async () => {
+  const origFetch = globalThis.fetch;
+  resetAllProviderCooldownsForTest();
+  let catalogQueried = false;
+  let modelsRequested: string[] = [];
+
+  try {
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = String(input);
+      if (url.endsWith('/models')) {
+        catalogQueried = true;
+        return new Response(JSON.stringify([{ name: 'mistral' }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('text.pollinations.ai/openai') && init?.method === 'POST') {
+        const parsed = JSON.parse(init.body);
+        modelsRequested.push(parsed.model);
+        return new Response('Invalid model parameter', { status: 400 });
+      }
+      return new Response('Invalid request', { status: 400 });
+    }) as any;
+
+    const detailed = await callOpenSourcePollinationsDetailed('Test Pollinations 400');
+    assert.equal(detailed.text, null);
+    assert.equal(detailed.status, 400);
+    assert.equal(catalogQueried, true);
+    assert.ok(modelsRequested.includes('openai'));
+    assert.ok(modelsRequested.includes('mistral'));
+
+    const statuses = getWorldAiProvidersStatus();
+    const openSrc = statuses.find((p) => p.id === 'opensource');
+    assert.ok(openSrc);
+    assert.equal(openSrc.lastTestPassed, false);
+    assert.equal(openSrc.errorCode, 'HTTP 400');
+    assert.equal(openSrc.trafficState, 'yellow');
+    assert.ok(openSrc.lastVerifiedAt);
+  } finally {
+    globalThis.fetch = origFetch;
+    resetAllProviderCooldownsForTest();
+  }
+});
+
+test('AI Council counts ALL attempted AI calls including failures in totalAiCallsAttempted & proposerResults', async () => {
+  const origFetch = globalThis.fetch;
+  const prevG = process.env.GEMINI_API_KEY;
+  const prevG1 = process.env.GEMINI_API_KEY_1;
+  const prevKeys = process.env.GEMINI_API_KEYS;
+  const prevGroq = process.env.GROQ_API_KEY;
+  const prevOr = process.env.OPENROUTER_API_KEY;
+
+  delete process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY_1;
+  delete process.env.GEMINI_API_KEYS;
+  process.env.GROQ_API_KEY = 'gsk_unit_test_failing_key_123';
+  process.env.OPENROUTER_API_KEY = 'sk-or-unit-test-working-key_456';
+  resetAllProviderCooldownsForTest();
+
+  try {
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      if (url.includes('api.groq.com')) {
+        return new Response('Rate limited', { status: 429 });
+      }
+      if (url.includes('openrouter.ai')) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    title: 'Fix propus',
+                    cause: 'Groq 429',
+                    reason: 'Fallback pe OpenRouter',
+                    safePatch: null,
+                    expectedImpact: 'Stabil',
+                    romanianaCheck: 'ok',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('text.pollinations.ai')) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              { message: { content: JSON.stringify({ verdict: 'APROB', reason: 'Validat încrucișat.' }) } },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('Unauthorized', { status: 401 });
+    }) as any;
+
+    const council = await runAutonomousAiCouncilReview({
+      ai: null,
+      unavailableIds: new Set<string>(),
+      diagnosisContext: 'Test contorizare apeluri eșuate și reușite',
+    });
+
+    const groqMember = council.proposerResults.find((m) => m.providerId === 'groq');
+    const orMember = council.proposerResults.find((m) => m.providerId === 'openrouter');
+    assert.ok(groqMember && groqMember.ok === false);
+    assert.ok(orMember && orMember.ok === true);
+    assert.ok(council.failedAiCallsCount >= 1);
+    assert.ok(council.totalAiCallsAttempted >= council.participatingEngines.length + council.failedAiCallsCount);
+  } finally {
+    resetAllProviderCooldownsForTest();
+    globalThis.fetch = origFetch;
+    if (prevG !== undefined) process.env.GEMINI_API_KEY = prevG; else delete process.env.GEMINI_API_KEY;
+    if (prevG1 !== undefined) process.env.GEMINI_API_KEY_1 = prevG1; else delete process.env.GEMINI_API_KEY_1;
+    if (prevKeys !== undefined) process.env.GEMINI_API_KEYS = prevKeys; else delete process.env.GEMINI_API_KEYS;
+    if (prevGroq !== undefined) process.env.GROQ_API_KEY = prevGroq; else delete process.env.GROQ_API_KEY;
+    if (prevOr !== undefined) process.env.OPENROUTER_API_KEY = prevOr; else delete process.env.OPENROUTER_API_KEY;
+  }
+});
+
+test('Unsynced cache retention: getSetting preserves unsaved value on DB null and flushes cleanly when DB recovers', async () => {
+  __clearMemorySettingsForTest();
+  let dbStore: Record<string, string> = {};
+  let dbWriteDown = true;
+
+  __setSettingsAdapterForTest({
+    async readFromDb(key: string) {
+      return key in dbStore ? dbStore[key] : null;
+    },
+    async writeToDb(key: string, value: string) {
+      if (dbWriteDown) throw new Error('Simulated DB outage');
+      dbStore[key] = value;
+    },
+  });
+
+  try {
+    // 1. Write fails while DB is down -> dbSynced=false
+    const ok1 = await setSetting('journal_key', 'unsaved_local_journal');
+    assert.equal(ok1, false);
+    assert.equal(getSettingSyncStatus('journal_key').dbSynced, false);
+    assert.ok(getUnsyncedSettingKeys().includes('journal_key'));
+
+    // 2. Subsequent getSetting when DB still returns null must NOT delete unsaved cache!
+    const valWhileDown = await getSetting('journal_key');
+    assert.equal(valWhileDown, 'unsaved_local_journal');
+    assert.equal(getSettingSyncStatus('journal_key').dbSynced, false);
+
+    // 3. DB recovers -> getSetting / flushPendingSettingsToDb pushes unsynced value to DB and marks dbSynced=true
+    dbWriteDown = false;
+    const valOnRecovery = await getSetting('journal_key');
+    assert.equal(valOnRecovery, 'unsaved_local_journal');
+    assert.equal(dbStore['journal_key'], 'unsaved_local_journal');
+    assert.equal(getSettingSyncStatus('journal_key').dbSynced, true);
+    assert.equal(getUnsyncedSettingKeys().length, 0);
+
+    // Also test explicit flushPendingSettingsToDb
+    dbWriteDown = true;
+    await setSetting('backup_key', 'pending_snap');
+    dbWriteDown = false;
+    const flushed = await flushPendingSettingsToDb();
+    assert.ok(flushed.flushed.includes('backup_key'));
+    assert.equal(dbStore['backup_key'], 'pending_snap');
+  } finally {
+    __setSettingsAdapterForTest(null);
+    __clearMemorySettingsForTest();
+  }
+});
+
+test('Sanitized local fallback backup writes safely inside project and strips all secret keys & phones', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'alexia-local-bak-'));
+  try {
+    const fakeKey = 'AIzaSyTestSecretKeyNeverStoredOnDisk12345';
+    const res = saveSafeLocalFallbackSnapshot(tmpRoot, 'autonomous_daily_journal', {
+      note: `Log test cu ${fakeKey} si +40712345678`,
+      geminiApiKey: 'secret-field-value',
+      entries: [{ cycleId: 'c-1', verdict: 'NEVERIFICAT' }],
+    });
+    assert.equal(res.ok, true);
+
+    const loaded = loadSafeLocalFallbackSnapshot<any>(tmpRoot, 'autonomous_daily_journal');
+    assert.equal(loaded.ok, true);
+    const dumped = JSON.stringify(loaded.payload);
+    assert.equal(dumped.includes(fakeKey), false);
+    assert.equal(dumped.includes('+40712345678'), false);
+    assert.equal(dumped.includes('secret-field-value'), false);
+    assert.ok(dumped.includes('[REDACTED_KEY]'));
+    assert.ok(dumped.includes('[REDACTED_PHONE]'));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

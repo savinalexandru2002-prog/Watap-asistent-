@@ -21,12 +21,14 @@ import makeWASocket, {
 import pino from 'pino';
 import QRCode from 'qrcode';
 
-import { getSetting, setSetting } from './src/db/settings.ts';
+import { getSetting, setSetting, flushPendingSettingsToDb, getUnsyncedSettingKeys } from './src/db/settings.ts';
 import { pingDatabase, resetPool } from './src/db/index.ts';
 import { saveWaMessage, getRecentWaMessages, countWaMessages } from './src/db/messages.ts';
 import {
+  GEMINI_TEXT_MODELS,
   getWorldAiProvidersStatus,
   getGithubModelsDiagnostics,
+  getGeminiDiagnostics,
   runWorldAiSwarm,
   runSingleAiReply,
   runGlobalAiSelfRepairEngine,
@@ -97,6 +99,8 @@ import {
   summarizeNightWindowLogs,
   createConfinedFileBackup,
   restoreConfinedFileBackup,
+  saveSafeLocalFallbackSnapshot,
+  loadSafeLocalFallbackSnapshot,
 } from './src/lib/memoryManager.ts';
 
 const execFileAsync = promisify(execFile);
@@ -1104,7 +1108,8 @@ async function initWhatsAppSocket() {
 
         // 3. Voice Note Transcription (doar cu cheie Gemini și doar după trecerea filtrului pre-AI)
         if (hasAudio && !body) {
-          if (!ai || getAllGeminiKeys().length === 0) {
+          const mediaGeminiKeys = getAllGeminiKeys();
+          if (mediaGeminiKeys.length === 0) {
             continue;
           }
           try {
@@ -1116,25 +1121,52 @@ async function initWhatsAppSocket() {
               { logger: pino({ level: 'silent' }), reuploadRequest: (sock as any).updateMediaMessage }
             );
             if (audioBuffer) {
-              const res = await ai.models.generateContent({
-                model: 'gemini-2.5-flash',
-                contents: [
-                  {
-                    inlineData: {
-                      data: audioBuffer.toString('base64'),
-                      mimeType: inner?.audioMessage?.mimetype || 'audio/ogg; codecs=opus',
-                    },
-                  },
-                  'Transcrie exact în limba română mesajul audio. Răspunde exclusiv cu textul transcris, fără introduceri sau comentarii.',
-                ],
-              });
-              if (res.text && res.text.trim()) {
-                body = res.text.trim();
+              let transcribed = '';
+              let lastErr: any = null;
+              outerAudioLoop: for (let kIdx = 0; kIdx < mediaGeminiKeys.length; kIdx++) {
+                const client = new GoogleGenAI({
+                  apiKey: mediaGeminiKeys[kIdx],
+                  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+                });
+                for (const modelName of GEMINI_TEXT_MODELS) {
+                  try {
+                    const res = await client.models.generateContent({
+                      model: modelName,
+                      contents: [
+                        {
+                          inlineData: {
+                            data: audioBuffer.toString('base64'),
+                            mimeType: inner?.audioMessage?.mimetype || 'audio/ogg; codecs=opus',
+                          },
+                        },
+                        'Transcrie exact în limba română mesajul audio. Răspunde exclusiv cu textul transcris, fără introduceri sau comentarii.',
+                      ],
+                    });
+                    if (res.text && res.text.trim()) {
+                      transcribed = res.text.trim();
+                      break outerAudioLoop;
+                    }
+                  } catch (modelErr: any) {
+                    lastErr = modelErr;
+                    const errStr = String(modelErr?.message || modelErr || '');
+                    const is404 = /\b404\b|NOT_FOUND|no longer available|not found/i.test(errStr);
+                    if (is404) {
+                      addWaLog(`⚠️ Transcriere voce ${modelName} HTTP 404 (cheia #${kIdx + 1}) — trec la modelul următor.`);
+                      continue;
+                    }
+                    break;
+                  }
+                }
+              }
+              if (transcribed) {
+                body = transcribed;
                 addWaLog(`🎙️ Transcriere voce reușită: "${body.slice(0, 50)}..."`);
+              } else if (lastErr) {
+                throw lastErr;
               }
             }
           } catch (e: any) {
-            addWaLog(`⚠️ Transcriere vocală eșuată: ${e?.message || e}. Nu se inventează text.`);
+            addWaLog(`⚠️ Transcriere vocală eșuată: ${sanitizeProviderError(e?.message || String(e))}. Nu se inventează text.`);
           }
           if (!body) continue;
 
@@ -1164,7 +1196,8 @@ async function initWhatsAppSocket() {
 
         // 4. Image Vision Description (doar cu cheie Gemini și doar după trecerea filtrului pre-AI)
         if (hasImage) {
-          if (ai && getAllGeminiKeys().length > 0) {
+          const visionGeminiKeys = getAllGeminiKeys();
+          if (visionGeminiKeys.length > 0) {
             try {
               addWaLog(`📸 Imagine primită de la ${senderName}. Analizez vizual...`);
               const imageBuffer = await downloadMediaMessage(
@@ -1174,26 +1207,52 @@ async function initWhatsAppSocket() {
                 { logger: pino({ level: 'silent' }), reuploadRequest: (sock as any).updateMediaMessage }
               );
               if (imageBuffer) {
-                const res = await ai.models.generateContent({
-                  model: 'gemini-2.5-flash',
-                  contents: [
-                    {
-                      inlineData: {
-                        data: imageBuffer.toString('base64'),
-                        mimeType: inner?.imageMessage?.mimetype || 'image/jpeg',
-                      },
-                    },
-                    `Descrie concis această poză primită pe WhatsApp de la ${senderName}. Dacă are text sau este un obiect specific, explică pe scurt în română pentru a putea formula un răspuns prietenos. ${body ? `Comentariu: "${body}"` : ''}`,
-                  ],
-                });
-                if (res.text && res.text.trim()) {
-                  const imgDesc = res.text.trim();
-                  body = body ? `[Poză: ${imgDesc}] ${body}` : `[Poză trimisă]: ${imgDesc}`;
-                  addWaLog(`📸 Descriere poză reușită: "${imgDesc.slice(0, 50)}..."`);
+                let described = '';
+                let lastVisionErr: any = null;
+                outerVisionLoop: for (let kIdx = 0; kIdx < visionGeminiKeys.length; kIdx++) {
+                  const client = new GoogleGenAI({
+                    apiKey: visionGeminiKeys[kIdx],
+                    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+                  });
+                  for (const modelName of GEMINI_TEXT_MODELS) {
+                    try {
+                      const res = await client.models.generateContent({
+                        model: modelName,
+                        contents: [
+                          {
+                            inlineData: {
+                              data: imageBuffer.toString('base64'),
+                              mimeType: inner?.imageMessage?.mimetype || 'image/jpeg',
+                            },
+                          },
+                          `Descrie concis această poză primită pe WhatsApp de la ${senderName}. Dacă are text sau este un obiect specific, explică pe scurt în română pentru a putea formula un răspuns prietenos. ${body ? `Comentariu: "${body}"` : ''}`,
+                        ],
+                      });
+                      if (res.text && res.text.trim()) {
+                        described = res.text.trim();
+                        break outerVisionLoop;
+                      }
+                    } catch (modelErr: any) {
+                      lastVisionErr = modelErr;
+                      const errStr = String(modelErr?.message || modelErr || '');
+                      const is404 = /\b404\b|NOT_FOUND|no longer available|not found/i.test(errStr);
+                      if (is404) {
+                        addWaLog(`⚠️ Analiză poză ${modelName} HTTP 404 (cheia #${kIdx + 1}) — trec la modelul următor.`);
+                        continue;
+                      }
+                      break;
+                    }
+                  }
+                }
+                if (described) {
+                  body = body ? `[Poză: ${described}] ${body}` : `[Poză trimisă]: ${described}`;
+                  addWaLog(`📸 Descriere poză reușită: "${described.slice(0, 50)}..."`);
+                } else if (lastVisionErr) {
+                  throw lastVisionErr;
                 }
               }
             } catch (e: any) {
-              addWaLog(`⚠️ Descriere poză eșuată: ${e?.message || e}.`);
+              addWaLog(`⚠️ Descriere poză eșuată: ${sanitizeProviderError(e?.message || String(e))}.`);
             }
           } else if (!body) {
             continue;
@@ -1510,6 +1569,9 @@ async function runAutonomousWatchdog() {
     let dbPing = await pingDatabase().catch(() => ({ ok: false, latencyMs: null }));
     if (dbPing.ok) {
       watchdogRepairAttempts.database = 0;
+      if (getUnsyncedSettingKeys().length > 0) {
+        await flushPendingSettingsToDb().catch(() => {});
+      }
     } else if (watchdogRepairAttempts.database < 3) {
       watchdogRepairAttempts.database += 1;
       const attempt = watchdogRepairAttempts.database;
@@ -1531,7 +1593,12 @@ async function runAutonomousWatchdog() {
         verifiedAfter: dbPing.ok,
         status: dbPing.ok ? 'REPAIRED' : 'FAILED',
       });
-      if (dbPing.ok) watchdogRepairAttempts.database = 0;
+      if (dbPing.ok) {
+        watchdogRepairAttempts.database = 0;
+        if (getUnsyncedSettingKeys().length > 0) {
+          await flushPendingSettingsToDb().catch(() => {});
+        }
+      }
     }
 
     // 3. Tunnel (zrok / Cloudflare) Check & Repair if configured for autoStart
@@ -1988,12 +2055,23 @@ export async function getHonestSystemHealth(): Promise<HonestHealthReport> {
   if (process.env.OLLAMA_HOST) reallyConfiguredAis.push('Ollama Local');
   if (process.env.MUSE_API_KEY || process.env.META_MUSE_TOKEN) reallyConfiguredAis.push('Muse AI');
 
+  const liveWorldStatuses = getWorldAiProvidersStatus();
   const verifiedWorking = getVerifiedWorkingProviders();
   if (verifiedWorking.includes('opensource') && !reallyConfiguredAis.includes('Pollinations Open Endpoint')) {
     reallyConfiguredAis.push('Pollinations Open Endpoint');
   }
+  const failedConfiguredProviders = liveWorldStatuses.filter(
+    (p) => p.id !== 'swarm' && p.isDirectKeyConfigured && p.lastTestPassed === false && Boolean(p.errorCode)
+  );
+  const failedSummaryText =
+    failedConfiguredProviders.length > 0
+      ? failedConfiguredProviders
+          .slice(0, 3)
+          .map((p) => `${p.name}: ${p.errorCode}${p.lastVerifiedAt ? ` (${new Date(p.lastVerifiedAt).toLocaleTimeString('ro-RO', { timeZone: 'Europe/Bucharest', hour12: false })})` : ''}`)
+          .join(' · ')
+      : '';
 
-  // Puncte AI doar pentru furnizori testați și funcționali
+  // Puncte AI doar pentru furnizori testați și funcționali în fereastra validă (niciodată verde pe succes expirat)
   const aiReady = verifiedWorking.length > 0;
   const aiPoints = verifiedWorking.length >= 2 ? 25 : verifiedWorking.length === 1 ? 15 : 0;
   const aiLight: 'green' | 'yellow' | 'red' = aiReady
@@ -2038,9 +2116,11 @@ export async function getHonestSystemHealth(): Promise<HonestHealthReport> {
         light: aiLight,
         trafficEmoji: emoji(aiLight),
         status: aiReady
-          ? `${verifiedWorking.length} verificați (${reallyConfiguredAis.length} configurați)`
+          ? `${verifiedWorking.length} verificați (${reallyConfiguredAis.length} configurați${failedSummaryText ? ` · picat: ${failedSummaryText}` : ''})`
+          : failedSummaryText
+          ? `0 verificați · Eșecuri: ${failedSummaryText}`
           : reallyConfiguredAis.length > 0
-          ? `${reallyConfiguredAis.length} configurați (netestați / în așteptare)`
+          ? `${reallyConfiguredAis.length} configurați (în așteptare verificare)`
           : 'Niciun AI cu cheie activă',
         ready: aiReady,
         configuredCount: verifiedWorking.length,
@@ -2103,6 +2183,9 @@ export interface AutonomousDailyCycle {
     targetFile: string;
     diffSnippet: string;
     safePatch?: { file: string; find: string; replace: string } | null;
+    totalAiCallsAttempted?: number;
+    failedAiCallsCount?: number;
+    proposerResults?: Array<{ id: string; name: string; ok: boolean; errorCode?: string | null; durationMs: number }>;
   };
   remyVerdict: {
     engine: string;
@@ -2125,13 +2208,14 @@ export interface AutonomousDailyCycle {
     durationMs: number;
   };
   testsPassed: boolean;
-  realVerificationResults?: { check: string; passed: boolean; output: string }[];
+  realVerificationResults?: { check: string; passed: boolean | null; output: string }[];
   preApprovalTests?: {
     syntaxSafe: boolean;
     noSecretsExposed: boolean;
     noBannedPaths: boolean;
     typescriptTypesValid: boolean | null;
   };
+  dbPersistenceWarning?: string | null;
   approvalStatus: 'auto_applied' | 'pending_user_approval' | 'user_approved' | 'approved_no_patch' | 'rejected_by_remy' | 'rejected_by_owner' | 'rolled_back';
   applied: boolean;
   appliedAt?: string;
@@ -2247,6 +2331,9 @@ async function loadAutonomousPersistedState() {
         const parsed = JSON.parse(rawTgBackups);
         if (Array.isArray(parsed)) telegramCodeBackupsHistory = parsed.slice(0, 15);
       } catch {}
+    } else {
+      const localTg = loadSafeLocalFallbackSnapshot<TelegramCodeBackupRecord[]>(__dirname, 'telegram_code_backups_history');
+      if (localTg.ok && Array.isArray(localTg.payload)) telegramCodeBackupsHistory = localTg.payload.slice(0, 15);
     }
 
     const rawCycleBackups = await getSetting('autonomous_cycle_backups_map');
@@ -2264,6 +2351,9 @@ async function loadAutonomousPersistedState() {
     if (rawJournal) {
       const arr = JSON.parse(rawJournal);
       if (Array.isArray(arr)) dailyJournal = arr;
+    } else {
+      const localJournal = loadSafeLocalFallbackSnapshot<DailyJournalEntry[]>(__dirname, 'autonomous_daily_journal');
+      if (localJournal.ok && Array.isArray(localJournal.payload)) dailyJournal = localJournal.payload;
     }
 
     const rawBudget = await getSetting('autonomous_daily_budget');
@@ -2280,10 +2370,20 @@ async function loadAutonomousPersistedState() {
     }
 
     const rawCycle = await getSetting('autonomous_daily_cycle');
-    if (rawCycle) latestAutonomousCycle = JSON.parse(rawCycle);
+    if (rawCycle) {
+      latestAutonomousCycle = JSON.parse(rawCycle);
+    } else {
+      const localCycle = loadSafeLocalFallbackSnapshot<AutonomousDailyCycle>(__dirname, 'autonomous_daily_cycle');
+      if (localCycle.ok && localCycle.payload) latestAutonomousCycle = localCycle.payload;
+    }
 
     const rawHistory = await getSetting('autonomous_cycles_history');
-    if (rawHistory) autonomousCyclesHistory = JSON.parse(rawHistory);
+    if (rawHistory) {
+      autonomousCyclesHistory = JSON.parse(rawHistory);
+    } else {
+      const localHistory = loadSafeLocalFallbackSnapshot<AutonomousDailyCycle[]>(__dirname, 'autonomous_cycles_history');
+      if (localHistory.ok && Array.isArray(localHistory.payload)) autonomousCyclesHistory = localHistory.payload;
+    }
 
     const rawMem = await getSetting('contact_memories');
     if (rawMem) {
@@ -2362,6 +2462,44 @@ async function loadAutonomousPersistedState() {
   } catch {}
 }
 
+async function persistSettingWithLocalFallback(
+  key: string,
+  serializedValue: string,
+  snapshotPayload?: unknown,
+  localSnapshotName?: string
+): Promise<{ dbOk: boolean; localSaved: boolean; localPath?: string }> {
+  let dbOk = false;
+  try {
+    dbOk = await setSetting(key, serializedValue);
+  } catch {
+    dbOk = false;
+  }
+
+  let localSaved = false;
+  let localPath: string | undefined;
+  if (localSnapshotName) {
+    let payloadToSave = snapshotPayload;
+    if (payloadToSave === undefined) {
+      try {
+        payloadToSave = JSON.parse(serializedValue);
+      } catch {
+        payloadToSave = serializedValue;
+      }
+    }
+    const localRes = saveSafeLocalFallbackSnapshot(__dirname, localSnapshotName, payloadToSave);
+    localSaved = localRes.ok;
+    localPath = localRes.filePath;
+  }
+
+  if (!dbOk) {
+    addWaLog(
+      `⚠️ Baza de date nu a confirmat salvarea pentru "${key}". ${localSaved ? `Copie locală sanitarizată salvată (${localPath}).` : 'Reținut în cache nesincronizat pentru reîncercare.'}`
+    );
+  }
+
+  return { dbOk, localSaved, localPath };
+}
+
 function parseStructuredProposalOutput(
   rawText: string,
   level: number,
@@ -2403,39 +2541,74 @@ function parseStructuredProposalOutput(
   };
 }
 
-async function runRealCodeVerificationChecks(): Promise<{
+export async function runRealCodeVerificationChecks(
+  customRunner?: (cmd: string, args: string[]) => Promise<{ stdout: string; stderr: string }>
+): Promise<{
   allPassed: boolean;
-  results: { check: string; passed: boolean; output: string }[];
+  hasUnverified: boolean;
+  hasFailed: boolean;
+  results: { check: string; passed: boolean | null; status: 'OK' | 'EȘUAT' | 'NEVERIFICAT'; output: string }[];
 }> {
-  const checks: { name: string; cmd: string; args: string[]; optionalIfMissing?: boolean }[] = [
+  const checks: { name: string; cmd: string; args: string[] }[] = [
     { name: 'npm test', cmd: 'npm', args: ['test'] },
     { name: 'tsc --noEmit', cmd: 'npx', args: ['tsc', '--noEmit'] },
     { name: 'vite build', cmd: 'npx', args: ['vite', 'build'] },
     { name: 'bun install --frozen-lockfile', cmd: 'bun', args: ['install', '--frozen-lockfile'] },
   ];
 
-  const results: { check: string; passed: boolean; output: string }[] = [];
+  const results: { check: string; passed: boolean | null; status: 'OK' | 'EȘUAT' | 'NEVERIFICAT'; output: string }[] = [];
   let allPassed = true;
+  let hasUnverified = false;
+  let hasFailed = false;
+
+  const insideNodeTest = Boolean(process.env.NODE_TEST_CONTEXT);
 
   for (const c of checks) {
-    try {
-      const { stdout, stderr } = await execFileAsync(c.cmd, c.args, {
-        cwd: __dirname,
-        timeout: 120_000,
-        maxBuffer: 4 * 1024 * 1024,
+    if (c.name === 'npm test' && insideNodeTest && !customRunner) {
+      allPassed = false;
+      hasUnverified = true;
+      results.push({
+        check: c.name,
+        passed: null,
+        status: 'NEVERIFICAT',
+        output: 'Evitată execuția recursivă în context de test.',
       });
-      const combined = `${stdout || ''}\n${stderr || ''}`.trim().slice(0, 500);
-      results.push({ check: c.name, passed: true, output: combined || 'OK' });
+      continue;
+    }
+    try {
+      const { stdout, stderr } = customRunner
+        ? await customRunner(c.cmd, c.args)
+        : await execFileAsync(c.cmd, c.args, {
+            cwd: __dirname,
+            timeout: 120_000,
+            maxBuffer: 4 * 1024 * 1024,
+          });
+      const combined = sanitizeProviderError(`${stdout || ''}\n${stderr || ''}`.trim().slice(0, 500));
+      results.push({ check: c.name, passed: true, status: 'OK', output: combined || 'OK' });
     } catch (err: any) {
       allPassed = false;
-      const errOut = sanitizeProviderError(
-        `${err?.stdout || ''}\n${err?.stderr || ''}\n${err?.message || String(err)}`.trim().slice(0, 500)
-      );
-      results.push({ check: c.name, passed: false, output: errOut || 'Eroare execuție' });
+      const errCode = String(err?.code || '');
+      const rawMsg = `${err?.stdout || ''}\n${err?.stderr || ''}\n${err?.message || String(err)}`.trim();
+      const missingBinary =
+        errCode === 'ENOENT' ||
+        /command not found|not found|ENOENT|spawn .* ENOENT/i.test(rawMsg);
+      if (missingBinary) {
+        hasUnverified = true;
+        results.push({
+          check: c.name,
+          passed: null,
+          status: 'NEVERIFICAT',
+          output: `Instrument indisponibil în mediul curent (${c.cmd})`,
+        });
+      } else {
+        hasFailed = true;
+        const errOut = sanitizeProviderError(rawMsg.slice(0, 500));
+        results.push({ check: c.name, passed: false, status: 'EȘUAT', output: errOut || 'Eroare execuție' });
+      }
     }
   }
 
-  return { allPassed, results };
+  return { allPassed, hasUnverified, hasFailed, results };
 }
 
 export async function runAutonomousDailyCycle(isManual: boolean = false): Promise<AutonomousDailyCycle> {
@@ -2552,21 +2725,23 @@ export async function runAutonomousDailyCycle(isManual: boolean = false): Promis
   const proposerSucceeded = Boolean(council.proposalRaw);
   const proposerText = council.proposalRaw || `Niciun AI configurat nu a răspuns (${council.proposerFailedAttempts.join('; ') || 'indisponibil'}).`;
   const parsedProp = parseStructuredProposalOutput(proposerText, autonomousCurrentLevel, githubCheck);
-  const aiCallsThisCycle = Math.max(1, council.participatingEngines.length);
+  // Contorizăm TOATE încercările AI din Consiliu (inclusiv eșecurile), nu doar pe cei reușiți
+  const aiCallsThisCycle = Math.max(1, Number(council.totalAiCallsAttempted || council.participatingEngines.length || 1));
+  autonomousBudgetUsedToday += aiCallsThisCycle;
+  const budgetOk = autonomousBudgetUsedToday <= autonomousDailyBudgetLimit;
 
-  // Real Pre-Approval Automated Checks (zero hardcoded true values!)
-  const preTestsRun: string[] = [];
-  let tscValidReal: boolean | null = null;
-  let tscErrorCode: string | null = null;
-  try {
-    await execFileAsync('npx', ['tsc', '--noEmit'], { cwd: __dirname, timeout: 60_000, maxBuffer: 4 * 1024 * 1024 });
-    tscValidReal = true;
-    preTestsRun.push('tsc --noEmit (OK)');
-  } catch (tscErr: any) {
-    tscValidReal = false;
-    tscErrorCode = 'TSC_ERROR';
-    preTestsRun.push(`tsc --noEmit (PICAT: ${sanitizeProviderError(String(tscErr?.message || 'err')).slice(0, 60)})`);
-  }
+  // Real Pre-Approval Automated Checks (npm test, tsc, vite build, bun install --frozen-lockfile — fără valori inventate!)
+  const realChecksRun = await runRealCodeVerificationChecks();
+  const preTestsRun: string[] = realChecksRun.results.map(
+    (r) => `${r.check}: ${r.status}${r.passed === false ? ` (${r.output.slice(0, 50)})` : ''}`
+  );
+  const tscEntry = realChecksRun.results.find((r) => r.check === 'tsc --noEmit');
+  const tscValidReal: boolean | null = tscEntry ? tscEntry.passed : null;
+  let verificationErrorCode: string | null = realChecksRun.hasFailed
+    ? 'VERIFICARE_PICATA'
+    : realChecksRun.hasUnverified
+    ? 'NEVERIFICAT_MEDIUL_CURENT'
+    : null;
 
   const secretPattern = /(AIza[A-Za-z0-9_-]{20,}|AQ\.[A-Za-z0-9_\.-]{12,}|ghp_[A-Za-z0-9]{15,}|gho_[A-Za-z0-9]{15,}|github_pat_[A-Za-z0-9_]{15,}|sk-[A-Za-z0-9_-]{15,})/i;
   const recentLogsBlob = [
@@ -2616,40 +2791,57 @@ export async function runAutonomousDailyCycle(isManual: boolean = false): Promis
     noBannedPaths,
     typescriptTypesValid: tscValidReal,
   };
-  const preApprovalPassed = Boolean(syntaxSafe && noSecretsExposed && noBannedPaths && tscValidReal === true);
+  const policyChecksPassed = Boolean(
+    syntaxSafe && noSecretsExposed && noBannedPaths && noBaileysOrEnvInGitPassed && noFakeAisPassed && budgetOk
+  );
+  const preApprovalPassed = Boolean(policyChecksPassed && realChecksRun.allPassed);
 
-  // 4. REMY VERIFICATORUL CINSTIT (rol intern în echipa Alexiei, nu Muse real; verdict cu dovadă)
+  // 4. REMY VERIFICATORUL CINSTIT (rol intern în echipa Alexiei, nu Muse real; verdict cu dovadă completă)
   const tRemy0 = Date.now();
   const verifiedAtStr = new Date().toLocaleTimeString('ro-RO', { timeZone: 'Europe/Bucharest', hour12: false });
   let remyVerdictType: 'APROB' | 'RESPING' | 'NEVERIFICAT' = 'NEVERIFICAT';
   let remyStatus: 'VERIFICAT' | 'PICAT' | 'NEVERIFICAT' = 'NEVERIFICAT';
   let remyExplanation = '';
   let remyEngineUsed = council.reviewerEngine || 'Verificator Intern Remy (Alexia)';
-  let remyErrorCode: string | null = tscErrorCode;
+  let remyErrorCode: string | null = verificationErrorCode;
 
-  if (!proposerSucceeded) {
+  if (!budgetOk || !noFakeAisPassed || !noSecretsExposed || !noBannedPaths || !noBaileysOrEnvInGitPassed || realChecksRun.hasFailed) {
+    remyVerdictType = 'RESPING';
+    remyStatus = 'PICAT';
+    remyErrorCode = !budgetOk
+      ? 'BUGET_DEPASIT'
+      : !noFakeAisPassed
+      ? 'AI_INVENTAT'
+      : !noSecretsExposed
+      ? 'SECRET_DETECTAT'
+      : !noBannedPaths || !noBaileysOrEnvInGitPassed
+      ? 'CALE_PROTEJATA'
+      : 'VERIFICARE_PICATA';
+    remyEngineUsed = 'Validare Deterministă Remy';
+    remyExplanation = `PICAT (Remy intern Alexia, nu Muse real · cod ${remyErrorCode}): Verificările pre-aprobare/siguranță/buget au picat (${preTestsRun.join(', ')}; buget ${autonomousBudgetUsedToday}/${autonomousDailyBudgetLimit}).`;
+  } else if (!proposerSucceeded) {
     remyVerdictType = 'NEVERIFICAT';
     remyStatus = 'NEVERIFICAT';
     remyErrorCode = 'AI_INDISPONIBIL';
     remyExplanation = 'NEVERIFICAT (Remy intern Alexia, nu Muse real): Niciun AI configurat nu a generat o propunere validă.';
-  } else if (!preApprovalPassed || !noSecretsExposed || !noBannedPaths || !noBaileysOrEnvInGitPassed) {
-    remyVerdictType = 'RESPING';
-    remyStatus = 'PICAT';
-    remyErrorCode = remyErrorCode || (!noSecretsExposed ? 'SECRET_DETECTAT' : 'SIGURANTA_PICAT');
-    remyEngineUsed = 'Validare Deterministă Remy';
-    remyExplanation = `PICAT (Remy intern Alexia, nu Muse real): Verificările pre-aprobare au picat (${preTestsRun.join(', ')}).`;
   } else if (council.reviewVerdict === 'RESPING') {
     remyVerdictType = 'RESPING';
     remyStatus = 'PICAT';
     remyErrorCode = 'AI_REVIEW_RESPING';
     remyExplanation = `PICAT (Remy intern Alexia, nu Muse real · Reviewer ${council.reviewerEngine}): ${council.reviewReason}`;
+  } else if (realChecksRun.hasUnverified || !realChecksRun.allPassed) {
+    remyVerdictType = 'NEVERIFICAT';
+    remyStatus = 'NEVERIFICAT';
+    remyErrorCode = verificationErrorCode || 'TESTE_NERULATE';
+    remyEngineUsed = 'Validare Deterministă Remy';
+    remyExplanation = `NEVERIFICAT (Remy intern Alexia, nu Muse real): Nu se poate da APROB fără toate cele 4 verificări trecute real (${preTestsRun.join(', ')}).`;
   } else {
     const remyInstruction = `Ești Remy, verificatorul intern din echipa Alexiei (nu ești Muse real). Vorbești în română, scurt și direct. Nu inventezi teste sau succese.`;
     const remyEvaluationPrompt = `Evaluează propunerea de Nivel ${autonomousCurrentLevel}:
 Ce schimbă: "${parsedProp.whatChanges.slice(0, 220)}"
 Fișiere: ${parsedProp.filesTouched.join(', ') || 'propunere diagnostic fără modificare fișiere'}
 Reviewer Consiliu (${council.reviewerEngine}): ${council.reviewVerdict} — ${council.reviewReason}
-Verificări reale rulate: ${preTestsRun.join(', ')}. Secrete ascunse: ${noSecretsExposed ? 'DA' : 'NU'}.
+Verificări reale rulate și trecute: ${preTestsRun.join(', ')}. Secrete ascunse: DA. Buget: ${autonomousBudgetUsedToday}/${autonomousDailyBudgetLimit}.
 Sănătate: ${health.score}/100.
 Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT) și justificarea în 2 fraze.`;
 
@@ -2690,11 +2882,15 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
 
   if (remyVerdictType === 'RESPING' && parsedProp.summary && !pastRejectedProposals.includes(parsedProp.summary)) {
     pastRejectedProposals.unshift(parsedProp.summary);
-    setSetting('past_rejected_proposals', JSON.stringify(pastRejectedProposals.slice(0, 20))).catch(() => {});
+    await persistSettingWithLocalFallback('past_rejected_proposals', JSON.stringify(pastRejectedProposals.slice(0, 20))).catch(() => {});
   }
 
-  autonomousBudgetUsedToday = Math.min(autonomousDailyBudgetLimit, autonomousBudgetUsedToday + aiCallsThisCycle);
-  setSetting('autonomous_daily_budget', JSON.stringify({ dateKey: todayKey, used: autonomousBudgetUsedToday })).catch(() => {});
+  await persistSettingWithLocalFallback(
+    'autonomous_daily_budget',
+    JSON.stringify({ dateKey: todayKey, used: autonomousBudgetUsedToday }),
+    { dateKey: todayKey, used: autonomousBudgetUsedToday },
+    'autonomous_daily_budget'
+  );
 
   const approvalStatus: AutonomousDailyCycle['approvalStatus'] =
     remyVerdictType === 'RESPING' ? 'rejected_by_remy' : 'pending_user_approval';
@@ -2736,6 +2932,15 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
       targetFile: parsedProp.filesTouched[0] || 'Niciun fișier modificat automat',
       diffSnippet: '',
       safePatch: null,
+      totalAiCallsAttempted: council.totalAiCallsAttempted,
+      failedAiCallsCount: council.failedAiCallsCount,
+      proposerResults: council.proposerResults.map((m) => ({
+        id: m.providerId,
+        name: m.label,
+        ok: m.ok,
+        errorCode: m.errorCode || null,
+        durationMs: m.durationMs,
+      })),
     },
     remyVerdict: {
       engine: remyEngineUsed,
@@ -2753,11 +2958,12 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
         noFakeAisPassed,
         noSecretsInLogsPassed: noSecretsExposed,
         noBaileysOrEnvInGitPassed,
-        noSwarmAbusePassed: autonomousBudgetUsedToday <= autonomousDailyBudgetLimit,
+        noSwarmAbusePassed: budgetOk,
       },
       durationMs: remyDuration,
     },
     testsPassed: preApprovalPassed,
+    realVerificationResults: realChecksRun.results.map((r) => ({ check: r.check, passed: r.passed, output: r.output })),
     preApprovalTests,
     approvalStatus,
     applied: false,
@@ -2794,11 +3000,16 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
   dailyJournal.unshift(journalEntry);
   if (dailyJournal.length > 60) dailyJournal.pop();
 
-  setSetting('autonomous_daily_cycle', JSON.stringify(cycle)).catch(() => {});
-  setSetting('autonomous_cycles_history', JSON.stringify(autonomousCyclesHistory)).catch(() => {});
-  setSetting('autonomous_daily_journal', JSON.stringify(dailyJournal)).catch(() => {});
+  const [pCycle, pHistory, pJournal] = await Promise.all([
+    persistSettingWithLocalFallback('autonomous_daily_cycle', JSON.stringify(cycle), cycle, 'autonomous_daily_cycle'),
+    persistSettingWithLocalFallback('autonomous_cycles_history', JSON.stringify(autonomousCyclesHistory), autonomousCyclesHistory, 'autonomous_cycles_history'),
+    persistSettingWithLocalFallback('autonomous_daily_journal', JSON.stringify(dailyJournal), dailyJournal, 'autonomous_daily_journal'),
+  ]);
+  if (!pCycle.dbOk || !pHistory.dbOk || !pJournal.dbOk) {
+    cycle.dbPersistenceWarning = 'Baza de date nu a confirmat salvarea completă; jurnalul și ciclul au fost păstrate în backup local sanitarizat.';
+  }
 
-  addWaLog(`🤖 Ciclul zilnic (Remy: ${remyStatus}/${remyVerdictType}, GitHub nou: ${githubIsNewer ? 'DA' : 'NU'}) — Status: ${approvalStatus}, Sănătate ${health.score}/100.`);
+  addWaLog(`🤖 Ciclul zilnic (Remy: ${remyStatus}/${remyVerdictType}, Apeluri Consiliu: ${aiCallsThisCycle}, GitHub nou: ${githubIsNewer ? 'DA' : 'NU'}) — Status: ${approvalStatus}, Sănătate ${health.score}/100.`);
 
   telegramManager
     .sendCycleApprovalNotification({
@@ -2853,10 +3064,10 @@ async function approveAutonomousProposalShared(
     };
   }
 
-  // 1. Backup DB + backup persistent pe disc pentru eventualele fișiere atinse
+  // 1. Backup DB + copie locală sanitarizată + backup persistent pe disc pentru fișiere atinse
   const preBackup = await createBackupSnapshotObject().catch(() => null);
   if (preBackup) {
-    await setSetting('daily_auto_backup', JSON.stringify(preBackup)).catch(() => {});
+    await persistSettingWithLocalFallback('daily_auto_backup', JSON.stringify(preBackup), preBackup, 'daily_auto_backup');
   }
   const filesToBackup = Array.from(
     new Set([
@@ -2871,7 +3082,7 @@ async function approveAutonomousProposalShared(
   const fileBackups = backupRes.backups;
   if (fileBackups.length > 0) {
     autonomousCycleFileBackups[targetCycle.id] = fileBackups;
-    await setSetting('autonomous_cycle_backups_map', JSON.stringify(autonomousCycleFileBackups)).catch(() => {});
+    await persistSettingWithLocalFallback('autonomous_cycle_backups_map', JSON.stringify(autonomousCycleFileBackups));
   }
 
   // 2. Aplicare safePatch doar dacă există concret un patch valid de aplicat
@@ -2901,15 +3112,19 @@ async function approveAutonomousProposalShared(
 
   // 3. Verificare reală completă: npm test, tsc --noEmit, vite build, bun install --frozen-lockfile
   const verification = await runRealCodeVerificationChecks();
-  targetCycle.realVerificationResults = verification.results;
+  targetCycle.realVerificationResults = verification.results.map((r) => ({
+    check: r.check,
+    passed: r.passed,
+    output: r.output,
+  }));
 
   if (!verification.allPassed) {
     if (patchActuallyApplied) {
       restoreConfinedFileBackup(__dirname, fileBackups);
     }
-    const failedNames = verification.results.filter((r) => !r.passed).map((r) => r.check).join(', ');
+    const failedNames = verification.results.filter((r) => r.passed !== true).map((r) => `${r.check}(${r.status})`).join(', ');
     const rb = await rollbackAutonomousProposalShared(
-      `Verificarea reală a eșuat la [${failedNames}]; rollback executat și streak resetat la 0.`,
+      `Verificarea reală nu a trecut complet la [${failedNames}]; rollback executat și streak resetat la 0.`,
       targetCycle.id
     );
     return {
@@ -2923,7 +3138,7 @@ async function approveAutonomousProposalShared(
   // 4. Salvează SHA-ul GitHub cunoscut și marchează sincer dacă a existat sau nu modificare pe disc
   if (targetCycle.githubCheck?.sha) {
     lastKnownGithubSha = targetCycle.githubCheck.sha;
-    await setSetting('last_known_github_sha', lastKnownGithubSha).catch(() => {});
+    await persistSettingWithLocalFallback('last_known_github_sha', lastKnownGithubSha);
   }
 
   targetCycle.applied = patchActuallyApplied;
@@ -2934,8 +3149,8 @@ async function approveAutonomousProposalShared(
     if (lastGoodStreakDate !== todayKey) {
       lastGoodStreakDate = todayKey;
       consecutiveGoodDays += 1;
-      await setSetting('autonomous_consecutive_good_days', String(consecutiveGoodDays)).catch(() => {});
-      await setSetting('autonomous_last_streak_date', lastGoodStreakDate).catch(() => {});
+      await persistSettingWithLocalFallback('autonomous_consecutive_good_days', String(consecutiveGoodDays));
+      await persistSettingWithLocalFallback('autonomous_last_streak_date', lastGoodStreakDate);
     }
   }
   latestAutonomousCycle = targetCycle;
@@ -2943,14 +3158,19 @@ async function approveAutonomousProposalShared(
   const jEntry = dailyJournal.find((j) => j.cycleId === targetCycle.id);
   if (jEntry) {
     jEntry.approvalStatus = targetCycle.approvalStatus;
-    jEntry.testsRun = verification.results.map((r) => `${r.check}: ${r.passed ? 'OK' : 'EȘUAT'}`);
+    jEntry.testsRun = verification.results.map((r) => `${r.check}: ${r.status}`);
     jEntry.testsPassed = true;
     jEntry.consecutiveGoodDays = consecutiveGoodDays;
   }
 
-  await setSetting('autonomous_daily_cycle', JSON.stringify(targetCycle));
-  await setSetting('autonomous_cycles_history', JSON.stringify(autonomousCyclesHistory));
-  await setSetting('autonomous_daily_journal', JSON.stringify(dailyJournal)).catch(() => {});
+  const [saveC, saveH, saveJ] = await Promise.all([
+    persistSettingWithLocalFallback('autonomous_daily_cycle', JSON.stringify(targetCycle), targetCycle, 'autonomous_daily_cycle'),
+    persistSettingWithLocalFallback('autonomous_cycles_history', JSON.stringify(autonomousCyclesHistory), autonomousCyclesHistory, 'autonomous_cycles_history'),
+    persistSettingWithLocalFallback('autonomous_daily_journal', JSON.stringify(dailyJournal), dailyJournal, 'autonomous_daily_journal'),
+  ]);
+  if (!saveC.dbOk || !saveH.dbOk || !saveJ.dbOk) {
+    targetCycle.dbPersistenceWarning = 'Baza de date nu a confirmat salvarea; starea a fost păstrată în copie locală sanitarizată.';
+  }
 
   const msg = patchActuallyApplied
     ? `✅ Modificarea de Nivel ${targetCycle.level} (${targetCycle.id}) a fost aprobată, aplicată și verificată real (${verification.results.map((r) => r.check).join(', ')}) cu backup salvat.`
@@ -3371,7 +3591,7 @@ setInterval(async () => {
       addWaLog('⏰ Ora 08:00 (București) - Backup automat zilnic (cu jurnal, memorii și mementouri) și ciclu autonom...');
       const snap = await createBackupSnapshotObject().catch(() => null);
       if (snap) {
-        await setSetting('daily_auto_backup', JSON.stringify(snap)).catch(() => {});
+        await persistSettingWithLocalFallback('daily_auto_backup', JSON.stringify(snap), snap, 'daily_auto_backup');
       }
       await runAutonomousDailyCycle(false).catch(() => {});
     }
@@ -3494,6 +3714,7 @@ async function startServer() {
         history: autonomousCyclesHistory,
         dailyJournal: dailyJournal.slice(0, 30),
         repairHistory: autoHealHistory.slice(0, 25),
+        unsyncedDbKeys: getUnsyncedSettingKeys(),
       });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message || 'Eroare preluare stare echipă autonomă.' });
@@ -3795,11 +4016,11 @@ async function startServer() {
     }
   });
 
-  // Etapa 1: Backup & Restaurare
+  // Etapa 1: Backup & Restaurare (cu fallback local sanitarizat când DB cade și raportare sinceră a eșecului DB)
   app.get('/api/backup/download', requireAdmin, async (req, res) => {
     try {
       const backupObject = await createBackupSnapshotObject();
-      await setSetting('daily_auto_backup', JSON.stringify(backupObject)).catch(() => {});
+      await persistSettingWithLocalFallback('daily_auto_backup', JSON.stringify(backupObject), backupObject, 'daily_auto_backup');
       res.setHeader('Content-Disposition', `attachment; filename="alexia-backup-${new Date().toISOString().slice(0, 10)}.json"`);
       res.setHeader('Content-Type', 'application/json');
       res.send(JSON.stringify(backupObject, null, 2));
@@ -3811,8 +4032,16 @@ async function startServer() {
   app.get('/api/backup/auto-snapshot', requireAdmin, async (req, res) => {
     try {
       const raw = await getSetting('daily_auto_backup');
-      const snapshot = raw ? JSON.parse(raw) : null;
-      res.json({ success: true, snapshot });
+      if (raw) {
+        return res.json({ success: true, snapshot: JSON.parse(raw), source: 'database' });
+      }
+      const localBak = loadSafeLocalFallbackSnapshot(__dirname, 'daily_auto_backup');
+      res.json({
+        success: true,
+        snapshot: localBak.ok ? localBak.payload : null,
+        source: localBak.ok ? 'local_fallback' : 'none',
+        savedAt: localBak.savedAt,
+      });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message });
     }
@@ -3821,9 +4050,21 @@ async function startServer() {
   app.post('/api/backup/create-auto', requireAdmin, async (req, res) => {
     try {
       const snap = await createBackupSnapshotObject();
-      await setSetting('daily_auto_backup', JSON.stringify(snap));
-      addWaLog('💾 Backup complet salvat în baza de date.');
-      res.json({ success: true, snapshot: snap });
+      const persisted = await persistSettingWithLocalFallback('daily_auto_backup', JSON.stringify(snap), snap, 'daily_auto_backup');
+      if (!persisted.dbOk) {
+        return res.status(503).json({
+          success: false,
+          dbSaved: false,
+          localBackupSaved: persisted.localSaved,
+          localBackupPath: persisted.localPath,
+          error: persisted.localSaved
+            ? `Baza de date nu a confirmat salvarea backup-ului. Copie locală sanitarizată salvată în siguranță (${persisted.localPath}).`
+            : 'Salvarea backup-ului în baza de date și pe disc a eșuat.',
+          snapshot: snap,
+        });
+      }
+      addWaLog('💾 Backup complet salvat în baza de date și în copie locală sanitarizată.');
+      res.json({ success: true, dbSaved: true, localBackupSaved: persisted.localSaved, snapshot: snap });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message });
     }
@@ -3834,69 +4075,90 @@ async function startServer() {
       let backupData = req.body?.backupData || req.body;
       if (req.body?.fromLatestAuto === true) {
         const raw = await getSetting('daily_auto_backup');
-        if (!raw) {
-          return res.status(404).json({ success: false, error: 'Nu există niciun backup automat salvat.' });
+        if (raw) {
+          backupData = JSON.parse(raw);
+        } else {
+          const localBak = loadSafeLocalFallbackSnapshot(__dirname, 'daily_auto_backup');
+          if (!localBak.ok || !localBak.payload) {
+            return res.status(404).json({ success: false, error: 'Nu există niciun backup automat salvat.' });
+          }
+          backupData = localBak.payload;
         }
-        backupData = JSON.parse(raw);
       }
 
       if (!backupData || typeof backupData !== 'object') {
         return res.status(400).json({ success: false, error: 'Format backup invalid.' });
       }
 
+      const failedDbKeys: string[] = [];
+      const saveRestoreKey = async (key: string, val: string, localName?: string, rawObj?: unknown) => {
+        const r = await persistSettingWithLocalFallback(key, val, rawObj, localName);
+        if (!r.dbOk) failedDbKeys.push(key);
+      };
+
       if (backupData.aiSettings) {
-        await setSetting('ai_settings', JSON.stringify(backupData.aiSettings));
+        await saveRestoreKey('ai_settings', JSON.stringify(backupData.aiSettings));
       }
       if (Array.isArray(backupData.vipContacts)) {
-        await setSetting('vip_contacts', JSON.stringify(backupData.vipContacts));
+        await saveRestoreKey('vip_contacts', JSON.stringify(backupData.vipContacts));
       }
       if (Array.isArray(backupData.autonomousCyclesHistory)) {
         autonomousCyclesHistory = backupData.autonomousCyclesHistory;
-        await setSetting('autonomous_cycles_history', JSON.stringify(backupData.autonomousCyclesHistory));
+        await saveRestoreKey('autonomous_cycles_history', JSON.stringify(backupData.autonomousCyclesHistory), 'autonomous_cycles_history', autonomousCyclesHistory);
       }
       if (Array.isArray(backupData.contactMemories)) {
         contactMemoriesMap.clear();
         for (const m of backupData.contactMemories) {
           if (m.phone) contactMemoriesMap.set(m.phone, m);
         }
-        await setSetting('contact_memories', JSON.stringify(backupData.contactMemories));
+        await saveRestoreKey('contact_memories', JSON.stringify(backupData.contactMemories));
       }
       if (Array.isArray(backupData.scheduledMessages)) {
         scheduledMessages.length = 0;
         scheduledMessages.push(...backupData.scheduledMessages);
-        await setSetting('scheduled_messages', JSON.stringify(backupData.scheduledMessages));
+        await saveRestoreKey('scheduled_messages', JSON.stringify(backupData.scheduledMessages));
       }
       if (backupData.dailyQuotaLimits && typeof backupData.dailyQuotaLimits === 'object') {
         for (const k of Object.keys(backupData.dailyQuotaLimits)) {
           if (engineDailyCalls[k]) engineDailyCalls[k].maxPerDay = backupData.dailyQuotaLimits[k];
         }
-        await setSetting('ai_daily_quota_limits', JSON.stringify(backupData.dailyQuotaLimits));
+        await saveRestoreKey('ai_daily_quota_limits', JSON.stringify(backupData.dailyQuotaLimits));
       }
       if (Array.isArray(backupData.dailyJournal)) {
         dailyJournal = backupData.dailyJournal;
-        await setSetting('autonomous_daily_journal', JSON.stringify(backupData.dailyJournal));
+        await saveRestoreKey('autonomous_daily_journal', JSON.stringify(backupData.dailyJournal), 'autonomous_daily_journal', dailyJournal);
       }
       if (backupData.telegramOwnerMemory && typeof backupData.telegramOwnerMemory === 'object') {
         telegramOwnerMemory = backupData.telegramOwnerMemory;
-        await setSetting('telegram_owner_memory', JSON.stringify(backupData.telegramOwnerMemory));
+        await saveRestoreKey('telegram_owner_memory', JSON.stringify(backupData.telegramOwnerMemory));
       }
       if (Array.isArray(backupData.systemReminders)) {
         systemReminders.length = 0;
         systemReminders.push(...backupData.systemReminders);
-        await setSetting('system_reminders', JSON.stringify(backupData.systemReminders));
+        await saveRestoreKey('system_reminders', JSON.stringify(backupData.systemReminders));
       }
       if (Array.isArray(backupData.repairHistory)) {
         autoHealHistory.length = 0;
         autoHealHistory.push(...backupData.repairHistory.slice(0, 50));
-        await setSetting('autonomous_repair_history', JSON.stringify(autoHealHistory));
+        await saveRestoreKey('autonomous_repair_history', JSON.stringify(autoHealHistory));
       }
       if (typeof backupData.consecutiveGoodDays === 'number') {
         consecutiveGoodDays = backupData.consecutiveGoodDays;
-        await setSetting('autonomous_consecutive_good_days', String(consecutiveGoodDays));
+        await saveRestoreKey('autonomous_consecutive_good_days', String(consecutiveGoodDays));
       }
       if (typeof backupData.lastKnownGithubSha === 'string') {
         lastKnownGithubSha = backupData.lastKnownGithubSha;
-        await setSetting('last_known_github_sha', lastKnownGithubSha);
+        await saveRestoreKey('last_known_github_sha', lastKnownGithubSha);
+      }
+
+      if (failedDbKeys.length > 0) {
+        addWaLog(`⚠️ Restaurare aplicată în memorie/local, însă baza de date a eșuat la [${failedDbKeys.join(', ')}].`);
+        return res.status(503).json({
+          success: false,
+          dbSaved: false,
+          failedKeys: failedDbKeys,
+          error: `Backup aplicat în memorie și reținut pentru sincronizare, dar baza de date a eșuat la [${failedDbKeys.join(', ')}].`,
+        });
       }
 
       addWaLog('✅ Backup restaurat cu succes de către administrator.');
@@ -4994,6 +5256,7 @@ Text de tradus:
         success: true,
         providers,
         githubDiagnostics: getGithubModelsDiagnostics(),
+        geminiDiagnostics: getGeminiDiagnostics(),
         rosterSummary,
         lastAutoEvolutionAt: lastAutoEvolutionAtCache,
         evolutionHistory: history,
@@ -5003,6 +5266,7 @@ Text de tradus:
         success: true,
         providers: getWorldAiProvidersStatus(),
         githubDiagnostics: getGithubModelsDiagnostics(),
+        geminiDiagnostics: getGeminiDiagnostics(),
         evolutionHistory: [],
       });
     }
@@ -6191,15 +6455,19 @@ Text de tradus:
         },
         onStopCommand: async () => {
           const current = await getAiSettings().catch(() => DEFAULT_AI_SETTINGS);
-          await setSetting('ai_settings', JSON.stringify({ ...current, autoUpdateEnabled: false }));
-          addWaLog('🔴 Răspunsurile automate Alexia au fost OPRITE din Telegram (/stop).');
-          return '🔴 Răspunsurile automate Alexia au fost OPRITE (aceeași stare în dashboard).';
+          const dbOk = await setSetting('ai_settings', JSON.stringify({ ...current, autoUpdateEnabled: false }));
+          addWaLog(`🔴 Răspunsurile automate Alexia au fost OPRITE din Telegram (/stop)${dbOk ? '' : ' — DB offline, reținut local până la recuperare'}.`);
+          return dbOk
+            ? '🔴 Răspunsurile automate Alexia au fost OPRITE (aceeași stare în dashboard).'
+            : '🔴 Răspunsurile automate Alexia au fost OPRITE local, dar baza de date este momentan indisponibilă (se va sincroniza automat la reconectare).';
         },
         onStartCommand: async () => {
           const current = await getAiSettings().catch(() => DEFAULT_AI_SETTINGS);
-          await setSetting('ai_settings', JSON.stringify({ ...current, autoUpdateEnabled: true }));
-          addWaLog('🟢 Răspunsurile automate Alexia au fost PORNITE din Telegram (/porneste).');
-          return '🟢 Răspunsurile automate Alexia au fost PORNITE (aceeași stare în dashboard).';
+          const dbOk = await setSetting('ai_settings', JSON.stringify({ ...current, autoUpdateEnabled: true }));
+          addWaLog(`🟢 Răspunsurile automate Alexia au fost PORNITE din Telegram (/porneste)${dbOk ? '' : ' — DB offline, reținut local până la recuperare'}.`);
+          return dbOk
+            ? '🟢 Răspunsurile automate Alexia au fost PORNITE (aceeași stare în dashboard).'
+            : '🟢 Răspunsurile automate Alexia au fost PORNITE local, dar baza de date este momentan indisponibilă (se va sincroniza automat la reconectare).';
         },
         onStageRewriteCode: async ({ filePath, codeContent }) => {
           const safety = validateTelegramCodeWriteSafety(__dirname, filePath, codeContent);
@@ -6342,6 +6610,11 @@ Text de tradus:
             ghDiags.length > 0
               ? `\n🐙 GitHub diag: ${ghDiags.map((d) => `${d.tokenLabel}/${d.model}:${d.statusCode}`).join(', ')}`
               : '';
+          const gemDiags = getGeminiDiagnostics().slice(-3);
+          const gemDiagStr =
+            gemDiags.length > 0
+              ? `\n✨ Gemini diag: ${gemDiags.map((d) => `${d.keyLabel}/${d.model}:${d.statusCode}`).join(', ')}`
+              : '';
           return [
             `🩺 Sănătate reală: ${health.score}/100 (${health.overallStatus})`,
             `🤖 Alexia Auto-Reply: ${settings.autoUpdateEnabled !== false ? 'PORNITĂ' : 'OPRITĂ'}`,
@@ -6351,6 +6624,7 @@ Text de tradus:
             `${health.subsystems.ai.trafficEmoji} Motoare AI configurate:`,
             ...(configuredAiLines.length > 0 ? configuredAiLines : ['  ⚪ Niciun AI cu cheie activă']),
             ghDiagStr,
+            gemDiagStr,
           ]
             .filter(Boolean)
             .join('\n');

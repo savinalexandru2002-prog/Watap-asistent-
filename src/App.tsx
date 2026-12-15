@@ -136,6 +136,13 @@ interface GithubDiagnosticItem {
   testedAt: string;
 }
 
+interface GeminiDiagnosticItem {
+  keyLabel: string;
+  model: string;
+  statusCode: string;
+  testedAt: string;
+}
+
 interface RosterSummaryData {
   totalCount: number;
   classicCount: number;
@@ -357,6 +364,7 @@ export default function App() {
   // World AI Council & Autonomous Evolution State
   const [worldProviders, setWorldProviders] = useState<WorldAiProviderItem[]>([]);
   const [githubDiagnostics, setGithubDiagnostics] = useState<GithubDiagnosticItem[]>([]);
+  const [geminiDiagnostics, setGeminiDiagnostics] = useState<GeminiDiagnosticItem[]>([]);
   const [evolutionHistory, setEvolutionHistory] = useState<AiEvolutionItem[]>([]);
   const [lastEvolutionAt, setLastEvolutionAt] = useState<string | null>(null);
   const [councilSelectedProvider, setCouncilSelectedProvider] = useState<string>('swarm');
@@ -1381,6 +1389,7 @@ export default function App() {
         success: boolean;
         providers: WorldAiProviderItem[];
         githubDiagnostics?: GithubDiagnosticItem[];
+        geminiDiagnostics?: GeminiDiagnosticItem[];
         rosterSummary?: RosterSummaryData;
         lastAutoEvolutionAt?: string | null;
         evolutionHistory?: AiEvolutionItem[];
@@ -1388,6 +1397,7 @@ export default function App() {
       if (result.ok && result.data?.success) {
         setWorldProviders(result.data.providers || []);
         setGithubDiagnostics(result.data.githubDiagnostics || []);
+        setGeminiDiagnostics(result.data.geminiDiagnostics || []);
         if (result.data.rosterSummary) setRosterSummary(result.data.rosterSummary);
         setEvolutionHistory(result.data.evolutionHistory || []);
         setLastEvolutionAt(result.data.lastAutoEvolutionAt || null);
@@ -4015,7 +4025,7 @@ export default function App() {
                           const isConfigured = Boolean(p.isDirectKeyConfigured);
                           const isOpenGateway = p.id === 'opensource' || p.id === 'swarm';
                           const isUnconfigured = p.trafficState === 'grey' || (!isConfigured && !isOpenGateway && !isTestedOk);
-                          const isTestedFail = !isUnconfigured && (p.trafficState === 'yellow' || p.lastTestPassed === false);
+                          const isTestedFail = !isUnconfigured && (p.trafficState === 'yellow' || p.lastTestPassed === false || Boolean(p.errorCode));
                           const statusLabel = isTestedOk
                             ? 'Activ & Răspunde'
                             : isUnconfigured
@@ -4092,6 +4102,28 @@ export default function App() {
                               <div key={`${d.tokenLabel}-${d.model}-${idx}`} className="px-2.5 py-1.5 rounded-lg bg-[#0B0E14] border border-white/[0.06] flex items-center justify-between gap-2">
                                 <span className={ok200 ? 'text-emerald-400 truncate' : 'text-amber-300 truncate'} title={`${d.endpoint} · ${d.testedAt}`}>
                                   {ok200 ? '🟢' : '🟡'} {d.tokenLabel} · {d.model}
+                                </span>
+                                <span className="text-slate-400 shrink-0">{d.statusCode}</span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {geminiDiagnostics.length > 0 && (
+                      <div className="bg-[#05070B] border border-white/[0.08] rounded-xl p-3.5 space-y-2">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-semibold text-slate-200">Diagnostic Modele Gemini (fără chei)</span>
+                          <span className="font-mono text-[10px] text-slate-500">{geminiDiagnostics.length} încercări recente</span>
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 font-mono text-[10px]">
+                          {geminiDiagnostics.slice(0, 6).map((d, idx) => {
+                            const ok200 = d.statusCode.includes('200');
+                            return (
+                              <div key={`${d.keyLabel}-${d.model}-${idx}`} className="px-2.5 py-1.5 rounded-lg bg-[#0B0E14] border border-white/[0.06] flex items-center justify-between gap-2">
+                                <span className={ok200 ? 'text-emerald-400 truncate' : 'text-amber-300 truncate'} title={d.testedAt}>
+                                  {ok200 ? '🟢' : '🟡'} {d.keyLabel} · {d.model}
                                 </span>
                                 <span className="text-slate-400 shrink-0">{d.statusCode}</span>
                               </div>

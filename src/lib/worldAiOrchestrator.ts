@@ -40,12 +40,32 @@ export interface WorldProviderDescriptor {
   sourceUrl?: string;
 }
 
+export const GEMINI_TEXT_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'] as const;
+
 export interface GithubModelDiagnosticEntry {
   tokenLabel: string;
   endpoint: string;
   model: string;
   statusCode: string;
   testedAt: string;
+}
+
+export interface GeminiModelDiagnosticEntry {
+  keyLabel: string;
+  model: string;
+  statusCode: string;
+  testedAt: string;
+}
+
+type GeminiClientFactory = (apiKey: string) => GoogleGenAI;
+let geminiClientFactory: GeminiClientFactory = (apiKey: string) =>
+  new GoogleGenAI({ apiKey, httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } });
+
+export function __setGeminiClientFactoryForTest(factory: GeminiClientFactory | null): void {
+  geminiClientFactory =
+    factory ??
+    ((apiKey: string) =>
+      new GoogleGenAI({ apiKey, httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } }));
 }
 
 const providerVerificationMap = new Map<
@@ -59,9 +79,14 @@ const providerCooldownMap = new Map<
 >();
 
 let lastGithubDiagnostics: GithubModelDiagnosticEntry[] = [];
+let lastGeminiDiagnostics: GeminiModelDiagnosticEntry[] = [];
 
 export function getGithubModelsDiagnostics(): GithubModelDiagnosticEntry[] {
   return [...lastGithubDiagnostics];
+}
+
+export function getGeminiDiagnostics(): GeminiModelDiagnosticEntry[] {
+  return [...lastGeminiDiagnostics];
 }
 
 export function sanitizeProviderError(raw: string): string {
@@ -162,6 +187,8 @@ export function extractErrorCodeFromMessage(raw?: string): string | undefined {
   return undefined;
 }
 
+export const PROVIDER_VERIFICATION_TTL_MS = 30 * 60_000;
+
 export function markProviderTestResult(
   providerId: string,
   passed: boolean,
@@ -169,7 +196,7 @@ export function markProviderTestResult(
   explicitErrorCode?: string
 ): void {
   const cleanErr = error ? sanitizeProviderError(error) : undefined;
-  const extractedCode = explicitErrorCode || extractErrorCodeFromMessage(cleanErr);
+  const extractedCode = explicitErrorCode || extractErrorCodeFromMessage(cleanErr) || (passed ? undefined : 'eșuat');
   providerVerificationMap.set(providerId, {
     passed,
     testedAt: new Date().toISOString(),
@@ -185,8 +212,8 @@ export function getVerifiedWorkingProviders(): string[] {
   const active: string[] = [];
   const now = Date.now();
   for (const [id, info] of providerVerificationMap.entries()) {
-    const isRecent = info.testedAt ? now - new Date(info.testedAt).getTime() < 60 * 60_000 : false;
-    if (info.passed && isRecent) active.push(id);
+    const isRecent = info.testedAt ? now - new Date(info.testedAt).getTime() < PROVIDER_VERIFICATION_TTL_MS : false;
+    if (info.passed && isRecent && !isProviderInCooldown(id, now)) active.push(id);
   }
   return active;
 }
@@ -261,8 +288,8 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       id: 'gemini',
       name: `Google Gemini${geminiKeysCount > 1 ? ` (${geminiKeysCount} chei)` : ''}`,
       organization: 'Google DeepMind',
-      model: 'gemini-2.5-flash-lite / gemini-2.5-flash / gemini-1.5-flash',
-      specialty: 'Raționament multimodal rapid cu rotație automată între cheile Gemini multiple',
+      model: 'gemini-3.5-flash-lite / gemini-3.8-flash',
+      specialty: 'Raționament multimodal rapid cu fallback 3.5 -> 3.8 și rotație între cheile Gemini multiple',
       secretEnvVar: 'GEMINI_API_KEY',
       isDirectKeyConfigured: hasGemini,
       executionMode: hasGemini ? 'direct-api' : 'universal-router',
@@ -427,9 +454,13 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
   return rawList.map((item) => {
     const v = providerVerificationMap.get(item.id);
     const cd = getProviderCooldownInfo(item.id);
-    const isRecent = v?.testedAt ? Date.now() - new Date(v.testedAt).getTime() < 60 * 60_000 : false;
+    const isRecent = v?.testedAt ? Date.now() - new Date(v.testedAt).getTime() < PROVIDER_VERIFICATION_TTL_MS : false;
     const isWorking = Boolean(v?.passed && isRecent && !cd);
-    const errorCode = v?.passed === false ? (v.errorCode || cd?.code || extractErrorCodeFromMessage(v.error)) : cd?.code || null;
+    const expiredSuccess = Boolean(v?.passed && !isRecent);
+    const errorCode =
+      v?.passed === false
+        ? v.errorCode || cd?.code || extractErrorCodeFromMessage(v.error) || 'eșuat'
+        : cd?.code || (expiredSuccess ? 'expirat (>30m)' : null);
     const trafficState: 'green' | 'yellow' | 'grey' = !item.isDirectKeyConfigured
       ? 'grey'
       : isWorking
@@ -440,8 +471,8 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       verifiedWorking: isWorking,
       trafficState,
       errorCode,
-      lastTestPassed: v ? (isRecent ? v.passed : null) : null,
-      lastTestError: v?.error || cd?.reason || (!isRecent && v ? 'verificare expirată (>1h)' : null),
+      lastTestPassed: v ? (v.passed === false ? false : isRecent ? true : false) : null,
+      lastTestError: v?.error || cd?.reason || (expiredSuccess ? 'verificare expirată (>30m)' : null),
       cooldownUntil: cd ? new Date(cd.until).toISOString() : null,
       lastVerifiedAt: v?.testedAt,
     };
@@ -589,21 +620,46 @@ export async function callOllamaApi(
   return out.text;
 }
 
+async function discoverValidPollinationsModels(): Promise<string[]> {
+  try {
+    const res = await fetch('https://text.pollinations.ai/models', {
+      method: 'GET',
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) return [];
+    const data: any = await res.json().catch(() => null);
+    if (!Array.isArray(data)) return [];
+    const out: string[] = [];
+    for (const entry of data) {
+      const name = typeof entry === 'string' ? entry : typeof entry?.name === 'string' ? entry.name : entry?.id;
+      if (typeof name === 'string' && name.trim() && name.trim() !== 'openai') {
+        const clean = name.trim();
+        if (!entry?.input_modalities || Array.isArray(entry.input_modalities)) {
+          out.push(clean);
+        }
+      }
+      if (out.length >= 2) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export async function callPollinationsDirectDetailed(
   prompt: string,
   systemInstruction?: string
 ): Promise<OpenAICallOutcome> {
   const fullPrompt = systemInstruction ? `${systemInstruction}\n\n${prompt}` : prompt;
-  const candidates = [
-    { url: 'https://text.pollinations.ai/openai', body: { model: 'openai', messages: [{ role: 'user', content: fullPrompt }] } },
-  ];
+  let lastStatus: number | undefined;
+  let lastError: string | undefined;
 
-  for (const cand of candidates) {
+  const tryOpenAiPost = async (modelName: string): Promise<OpenAICallOutcome> => {
     try {
-      const res = await fetch(cand.url, {
+      const res = await fetch('https://text.pollinations.ai/openai', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(cand.body),
+        body: JSON.stringify({ model: modelName, messages: [{ role: 'user', content: fullPrompt }] }),
         signal: AbortSignal.timeout(8000),
       });
       if (res.ok) {
@@ -612,11 +668,50 @@ export async function callPollinationsDirectDetailed(
         if (text && typeof text === 'string' && text.trim()) {
           return { text: text.trim(), status: res.status };
         }
+        return { text: null, status: res.status || 502, error: 'Pollinations răspuns gol' };
       }
-    } catch {}
+      const errBody = await res.text().catch(() => '');
+      return {
+        text: null,
+        status: res.status,
+        error: `HTTP ${res.status}${errBody ? ` (${sanitizeProviderError(errBody).slice(0, 70)})` : ''}`,
+      };
+    } catch (err: any) {
+      const msg = String(err?.message || err);
+      const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError' || msg.toLowerCase().includes('timeout');
+      return {
+        text: null,
+        error: isTimeout ? 'timeout' : sanitizeProviderError(msg),
+      };
+    }
+  };
+
+  // 1. Primary OpenAI-compatible POST candidate
+  const primaryOut = await tryOpenAiPost('openai');
+  if (primaryOut.text) {
+    return primaryOut;
+  }
+  if (primaryOut.status !== undefined) lastStatus = primaryOut.status;
+  if (primaryOut.error) lastError = primaryOut.error;
+
+  // If alias 'openai' returned HTTP 400 (model invalid), try valid models from Pollinations public catalog
+  if (primaryOut.status === 400) {
+    const catalogModels = await discoverValidPollinationsModels();
+    for (const altModel of catalogModels) {
+      const altOut = await tryOpenAiPost(altModel);
+      if (altOut.text) {
+        return altOut;
+      }
+      if (altOut.status !== undefined && lastStatus === undefined) {
+        lastStatus = altOut.status;
+      }
+      if (altOut.error && !lastError) {
+        lastError = altOut.error;
+      }
+    }
   }
 
-  // Last reserve GET endpoint
+  // 2. Last reserve GET endpoint
   try {
     const encoded = encodeURIComponent(fullPrompt);
     const getRes = await fetch(`https://text.pollinations.ai/${encoded}?model=openai`, {
@@ -628,21 +723,56 @@ export async function callPollinationsDirectDetailed(
       if (rawText && rawText.trim() && !rawText.includes('402') && !rawText.includes('400')) {
         return { text: rawText.trim(), status: getRes.status };
       }
+    } else {
+      if (lastStatus === undefined) {
+        lastStatus = getRes.status;
+      }
+      if (!lastError) {
+        lastError = `HTTP ${getRes.status}`;
+      } else if (getRes.status && !lastError.includes(String(getRes.status))) {
+        lastError = `${lastError} / GET HTTP ${getRes.status}`;
+      }
     }
-  } catch {}
+  } catch (err: any) {
+    if (!lastError) {
+      const msg = String(err?.message || err);
+      const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError' || msg.toLowerCase().includes('timeout');
+      lastError = isTimeout ? 'timeout' : sanitizeProviderError(msg);
+    }
+  }
 
-  return { text: null, status: 402, error: 'Pollinations endpoint indisponibil (limită sau model invalid)' };
+  return {
+    text: null,
+    status: lastStatus,
+    error: `Pollinations endpoint indisponibil (${lastError || (lastStatus ? `HTTP ${lastStatus}` : 'timeout')})`,
+  };
+}
+
+export async function callOpenSourcePollinationsDetailed(
+  prompt: string,
+  systemInstruction?: string
+): Promise<OpenAICallOutcome> {
+  if (process.env.OLLAMA_HOST?.trim()) {
+    const ollama = await callOllamaApi(prompt, systemInstruction);
+    if (ollama) return { text: ollama, status: 200 };
+  }
+
+  const poll = await callPollinationsDirectDetailed(prompt, systemInstruction);
+  if (poll.text) {
+    markProviderTestResult('opensource', true);
+  } else {
+    const code = poll.status ? `HTTP ${poll.status}` : poll.error?.toLowerCase().includes('timeout') ? 'timeout' : extractErrorCodeFromMessage(poll.error) || 'eșuat';
+    markProviderTestResult('opensource', false, poll.error || code, code);
+  }
+  return poll;
 }
 
 async function callOpenSourcePollinations(
   prompt: string,
   systemInstruction?: string
 ): Promise<string | null> {
-  const ollama = await callOllamaApi(prompt, systemInstruction);
-  if (ollama) return ollama;
-
-  const poll = await callPollinationsDirectDetailed(prompt, systemInstruction);
-  return poll.text;
+  const out = await callOpenSourcePollinationsDetailed(prompt, systemInstruction);
+  return out.text;
 }
 
 let geminiQuotaCooldownUntil = 0;
@@ -802,7 +932,7 @@ export async function callGitHubModelsApi(
   return await callOpenSourcePollinations(prompt, systemInstruction);
 }
 
-async function callGeminiSafe(
+export async function callGeminiSafe(
   ai: GoogleGenAI | null,
   preferredModels: string[],
   unavailableIds: Set<string>,
@@ -824,23 +954,30 @@ async function callGeminiSafe(
     }
   }
 
-  const clientEntries: { client: GoogleGenAI; key?: string }[] = [];
+  const clientEntries: { client: GoogleGenAI; key?: string; keyLabel: string }[] = [];
   if (keys.length > 0) {
-    for (const k of keys) {
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
       if (isGeminiKeyInCooldown(k)) continue;
       clientEntries.push({
         key: k,
-        client: new GoogleGenAI({ apiKey: k, httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } }),
+        keyLabel: `Cheie #${i + 1}`,
+        client: geminiClientFactory(k),
       });
     }
   } else if (ai) {
-    clientEntries.push({ client: ai });
+    clientEntries.push({ client: ai, keyLabel: 'Cheie implicită' });
   }
 
-  const candidates = preferredModels.filter((m) => !unavailableIds.has(m));
-  const list = candidates.length > 0 ? candidates : ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-1.5-flash'];
+  const baseModels = preferredModels.length > 0 ? preferredModels : [...GEMINI_TEXT_MODELS];
+  const filtered = baseModels.filter((m) => !unavailableIds.has(m));
+  const list = filtered.length > 0 ? filtered : [...GEMINI_TEXT_MODELS];
 
-  for (const { client, key } of clientEntries) {
+  const diagBatch: GeminiModelDiagnosticEntry[] = [];
+  let lastFailureSummary = '';
+  let lastFailureCode = '';
+
+  for (const { client, key, keyLabel } of clientEntries) {
     for (const modelId of list) {
       try {
         const res = await client.models.generateContent({
@@ -849,33 +986,65 @@ async function callGeminiSafe(
           config: systemInstruction ? { systemInstruction } : undefined,
         });
         if (res.text && res.text.trim()) {
+          diagBatch.push({ keyLabel, model: modelId, statusCode: 'HTTP 200', testedAt: new Date().toISOString() });
+          lastGeminiDiagnostics = [...lastGeminiDiagnostics, ...diagBatch].slice(-20);
           markProviderTestResult('gemini', true);
           return { text: res.text.trim(), modelId };
         }
       } catch (err: any) {
         const msg = String(err?.message || err);
+        const statusNum = Number(err?.status || err?.code || 0);
         if (
+          statusNum === 429 ||
           msg.includes('429') ||
           msg.includes('RESOURCE_EXHAUSTED') ||
           msg.includes('rate-limits') ||
           msg.includes('Quota limits exceeded')
         ) {
+          lastFailureCode = 'HTTP 429';
+          lastFailureSummary = `${modelId}: HTTP 429`;
+          diagBatch.push({ keyLabel, model: modelId, statusCode: 'HTTP 429', testedAt: new Date().toISOString() });
           if (key) setGeminiKeyCooldown(key, 60_000);
-          break; // proceed immediately to next key
+          break; // try next key immediately
         }
-        if (msg.includes('401') || msg.includes('403') || msg.includes('API_KEY_INVALID')) {
+        if (statusNum === 401 || statusNum === 403 || msg.includes('401') || msg.includes('403') || msg.includes('API_KEY_INVALID')) {
+          lastFailureCode = statusNum === 403 || msg.includes('403') ? 'HTTP 403' : 'HTTP 401';
+          lastFailureSummary = `${modelId}: ${lastFailureCode}`;
+          diagBatch.push({ keyLabel, model: modelId, statusCode: lastFailureCode, testedAt: new Date().toISOString() });
           if (key) setGeminiKeyCooldown(key, 5 * 60_000);
-          break; // proceed immediately to next key
+          break; // try next key immediately
         }
-        if (msg.includes('NOT_FOUND') || msg.includes('"code":404') || msg.includes('404') || msg.includes('no longer available')) {
-          unavailableIds.add(modelId);
+        if (
+          statusNum === 404 ||
+          msg.includes('NOT_FOUND') ||
+          msg.includes('"code":404') ||
+          msg.includes('404') ||
+          msg.includes('no longer available')
+        ) {
+          // 404 on a model moves to next model and then next key WITHOUT rejecting/cooling down the key
+          lastFailureCode = 'HTTP 404';
+          lastFailureSummary = `${modelId}: HTTP 404`;
+          diagBatch.push({ keyLabel, model: modelId, statusCode: 'HTTP 404', testedAt: new Date().toISOString() });
+          continue;
         }
+        const extracted = extractErrorCodeFromMessage(msg) || (msg.toLowerCase().includes('timeout') ? 'timeout' : 'eșuat');
+        lastFailureCode = extracted;
+        lastFailureSummary = `${modelId}: ${extracted}`;
+        diagBatch.push({ keyLabel, model: modelId, statusCode: extracted, testedAt: new Date().toISOString() });
       }
     }
   }
 
+  if (diagBatch.length > 0) {
+    lastGeminiDiagnostics = [...lastGeminiDiagnostics, ...diagBatch].slice(-20);
+  }
   if (keys.length > 0 || ai) {
-    markProviderTestResult('gemini', false, 'Gemini nu a returnat răspuns');
+    markProviderTestResult(
+      'gemini',
+      false,
+      lastFailureSummary || 'Gemini nu a returnat răspuns',
+      lastFailureCode || 'eșuat'
+    );
   }
 
   const ghFallback = await callGitHubModelsApi(prompt, systemInstruction);
@@ -927,7 +1096,7 @@ async function invokeSingleWorldProvider(
     if (provider === 'gemini') {
       const gem = await callGeminiSafe(
         ai,
-        ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-1.5-flash'],
+        [...GEMINI_TEXT_MODELS],
         unavailableIds,
         prompt,
         systemInstruction
@@ -1123,16 +1292,14 @@ async function invokeSingleWorldProvider(
     }
 
     if (provider === 'opensource') {
-      const openText = await callOpenSourcePollinations(prompt, systemInstruction);
-      if (openText) {
-        markProviderTestResult('opensource', true);
+      const openOut = await callOpenSourcePollinationsDetailed(prompt, systemInstruction);
+      if (openOut.text) {
         return {
-          text: openText,
+          text: openOut.text,
           modelUsed: 'Pollinations Text (Fără cheie)',
           direct: true,
         };
       }
-      markProviderTestResult('opensource', false, 'HTTP 402 / Pollinations indisponibil', 'HTTP 402');
       return null;
     }
 
@@ -1240,29 +1407,29 @@ export async function runWorldAiSwarm(params: {
   if (getAllGeminiKeys().length > 0 || Boolean(ai)) {
     const specialistNodes = [
       {
-        id: 'gemini_flash_core',
-        name: 'Gemini 2.5 Flash',
-        role: 'Arhitect Soluții & WhatsApp',
-        model: 'gemini-2.5-flash',
-        sys:
-          systemInstruction ||
-          'Ești specialistul Arhitect din Consiliul Global AI. Oferă cea mai practică, naturală și eficientă perspectivă în limba română (concis, 2-3 fraze).',
-      },
-      {
         id: 'gemini_lite_speed',
-        name: 'Gemini 2.5 Flash Lite',
+        name: 'Gemini 3.5 Flash Lite',
         role: 'Optimizare & Viteză',
-        model: 'gemini-2.5-flash-lite',
+        model: 'gemini-3.5-flash-lite',
         sys:
           systemInstruction ||
           'Ești specialistul de Viteză și Claritate din Consiliul Global AI. Răspunde direct la esență în limba română (2 fraze clare).',
+      },
+      {
+        id: 'gemini_flash_core',
+        name: 'Gemini 3.8 Flash',
+        role: 'Arhitect Soluții & WhatsApp',
+        model: 'gemini-3.8-flash',
+        sys:
+          systemInstruction ||
+          'Ești specialistul Arhitect din Consiliul Global AI. Oferă cea mai practică, naturală și eficientă perspectivă în limba română (concis, 2-3 fraze).',
       },
     ];
 
     for (const node of specialistNodes) {
       const t0 = Date.now();
       councilTasks.push(
-        callGeminiSafe(ai, [node.model, 'gemini-2.5-flash-lite', 'gemini-1.5-flash'], unavailableIds, prompt, node.sys)
+        callGeminiSafe(ai, [node.model, ...GEMINI_TEXT_MODELS], unavailableIds, prompt, node.sys)
           .then((res) =>
             res
               ? {
@@ -1348,7 +1515,7 @@ export async function runWorldAiSwarm(params: {
 
   const synthRes = await callGeminiSafe(
     ai,
-    ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-1.5-flash'],
+    [...GEMINI_TEXT_MODELS],
     unavailableIds,
     `Întrebare / Mesaj original: "${prompt}"\n\nAnalize de la motoarele Consiliului:\n${synthesisInput}\n\nFormulează sinteza finală optimă:`,
     synthSys
@@ -1431,17 +1598,18 @@ export async function executeAiRotationChain(
         const codeNum = out.status;
         const errText = sanitizeProviderError(out.error || (codeNum ? `HTTP ${codeNum}` : 'fără răspuns'));
         const isTimeout = errText.toLowerCase().includes('timeout');
+        const explicitCode = codeNum ? `HTTP ${codeNum}` : isTimeout ? 'timeout' : extractErrorCodeFromMessage(errText);
         const isCooldownCode = codeNum === 429 || codeNum === 401 || codeNum === 403 || codeNum === 404 || isTimeout;
         if (isCooldownCode) {
           const blockMs = codeNum === 401 || codeNum === 403 ? 5 * 60_000 : cooldownDurationMs;
-          setProviderCooldown(cand.id, codeNum ? `HTTP ${codeNum}` : 'timeout', errText, blockMs);
+          setProviderCooldown(cand.id, explicitCode || 'timeout', errText, blockMs);
         }
-        markProviderTestResult(cand.id, false, errText);
+        markProviderTestResult(cand.id, false, errText, explicitCode);
         attemptsLog.push({ providerId: cand.id, status: codeNum, error: errText });
       } catch (err: any) {
         const msg = sanitizeProviderError(err?.message || String(err));
-        const codeMatch = msg.match(/\b(401|403|429|404)\b/);
-        const extractedCode = codeMatch ? codeMatch[1] : (msg.toLowerCase().includes('timeout') ? 'timeout' : 'err');
+        const codeMatch = msg.match(/\b(400|401|402|403|429|404)\b/);
+        const extractedCode = codeMatch ? `HTTP ${codeMatch[1]}` : (msg.toLowerCase().includes('timeout') ? 'timeout' : 'eșuat');
         const isCooldownErr =
           msg.includes('429') ||
           msg.includes('401') ||
@@ -1449,10 +1617,10 @@ export async function executeAiRotationChain(
           msg.includes('404') ||
           msg.toLowerCase().includes('timeout');
         if (isCooldownErr) {
-          const blockMs = extractedCode === '401' || extractedCode === '403' ? 5 * 60_000 : cooldownDurationMs;
+          const blockMs = extractedCode === 'HTTP 401' || extractedCode === 'HTTP 403' ? 5 * 60_000 : cooldownDurationMs;
           setProviderCooldown(cand.id, extractedCode, msg, blockMs);
         }
-        markProviderTestResult(cand.id, false, msg);
+        markProviderTestResult(cand.id, false, msg, extractedCode);
         attemptsLog.push({ providerId: cand.id, error: msg });
       }
     }
@@ -1484,17 +1652,19 @@ export async function runSingleAiReply(params: {
       configured: getAllGeminiKeys().length > 0 || Boolean(ai),
       execute: async () => {
         const keys = getAllGeminiKeys();
-        const clientEntries: { client: GoogleGenAI; key?: string }[] = [];
+        const clientEntries: { client: GoogleGenAI; key?: string; keyLabel: string }[] = [];
         if (keys.length > 0) {
-          for (const k of keys) {
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
             if (isGeminiKeyInCooldown(k)) continue;
             clientEntries.push({
               key: k,
-              client: new GoogleGenAI({ apiKey: k, httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } }),
+              keyLabel: `Cheie #${i + 1}`,
+              client: geminiClientFactory(k),
             });
           }
         } else if (ai) {
-          clientEntries.push({ client: ai });
+          clientEntries.push({ client: ai, keyLabel: 'Cheie implicită' });
         }
 
         if (clientEntries.length === 0) {
@@ -1509,13 +1679,13 @@ export async function runSingleAiReply(params: {
           };
         }
 
-        const preferred = ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-1.5-flash'];
-        const list = preferred.filter((m) => !unavailableIds.has(m));
-        const modelsToTry = list.length > 0 ? list : preferred;
+        const modelsToTry = [...GEMINI_TEXT_MODELS];
         let lastStatus: number | undefined;
+        let lastModelFailed = modelsToTry[0];
         let lastError = 'Gemini nu a returnat răspuns cu nicio cheie';
+        const diagBatch: GeminiModelDiagnosticEntry[] = [];
 
-        for (const { client, key } of clientEntries) {
+        for (const { client, key, keyLabel } of clientEntries) {
           for (const modelId of modelsToTry) {
             try {
               const res = await client.models.generateContent({
@@ -1524,42 +1694,60 @@ export async function runSingleAiReply(params: {
                 config: systemInstruction ? { systemInstruction } : undefined,
               });
               if (res.text && res.text.trim()) {
+                diagBatch.push({ keyLabel, model: modelId, statusCode: 'HTTP 200', testedAt: new Date().toISOString() });
+                lastGeminiDiagnostics = [...lastGeminiDiagnostics, ...diagBatch].slice(-20);
                 return { text: res.text.trim(), modelUsed: modelId };
               }
             } catch (err: any) {
               const msg = String(err?.message || err);
+              const statusNum = Number(err?.status || err?.code || 0);
+              lastModelFailed = modelId;
               if (
+                statusNum === 429 ||
                 msg.includes('429') ||
                 msg.includes('RESOURCE_EXHAUSTED') ||
                 msg.includes('rate-limits') ||
                 msg.includes('Quota limits exceeded')
               ) {
                 lastStatus = 429;
-                lastError = 'HTTP 429 quota depășită pe cheie';
+                lastError = `${modelId}: HTTP 429 quota depășită`;
+                diagBatch.push({ keyLabel, model: modelId, statusCode: 'HTTP 429', testedAt: new Date().toISOString() });
                 if (key) setGeminiKeyCooldown(key, 60_000);
                 break; // try next key
               }
-              if (msg.includes('401') || msg.includes('403') || msg.includes('API_KEY_INVALID')) {
-                lastStatus = 401;
-                lastError = 'HTTP 401 cheie respinsă';
+              if (statusNum === 401 || statusNum === 403 || msg.includes('401') || msg.includes('403') || msg.includes('API_KEY_INVALID')) {
+                lastStatus = statusNum === 403 || msg.includes('403') ? 403 : 401;
+                lastError = `${modelId}: HTTP ${lastStatus} cheie respinsă`;
+                diagBatch.push({ keyLabel, model: modelId, statusCode: `HTTP ${lastStatus}`, testedAt: new Date().toISOString() });
                 if (key) setGeminiKeyCooldown(key, 5 * 60_000);
                 break; // try next key
               }
-              if (msg.includes('NOT_FOUND') || msg.includes('"code":404') || msg.includes('404') || msg.includes('no longer available')) {
-                unavailableIds.add(modelId);
+              if (
+                statusNum === 404 ||
+                msg.includes('NOT_FOUND') ||
+                msg.includes('"code":404') ||
+                msg.includes('404') ||
+                msg.includes('no longer available')
+              ) {
                 lastStatus = 404;
-                lastError = 'HTTP 404 model indisponibil';
-                continue;
+                lastError = `${modelId}: HTTP 404 model indisponibil`;
+                diagBatch.push({ keyLabel, model: modelId, statusCode: 'HTTP 404', testedAt: new Date().toISOString() });
+                continue; // 404 tries next model and then next key WITHOUT cooling down key
               }
               if (msg.toLowerCase().includes('timeout')) {
-                lastError = 'timeout';
+                lastError = `${modelId}: timeout`;
+                diagBatch.push({ keyLabel, model: modelId, statusCode: 'timeout', testedAt: new Date().toISOString() });
               } else {
-                lastError = sanitizeProviderError(msg);
+                lastError = `${modelId}: ${sanitizeProviderError(msg)}`;
+                diagBatch.push({ keyLabel, model: modelId, statusCode: extractErrorCodeFromMessage(msg) || 'eșuat', testedAt: new Date().toISOString() });
               }
             }
           }
         }
-        return { text: null, modelUsed: modelsToTry[0] || 'gemini', status: lastStatus, error: lastError };
+        if (diagBatch.length > 0) {
+          lastGeminiDiagnostics = [...lastGeminiDiagnostics, ...diagBatch].slice(-20);
+        }
+        return { text: null, modelUsed: lastModelFailed, status: lastStatus, error: lastError };
       },
     },
     {
@@ -1805,9 +1993,20 @@ Misiunea ta: Evaluează cauza probabilă și specifică pașii concreți de reme
   };
 }
 
+export interface AutonomousCouncilMemberResult {
+  providerId: string;
+  label: string;
+  engineName: string;
+  ok: boolean;
+  text?: string;
+  errorCode?: string;
+  durationMs: number;
+}
+
 export interface AutonomousCouncilReviewOutput {
   proposerEngine: string;
   proposerFailedAttempts: string[];
+  proposerResults: AutonomousCouncilMemberResult[];
   proposalRaw: string | null;
   reviewerEngine: string;
   reviewVerdict: 'APROB' | 'RESPING' | 'NEVERIFICAT';
@@ -1816,6 +2015,8 @@ export interface AutonomousCouncilReviewOutput {
   safetySummary: string;
   langCheckerEngine: string;
   participatingEngines: string[];
+  totalAiCallsAttempted: number;
+  failedAiCallsCount: number;
 }
 
 export async function runAutonomousAiCouncilReview(params: {
@@ -1841,6 +2042,9 @@ export async function runAutonomousAiCouncilReview(params: {
 
   const participatingEngines: string[] = [];
   const proposerFailedAttempts: string[] = [];
+  const proposerResults: AutonomousCouncilMemberResult[] = [];
+  let totalAiCallsAttempted = 0;
+  let failedAiCallsCount = 0;
 
   const proposerPrompt = `Ești Proposer în Consiliul AI al aplicației Alexia.
 Context diagnostic curent (fără secrete):
@@ -1855,11 +2059,23 @@ NU inventa scoruri sau succese false.`;
   let proposalRaw: string | null = null;
 
   for (const eng of configuredEngines) {
+    const t0 = Date.now();
     if (isProviderInCooldown(eng.id)) {
       const cd = getProviderCooldownInfo(eng.id);
-      proposerFailedAttempts.push(`${eng.label}: cooldown (${cd?.code || 'limita'})`);
+      const code = cd?.code || 'cooldown';
+      proposerFailedAttempts.push(`${eng.label}: cooldown (${code})`);
+      proposerResults.push({
+        providerId: eng.id,
+        label: eng.label,
+        engineName: eng.label,
+        ok: false,
+        errorCode: code,
+        durationMs: 0,
+      });
       continue;
     }
+
+    totalAiCallsAttempted++;
     const res = await invokeSingleWorldProvider(
       eng.id,
       proposerPrompt,
@@ -1867,15 +2083,36 @@ NU inventa scoruri sau succese false.`;
       ai,
       unavailableIds
     );
+    const dur = Date.now() - t0;
     if (res?.text) {
-      proposerEngine = res.modelUsed;
-      proposerIdUsed = eng.id;
-      proposalRaw = res.text;
       participatingEngines.push(res.modelUsed);
-      break;
+      proposerResults.push({
+        providerId: eng.id,
+        label: eng.label,
+        engineName: res.modelUsed,
+        ok: true,
+        text: res.text.slice(0, 600),
+        durationMs: dur,
+      });
+      if (!proposalRaw) {
+        proposerEngine = res.modelUsed;
+        proposerIdUsed = eng.id;
+        proposalRaw = res.text;
+      }
+    } else {
+      failedAiCallsCount++;
+      const st = providerVerificationMap.get(eng.id);
+      const errCode = st?.errorCode || st?.error || 'eșuat';
+      proposerFailedAttempts.push(`${eng.label}: ${errCode}`);
+      proposerResults.push({
+        providerId: eng.id,
+        label: eng.label,
+        engineName: eng.label,
+        ok: false,
+        errorCode: errCode,
+        durationMs: dur,
+      });
     }
-    const st = providerVerificationMap.get(eng.id);
-    proposerFailedAttempts.push(`${eng.label}: ${st?.errorCode || st?.error || 'eșuat'}`);
   }
 
   let reviewerEngine = 'indisponibil (nu a existat al doilea AI)';
@@ -1899,6 +2136,7 @@ Returnează STRICT JSON valid:
     for (const eng of configuredEngines) {
       if (eng.id === proposerIdUsed) continue;
       if (isProviderInCooldown(eng.id)) continue;
+      totalAiCallsAttempted++;
       const rev = await invokeSingleWorldProvider(
         eng.id,
         reviewerPrompt,
@@ -1927,6 +2165,8 @@ Returnează STRICT JSON valid:
           reviewReason = rev.text.slice(0, 220);
         }
         break;
+      } else {
+        failedAiCallsCount++;
       }
     }
   }
@@ -1939,6 +2179,7 @@ Returnează STRICT JSON valid:
     for (const eng of configuredEngines) {
       if (eng.id === proposerIdUsed || eng.id === reviewerIdUsed) continue;
       if (isProviderInCooldown(eng.id)) continue;
+      totalAiCallsAttempted++;
       const saf = await invokeSingleWorldProvider(
         eng.id,
         `Verifică în 1 frază dacă propunerea respectă regulile: fără secrete, WhatsApp ziua @Alexandru, noaptea 22-07 VIP fără @, limba română naturală.\nPropunere: ${proposalRaw.slice(0, 800)}`,
@@ -1952,6 +2193,8 @@ Returnează STRICT JSON valid:
         langCheckerEngine = saf.modelUsed;
         participatingEngines.push(saf.modelUsed);
         break;
+      } else {
+        failedAiCallsCount++;
       }
     }
   }
@@ -1959,6 +2202,7 @@ Returnează STRICT JSON valid:
   return {
     proposerEngine,
     proposerFailedAttempts,
+    proposerResults,
     proposalRaw,
     reviewerEngine,
     reviewVerdict,
@@ -1967,5 +2211,7 @@ Returnează STRICT JSON valid:
     safetySummary,
     langCheckerEngine,
     participatingEngines: Array.from(new Set(participatingEngines)),
+    totalAiCallsAttempted,
+    failedAiCallsCount,
   };
 }

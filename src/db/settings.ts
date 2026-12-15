@@ -61,7 +61,50 @@ export function getSettingSyncStatus(key: string): { cached: boolean; dbSynced: 
   return { cached: true, dbSynced: entry.dbSynced };
 }
 
+export function getUnsyncedSettingKeys(): string[] {
+  const out: string[] = [];
+  for (const [k, entry] of memorySettings.entries()) {
+    if (!entry.dbSynced) out.push(k);
+  }
+  return out;
+}
+
+export async function flushPendingSettingsToDb(): Promise<{ flushed: string[]; failed: string[] }> {
+  const flushed: string[] = [];
+  const failed: string[] = [];
+  for (const [k, entry] of Array.from(memorySettings.entries())) {
+    if (entry.dbSynced) continue;
+    try {
+      await activeAdapter.writeToDb(k, entry.value);
+      memorySettings.set(k, {
+        value: entry.value,
+        dbSynced: true,
+        updatedAt: Date.now(),
+      });
+      flushed.push(k);
+    } catch {
+      failed.push(k);
+    }
+  }
+  return { flushed, failed };
+}
+
 export async function getSetting(key: string): Promise<string | null> {
+  const cached = memorySettings.get(key);
+  if (cached && !cached.dbSynced) {
+    try {
+      await activeAdapter.writeToDb(key, cached.value);
+      memorySettings.set(key, {
+        value: cached.value,
+        dbSynced: true,
+        updatedAt: Date.now(),
+      });
+    } catch {
+      // Remain marked dbSynced: false until DB recovers
+    }
+    return cached.value;
+  }
+
   try {
     const val = await activeAdapter.readFromDb(key);
     if (val !== null) {
@@ -70,12 +113,12 @@ export async function getSetting(key: string): Promise<string | null> {
         dbSynced: true,
         updatedAt: Date.now(),
       });
-    } else {
-      memorySettings.delete(key);
+      return val;
     }
-    return val;
+    memorySettings.delete(key);
+    return null;
   } catch {
-    return memorySettings.get(key)?.value ?? null;
+    return cached?.value ?? null;
   }
 }
 
@@ -87,6 +130,8 @@ export async function setSetting(key: string, value: string): Promise<boolean> {
       dbSynced: true,
       updatedAt: Date.now(),
     });
+    // Opportunistically flush any other pending unsynced keys now that DB write succeeded
+    void flushPendingSettingsToDb().catch(() => {});
     return true;
   } catch {
     memorySettings.set(key, {
@@ -97,3 +142,4 @@ export async function setSetting(key: string, value: string): Promise<boolean> {
     return false;
   }
 }
+

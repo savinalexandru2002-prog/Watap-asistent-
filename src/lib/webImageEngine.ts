@@ -2035,24 +2035,33 @@ export async function createCustomFallbackImageJpeg(options: {
   else if (/dragon|foc|lava|vulcan|phoenix/.test(lower)) motif = 'flame';
 
   if (options.aiClient && variant === 0) {
-    try {
-      const resp = await Promise.race([
-        options.aiClient.models.generateContent({
-          model: 'gemini-2.5-flash-lite',
-          contents: `For artwork theme "${theme}", reply ONLY one JSON object like {"motif":"mountains|cybercity|cosmos|ocean|supercar|flame","accent":"#10B981"}.`,
-        }),
-        new Promise<null>((r) => setTimeout(() => r(null), 2200)),
-      ]);
-      const rawTxt = resp?.text || '';
-      const jsonMatch = rawTxt.match(/\{[\s\S]*?\}/);
-      if (jsonMatch) {
-        const parsed = JSON.parse(jsonMatch[0]);
-        if (typeof parsed.motif === 'string') motif = parsed.motif;
-        if (/^#[0-9A-Fa-f]{6}$/.test(parsed.accent || '')) {
-          chosen = { ...chosen, accent: parsed.accent };
+    for (const modelName of ['gemini-3.5-flash-lite', 'gemini-3.8-flash']) {
+      try {
+        const resp = await Promise.race([
+          options.aiClient.models.generateContent({
+            model: modelName,
+            contents: `For artwork theme "${theme}", reply ONLY one JSON object like {"motif":"mountains|cybercity|cosmos|ocean|supercar|flame","accent":"#10B981"}.`,
+          }),
+          new Promise<null>((r) => setTimeout(() => r(null), 2200)),
+        ]);
+        const rawTxt = resp?.text || '';
+        const jsonMatch = rawTxt.match(/\{[\s\S]*?\}/);
+        if (jsonMatch) {
+          const parsed = JSON.parse(jsonMatch[0]);
+          if (typeof parsed.motif === 'string') motif = parsed.motif;
+          if (/^#[0-9A-Fa-f]{6}$/.test(parsed.accent || '')) {
+            chosen = { ...chosen, accent: parsed.accent };
+          }
+          break;
         }
+      } catch (err: any) {
+        const msg = String(err?.message || err);
+        if (msg.includes('404') || msg.includes('NOT_FOUND')) {
+          continue;
+        }
+        break;
       }
-    } catch {}
+    }
   }
 
   const cx = Math.round(width * (0.28 + ((hashBytes[1] + variant * 29) % 44) / 100));

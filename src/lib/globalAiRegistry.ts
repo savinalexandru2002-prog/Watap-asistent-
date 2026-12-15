@@ -92,7 +92,8 @@ const KNOWN_FAMILY_LABELS: Array<{ prefix: string; org: string }> = [
 ];
 
 const CURATED_FALLBACK_MODELS: DiscoveredGlobalModel[] = [
-  { id: 'google/gemini-2.5-flash', name: 'Google Gemini 2.5 Flash', org: 'Google DeepMind', contextLength: 1000000, era: 'new' },
+  { id: 'google/gemini-3.5-flash-lite', name: 'Google Gemini 3.5 Flash Lite', org: 'Google DeepMind', contextLength: 1000000, era: 'new' },
+  { id: 'google/gemini-3.8-flash', name: 'Google Gemini 3.8 Flash', org: 'Google DeepMind', contextLength: 1000000, era: 'new' },
   { id: 'openai/gpt-4o', name: 'OpenAI GPT-4o & o-series', org: 'OpenAI', contextLength: 128000, era: 'classic' },
   { id: 'openai/gpt-3.5-turbo', name: 'OpenAI GPT-3.5 Turbo (Clasic)', org: 'OpenAI', contextLength: 16385, era: 'classic' },
   { id: 'anthropic/claude-3.7-sonnet', name: 'Anthropic Claude 3.7 Sonnet', org: 'Anthropic', contextLength: 200000, era: 'new' },

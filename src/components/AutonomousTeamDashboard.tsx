@@ -88,6 +88,9 @@ export interface AutonomousDailyCycle {
     riskLevel?: 'low' | 'medium' | 'high';
     targetFile: string;
     diffSnippet: string;
+    totalAiCallsAttempted?: number;
+    failedAiCallsCount?: number;
+    proposerResults?: Array<{ id: string; name: string; ok: boolean; errorCode?: string | null; durationMs: number }>;
   };
   remyVerdict: {
     engine: string;
@@ -110,13 +113,14 @@ export interface AutonomousDailyCycle {
     durationMs: number;
   };
   testsPassed: boolean;
-  realVerificationResults?: { check: string; passed: boolean; output: string }[];
+  realVerificationResults?: { check: string; passed: boolean | null; output: string }[];
   preApprovalTests?: {
     syntaxSafe: boolean;
     noSecretsExposed: boolean;
     noBannedPaths: boolean;
     typescriptTypesValid: boolean | null;
   };
+  dbPersistenceWarning?: string | null;
   approvalStatus: 'auto_applied' | 'pending_user_approval' | 'user_approved' | 'approved_no_patch' | 'rejected_by_remy' | 'rejected_by_owner' | 'rolled_back';
   applied: boolean;
   appliedAt?: string;
@@ -186,7 +190,7 @@ export function AutonomousTeamDashboard() {
   const [quotas, setQuotas] = useState<DailyQuotaItem[]>([]);
   const [totalCallsToday, setTotalCallsToday] = useState<number>(0);
   const [weeklyReport, setWeeklyReport] = useState<WeeklyReportData | null>(null);
-  const [autoBackupInfo, setAutoBackupInfo] = useState<{ createdAt?: string; vipCount?: number } | null>(null);
+  const [autoBackupInfo, setAutoBackupInfo] = useState<{ createdAt?: string; vipCount?: number; source?: string } | null>(null);
   const [pendingGithubUpdate, setPendingGithubUpdate] = useState<PendingGithubUpdate | null>(null);
 
   const [level, setLevel] = useState<number>(1);
@@ -233,6 +237,7 @@ export function AutonomousTeamDashboard() {
         setAutoBackupInfo({
           createdAt: backupRes.snapshot.createdAt,
           vipCount: Array.isArray(backupRes.snapshot.vipContacts) ? backupRes.snapshot.vipContacts.length : 0,
+          source: backupRes.source || 'database',
         });
       }
     } catch {}
@@ -933,7 +938,13 @@ export function AutonomousTeamDashboard() {
                           <span>
                             <span className="text-slate-500">Ora verificării: </span>
                             <span>
-                              {new Date(cycle.remyVerdict.proof.verifiedAt).toLocaleString('ro-RO', { timeZone: 'Europe/Bucharest' })}
+                              {(() => {
+                                const raw = cycle.remyVerdict.proof.verifiedAt;
+                                const parsed = Date.parse(raw);
+                                return Number.isFinite(parsed)
+                                  ? new Date(parsed).toLocaleString('ro-RO', { timeZone: 'Europe/Bucharest' })
+                                  : raw;
+                              })()}
                             </span>
                           </span>
                         </div>
@@ -974,6 +985,12 @@ export function AutonomousTeamDashboard() {
 
               {/* GITHUB & STRUCTURED PROPOSAL */}
               <div className="space-y-2.5">
+                {cycle.dbPersistenceWarning && (
+                  <div className="text-[11px] font-mono bg-amber-950/30 border border-amber-500/40 text-amber-200 px-3 py-2 rounded-lg">
+                    ⚠️ {cycle.dbPersistenceWarning}
+                  </div>
+                )}
+
                 {cycle.githubCheck && (
                   <div className="text-[11px] font-mono bg-[#05070B] px-3 py-2 rounded-lg border border-white/[0.08] flex flex-wrap items-center justify-between gap-2">
                     <span className="text-slate-300">
@@ -987,6 +1004,25 @@ export function AutonomousTeamDashboard() {
                         {cycle.githubCheck.isNewer ? '🆕 Commit nou pe GitHub' : '✓ Sincronizat'}
                       </span>
                     )}
+                  </div>
+                )}
+
+                {cycle.teamProposal.proposerResults && cycle.teamProposal.proposerResults.length > 0 && (
+                  <div className="bg-[#05070B] p-3 rounded-lg border border-white/[0.08] space-y-1.5">
+                    <div className="text-[11px] font-mono text-slate-400 flex items-center justify-between">
+                      <span>Participare Consiliu AI ({cycle.teamProposal.proposerResults.length} motoare încercate)</span>
+                      <span>Apeluri totale (incl. eșecuri): {cycle.teamProposal.totalAiCallsAttempted ?? cycle.teamProposal.proposerResults.length}</span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-1.5 font-mono text-[10px]">
+                      {cycle.teamProposal.proposerResults.map((pr) => (
+                        <div key={pr.id} className="px-2 py-1 rounded bg-[#0B0E14] border border-white/[0.06] flex items-center justify-between gap-2">
+                          <span className={pr.ok ? 'text-emerald-400 truncate' : 'text-amber-300 truncate'}>
+                            {pr.ok ? '🟢' : '🟡'} {pr.name}
+                          </span>
+                          <span className="text-slate-400 shrink-0">{pr.ok ? `${pr.durationMs}ms` : pr.errorCode || 'EȘUAT'}</span>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
 
@@ -1018,7 +1054,7 @@ export function AutonomousTeamDashboard() {
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono">
                     {cycle.realVerificationResults.map((r) => (
                       <div key={r.check} className="p-2 rounded bg-[#05070B] border border-white/[0.08] truncate" title={r.output}>
-                        {r.passed ? '🟢' : '🔴'} {r.check}
+                        {r.passed === true ? '🟢' : r.passed === null ? '⚪ NEVERIFICAT ·' : '🔴'} {r.check}
                       </div>
                     ))}
                   </div>
@@ -1035,6 +1071,7 @@ export function AutonomousTeamDashboard() {
               <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.07]">
                 <div className="text-xs text-slate-400">
                   Buget consumat astăzi: <strong className="text-white">{cycle.budgetUsed}/{cycle.budgetLimit}</strong> apeluri AI
+                  {cycle.teamProposal.totalAiCallsAttempted ? ` (ultimul ciclu: ${cycle.teamProposal.totalAiCallsAttempted} încercări)` : ''}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -1218,7 +1255,11 @@ export function AutonomousTeamDashboard() {
             </div>
 
             <div className="p-3 rounded-lg bg-[#0B0E14] border border-white/[0.06] font-mono text-[11px] text-slate-300 space-y-1">
-              <div>Ultimul backup automat DB: {autoBackupInfo?.createdAt ? new Date(autoBackupInfo.createdAt).toLocaleString('ro-RO') : 'Se creează la 08:00 / manual'}</div>
+              <div>
+                Ultimul backup automat:{' '}
+                {autoBackupInfo?.createdAt ? new Date(autoBackupInfo.createdAt).toLocaleString('ro-RO') : 'Se creează la 08:00 / manual'}
+                {autoBackupInfo?.source === 'local_fallback' ? ' (sursă: copie locală sanitarizată)' : ''}
+              </div>
               {autoBackupInfo?.vipCount !== undefined && (
                 <div className="text-emerald-400">Contacte VIP în backup: {autoBackupInfo.vipCount}</div>
               )}

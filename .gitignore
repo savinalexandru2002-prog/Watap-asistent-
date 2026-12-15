@@ -9,3 +9,4 @@ coverage/
 bin/
 .zrok_data/
 baileys_auth/
+.alexia-local-state/
