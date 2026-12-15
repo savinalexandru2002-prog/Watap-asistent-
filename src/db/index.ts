@@ -1,5 +1,6 @@
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
+import fs from 'fs';
 import * as schema from './schema.ts';
 
 declare global {
@@ -25,13 +26,17 @@ export function isTransientDbError(err: any): boolean {
 
 export const createPool = () => {
   if (!global._postgresPool || global._postgresPool.ended) {
+    let host = process.env.SQL_HOST;
+    if (host && host.startsWith('/') && !fs.existsSync(host)) {
+      host = 'localhost';
+    }
     const newPool = new Pool({
-      host: process.env.SQL_HOST,
+      host,
       user: process.env.SQL_USER,
       password: process.env.SQL_PASSWORD,
       database: process.env.SQL_DB_NAME,
       max: 10,
-      connectionTimeoutMillis: 15000,
+      connectionTimeoutMillis: 3000,
       idleTimeoutMillis: 20000,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10000,

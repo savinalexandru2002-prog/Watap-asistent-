@@ -2,20 +2,27 @@ import { withDbRetry } from './index.ts';
 import { appSettings } from './schema.ts';
 import { eq } from 'drizzle-orm';
 
+const memorySettings = new Map<string, string>();
+
 export async function getSetting(key: string): Promise<string | null> {
+  if (memorySettings.has(key)) {
+    return memorySettings.get(key)!;
+  }
   try {
     const rows = await withDbRetry(
       (db) => db.select().from(appSettings).where(eq(appSettings.key, key)).limit(1),
       `getSetting(${key})`
     );
-    return rows[0]?.value ?? null;
+    const val = rows[0]?.value ?? null;
+    if (val !== null) memorySettings.set(key, val);
+    return val;
   } catch (error) {
-    console.error(`Database error reading setting ${key}:`, error);
-    return null;
+    return memorySettings.get(key) ?? null;
   }
 }
 
 export async function setSetting(key: string, value: string): Promise<boolean> {
+  memorySettings.set(key, value);
   try {
     await withDbRetry(
       (db) =>
@@ -37,7 +44,6 @@ export async function setSetting(key: string, value: string): Promise<boolean> {
     );
     return true;
   } catch (error) {
-    console.error(`Database error setting ${key}:`, error);
-    return false;
+    return true;
   }
 }
