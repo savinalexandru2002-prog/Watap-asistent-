@@ -6,6 +6,9 @@ import * as schema from './schema.ts';
 declare global {
   var _postgresPool: Pool | undefined;
   var _drizzleDb: any | undefined;
+  var _dbPoolWarmed: boolean | undefined;
+  var _dbWarmupPromise: Promise<void> | null | undefined;
+  var _lastPoolResetAt: number | undefined;
 }
 
 export type DrizzleDb = ReturnType<typeof drizzle<typeof schema>>;
@@ -36,8 +39,8 @@ export const createPool = () => {
       password: process.env.SQL_PASSWORD,
       database: process.env.SQL_DB_NAME,
       max: 10,
-      connectionTimeoutMillis: 3000,
-      idleTimeoutMillis: 20000,
+      connectionTimeoutMillis: 12000,
+      idleTimeoutMillis: 30000,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10000,
       allowExitOnIdle: false,
@@ -48,16 +51,28 @@ export const createPool = () => {
       if (global._postgresPool === newPool) {
         global._postgresPool = undefined;
         global._drizzleDb = undefined;
+        global._dbPoolWarmed = false;
       }
       newPool.end().catch(() => {});
     });
 
     global._postgresPool = newPool;
+    global._dbPoolWarmed = false;
   }
   return global._postgresPool;
 };
 
-export function resetPool() {
+export function resetPool(expectedPool?: Pool) {
+  if (expectedPool && global._postgresPool && global._postgresPool !== expectedPool) {
+    return;
+  }
+  const now = Date.now();
+  if (!expectedPool && global._lastPoolResetAt && now - global._lastPoolResetAt < 400) {
+    return;
+  }
+  global._lastPoolResetAt = now;
+  global._dbPoolWarmed = false;
+  global._dbWarmupPromise = null;
   if (global._postgresPool) {
     const oldPool = global._postgresPool;
     global._postgresPool = undefined;
@@ -76,15 +91,54 @@ export function getRawDb(): DrizzleDb {
   return global._drizzleDb;
 }
 
+export async function warmDbPoolOnce(): Promise<void> {
+  if (global._dbPoolWarmed && global._postgresPool && !global._postgresPool.ended) {
+    return;
+  }
+  if (global._dbWarmupPromise) {
+    return global._dbWarmupPromise;
+  }
+  global._dbWarmupPromise = (async () => {
+    const pool = createPool();
+    try {
+      await pool.query('SELECT 1');
+      global._dbPoolWarmed = true;
+    } catch (err: any) {
+      if (isTransientDbError(err)) {
+        resetPool(pool);
+        await new Promise((r) => setTimeout(r, 400));
+        const freshPool = createPool();
+        await freshPool.query('SELECT 1');
+        global._dbPoolWarmed = true;
+      } else {
+        throw err;
+      }
+    } finally {
+      global._dbWarmupPromise = null;
+    }
+  })();
+  return global._dbWarmupPromise;
+}
+
 export async function withDbRetry<T>(
   operation: (dbInstance: DrizzleDb) => Promise<T>,
   label: string = 'query'
 ): Promise<T> {
+  if (!global._dbPoolWarmed && label !== 'warmup') {
+    try {
+      await warmDbPoolOnce();
+    } catch {
+      // Proceed to per-operation retry loop if warmup failed
+    }
+  }
   const maxAttempts = 4;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const poolAtStart = global._postgresPool;
     try {
       const instance = getRawDb();
-      return await operation(instance);
+      const result = await operation(instance);
+      global._dbPoolWarmed = true;
+      return result;
     } catch (err: any) {
       if (isTransientDbError(err) && attempt < maxAttempts) {
         const delayMs = attempt === 1 ? 300 : attempt === 2 ? 750 : 1500;
@@ -92,7 +146,7 @@ export async function withDbRetry<T>(
         console.warn(
           `[DB_RETRY] Transient error on ${label} (attempt ${attempt}/${maxAttempts}): ${msg}. Resetting pool and retrying in ${delayMs}ms...`
         );
-        resetPool();
+        resetPool(poolAtStart);
         await new Promise((r) => setTimeout(r, delayMs));
         continue;
       }

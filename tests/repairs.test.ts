@@ -86,6 +86,7 @@ import {
   __setSettingsAdapterForTest,
   __clearMemorySettingsForTest,
 } from '../src/db/settings.ts';
+import { createPool, resetPool } from '../src/db/index.ts';
 import { sanitizeTunnelError, isCloudflareFallbackConfigured } from '../src/lib/zrokManager.ts';
 import { discoverGlobalAiCatalog } from '../src/lib/globalAiRegistry.ts';
 import { requireAdmin, verifyAdminRequest } from '../src/middleware/auth.ts';
@@ -1983,4 +1984,18 @@ test('Style-enhanced image prompt + real image generation honesty + Pollinations
   }
 });
 
-
+test('DB pool tolerates Cloud SQL cold-start (>10s timeout) and generation-safe resetPool preserves newer pools', async () => {
+  const stalePool = { ended: false, end: async () => {} } as any;
+  const freshPool = createPool();
+  try {
+    assert.ok((freshPool as any).options.connectionTimeoutMillis >= 10000);
+    // Calling resetPool with a stale pool reference must NOT tear down the newer active pool
+    resetPool(stalePool);
+    assert.equal(global._postgresPool, freshPool);
+    // Calling resetPool with the matching active pool reference resets it cleanly
+    resetPool(freshPool);
+    assert.equal(global._postgresPool, undefined);
+  } finally {
+    resetPool();
+  }
+});

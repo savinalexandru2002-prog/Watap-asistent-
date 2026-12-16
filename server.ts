@@ -22,7 +22,7 @@ import pino from 'pino';
 import QRCode from 'qrcode';
 
 import { getSetting, setSetting, flushPendingSettingsToDb, getUnsyncedSettingKeys } from './src/db/settings.ts';
-import { pingDatabase, resetPool } from './src/db/index.ts';
+import { pingDatabase, resetPool, warmDbPoolOnce } from './src/db/index.ts';
 import { saveWaMessage, getRecentWaMessages, countWaMessages } from './src/db/messages.ts';
 import {
   GEMINI_TEXT_MODELS,
@@ -4006,9 +4006,7 @@ setInterval(async () => {
   } catch {}
 }, 10_000);
 
-// Initialize persisted autonomous state
-loadAutonomousPersistedState().catch(() => {});
-
+// Persisted autonomous state loads once DB pool is warmed inside startServer()
 async function startServer() {
   const app = express();
   const port = process.env.PORT || 3000;
@@ -6852,9 +6850,11 @@ Text de tradus:
 
   app.use(vite.middlewares);
 
-  app.listen(port, () => {
+  app.listen(port, async () => {
     console.log(`Server running on http://localhost:${port}`);
-    // Start autonomous watchdog, WhatsApp, and Telegram Bot initialization
+    // Warm up DB pool once before concurrent subsystem DB reads to avoid cold-start timeout thundering herd
+    await warmDbPoolOnce().catch(() => {});
+    loadAutonomousPersistedState().catch(() => {});
     initWhatsAppSocket().catch(() => {});
     autoStartZrokIfConfigured(Number(port)).catch(() => {});
     watchdogTimerStarted = true;
