@@ -231,6 +231,13 @@ export function AutonomousTeamDashboard() {
   const [autoBackupInfo, setAutoBackupInfo] = useState<{ createdAt?: string; vipCount?: number; source?: string } | null>(null);
   const [pendingGithubUpdate, setPendingGithubUpdate] = useState<PendingGithubUpdate | null>(null);
   const [providers, setProviders] = useState<any[]>([]);
+  const [audioDiagnostics, setAudioDiagnostics] = useState<Array<{
+    providerId: string;
+    model?: string;
+    statusCode: string;
+    error?: string;
+    testedAt: string;
+  }>>([]);
   const [classroomDiscussions, setClassroomDiscussions] = useState<Array<{
     id: string;
     timestamp: string;
@@ -364,6 +371,7 @@ export function AutonomousTeamDashboard() {
         setBudgetLimit(statusRes.budgetLimit || 5);
         setBudgetUsed(statusRes.budgetUsed || 0);
         if (Array.isArray(statusRes.providers)) setProviders(statusRes.providers);
+        if (Array.isArray(statusRes.audioDiagnostics)) setAudioDiagnostics(statusRes.audioDiagnostics);
         if (Array.isArray(statusRes.classroomDiscussions)) setClassroomDiscussions(statusRes.classroomDiscussions);
       }
       if (ladderRes?.success && Array.isArray(ladderRes.ladder)) {
@@ -1150,6 +1158,28 @@ export function AutonomousTeamDashboard() {
                 );
               })}
             </div>
+            {audioDiagnostics.length > 0 && (
+              <div className="mt-3 pt-3 border-t border-white/[0.08] space-y-1.5">
+                <p className="text-[11px] font-semibold text-slate-300">🎙️ Ultima transcriere audio (cod per AI)</p>
+                <div className="flex flex-wrap gap-2">
+                  {audioDiagnostics.map((d, idx) => {
+                    const ok = d.statusCode === 'HTTP 200';
+                    return (
+                      <span
+                        key={`${d.providerId}-${idx}`}
+                        className={`px-2 py-0.5 rounded text-[10px] font-mono border ${
+                          ok
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                            : 'bg-red-500/15 text-red-300 border-red-500/30'
+                        }`}
+                      >
+                        {d.providerId}{d.model ? ` (${d.model})` : ''}: {d.statusCode}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* DISCUȚII ÎN CLASĂ (Echipa AI, Bănci & Remy) */}

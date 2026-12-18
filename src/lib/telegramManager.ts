@@ -81,6 +81,17 @@ export interface TelegramHooks {
   onStartCommand: (senderName: string) => Promise<string>;
   onBauStartCommand?: (senderName: string) => Promise<string>;
   onBauPauseCommand?: (senderName: string) => Promise<string>;
+  onBauInstruction?: (params: {
+    instruction: string;
+    senderName: string;
+    chatId: string;
+    source: 'command' | 'long_prompt';
+  }) => Promise<{
+    ok: boolean;
+    cycleId?: string;
+    message: string;
+    needsApproval?: boolean;
+  }>;
   onStatusCommand: () => Promise<string>;
   onTeamCommand: () => Promise<string>;
   onVerdictCommand: () => Promise<string>;
@@ -117,6 +128,9 @@ export interface TelegramHooks {
 
 const TELEGRAM_COMMANDS_LIST = [
   { command: '/start', description: 'Mesaj de bun venit și asociere proprietar', ownerOnly: false },
+  { command: '/bau', description: 'Trimite o instrucțiune direct către Bau: /bau <cerință>', ownerOnly: true },
+  { command: '/aproba', description: 'Aprobă ultima propunere Bau sau rescriere cod', ownerOnly: true },
+  { command: '/respinge', description: 'Respinge ultima propunere Bau sau rescriere cod', ownerOnly: true },
   { command: '/bau_start', description: 'Pornește autonomia lui Bau și a clasei AI', ownerOnly: true },
   { command: '/bau_pauza', description: 'Pune pe pauză autonomia Bau (chatul WA/TG continuă)', ownerOnly: true },
   { command: '/stop', description: 'Oprește răspunsurile automate Alexia', ownerOnly: true },
@@ -131,6 +145,26 @@ const TELEGRAM_COMMANDS_LIST = [
   { command: '/rollback', description: 'Restaurează versiunea anterioară de cod', ownerOnly: true },
   { command: '/restaureaza', description: 'Restaurează versiunea anterioară de cod', ownerOnly: true },
 ];
+
+export function isTelegramForwardedMessage(msg: any): boolean {
+  if (!msg || typeof msg !== 'object') return false;
+  return Boolean(
+    msg.forward_origin ||
+    msg.forward_from ||
+    msg.forward_from_chat ||
+    msg.forward_sender_name ||
+    msg.forward_date ||
+    msg.is_automatic_forward
+  );
+}
+
+export function isLongBauPrompt(rawText: string): boolean {
+  const text = String(rawText || '').trim();
+  if (!text || text.startsWith('/')) return false;
+  if (parseTelegramCodeRewrite(text)) return false;
+  const lineCount = text.split(/\r?\n/).length;
+  return text.length >= 160 || (lineCount >= 4 && text.length >= 80);
+}
 
 export function parseTelegramCodeRewrite(rawText: string): { filePath: string; codeContent: string } | null {
   const text = String(rawText || '').trim();
@@ -205,11 +239,32 @@ class TelegramManager {
   private incidentSyncChain: Promise<any> = Promise.resolve();
   private ownerPairingCode: string | null = null;
   private ownerPairingExpiresAt: number = 0;
+  private lastPendingApproval: { kind: 'cycle' | 'rewrite'; id: string } | null = null;
 
   public resetAlertStateForTest(): void {
     this.activeIncidents.clear();
     this.alertCooldowns.clear();
     this.incidentSyncChain = Promise.resolve();
+    this.lastPendingApproval = null;
+  }
+
+  public configureForTest(params: { hooks: TelegramHooks | null; ownerChatId: string | null; enabled?: boolean }): void {
+    this.hooks = params.hooks;
+    this.persistedOwnerChatId = params.ownerChatId;
+    this.enabledByAdmin = params.enabled ?? true;
+    this.lastPendingApproval = null;
+  }
+
+  public getLastPendingApproval(): { kind: 'cycle' | 'rewrite'; id: string } | null {
+    return this.lastPendingApproval ? { ...this.lastPendingApproval } : null;
+  }
+
+  public setLastPendingApproval(item: { kind: 'cycle' | 'rewrite'; id: string } | null): void {
+    this.lastPendingApproval = item ? { ...item } : null;
+  }
+
+  public async handleIncomingUpdateForTest(upd: any): Promise<void> {
+    await this.handleUpdate(upd);
   }
 
   private getToken(): string | null {
@@ -558,6 +613,9 @@ class TelegramManager {
       if (data.startsWith('tg_approve:')) {
         const cycleId = data.slice('tg_approve:'.length);
         const result = await this.hooks.onApproveCycle(cycleId);
+        if (this.lastPendingApproval?.kind === 'cycle' && this.lastPendingApproval.id === cycleId) {
+          this.lastPendingApproval = null;
+        }
         await this.callTelegramApi('answerCallbackQuery', {
           callback_query_id: cqId,
           text: result.ok ? 'Modificare aprobată!' : result.message.slice(0, 180),
@@ -577,6 +635,9 @@ class TelegramManager {
       } else if (data.startsWith('tg_reject:')) {
         const cycleId = data.slice('tg_reject:'.length);
         const result = await this.hooks.onRejectCycle(cycleId);
+        if (this.lastPendingApproval?.kind === 'cycle' && this.lastPendingApproval.id === cycleId) {
+          this.lastPendingApproval = null;
+        }
         await this.callTelegramApi('answerCallbackQuery', {
           callback_query_id: cqId,
           text: 'Modificare respinsă.',
@@ -598,6 +659,9 @@ class TelegramManager {
         const result = this.hooks.onConfirmRewriteCode
           ? await this.hooks.onConfirmRewriteCode({ rewriteId, senderName, chatId })
           : { ok: false, message: 'Confirmarea rescrierii de cod nu este disponibilă.' };
+        if (this.lastPendingApproval?.kind === 'rewrite' && this.lastPendingApproval.id === rewriteId) {
+          this.lastPendingApproval = null;
+        }
         await this.callTelegramApi('answerCallbackQuery', {
           callback_query_id: cqId,
           text: result.ok ? 'Cod aplicat și verificat!' : result.message.slice(0, 180),
@@ -619,6 +683,9 @@ class TelegramManager {
         const result = this.hooks.onCancelRewriteCode
           ? await this.hooks.onCancelRewriteCode({ rewriteId, senderName, chatId })
           : { ok: true, message: 'Rescriere anulată.' };
+        if (this.lastPendingApproval?.kind === 'rewrite' && this.lastPendingApproval.id === rewriteId) {
+          this.lastPendingApproval = null;
+        }
         await this.callTelegramApi('answerCallbackQuery', {
           callback_query_id: cqId,
           text: 'Rescriere anulată.',
@@ -712,7 +779,7 @@ class TelegramManager {
     const parts = text ? text.split(/\s+/) : [];
     const normalizedCmd = parts[0] ? parts[0].split('@')[0].toLowerCase() : '';
     const cmdArg = (parts[1] || '').trim().toUpperCase();
-    const isCommand = Boolean(text && text.startsWith('/'));
+    const isCommand = Boolean(text && text.startsWith('/') && !text.startsWith('//') && !text.startsWith('/*'));
 
     // Pair owner in private chat ONLY via valid, unexpired one-time pairing code generated from dashboard
     let ownerInfo = this.getOwnerChatId();
@@ -739,6 +806,32 @@ class TelegramManager {
     }
 
     const isOwner = this.isSenderOwner(chatId, fromId);
+
+    // SECURITY: Forwarded messages NEVER trigger Bau, commands, code writes, or approvals!
+    if (isTelegramForwardedMessage(msg)) {
+      const hasCode = Boolean(text && parseTelegramCodeRewrite(text));
+      const deniedMsg = '⚠️ Mesaj redirecționat ignorat — Bau nu execută comenzi, instrucțiuni sau cod din mesaje forward.';
+      if (isOwner) {
+        await this.sendTextMessage(chatId, deniedMsg);
+      }
+      this.addLog({
+        timestamp: new Date().toISOString(),
+        chatId: maskChatId(chatId) || 'anon',
+        senderName,
+        username,
+        isOwner,
+        direction: 'in',
+        action: 'command_denied',
+        incomingText: hasCode
+          ? '[Mesaj redirecționat cu cod — conținut omis din log]'
+          : text
+          ? `[Mesaj redirecționat (${text.length} caractere) — ignorat]`
+          : '[Media redirecționată — ignorată]',
+        replyText: isOwner ? deniedMsg : undefined,
+        reason: 'Mesaj redirecționat ignorat — Bau nu declanșează execuții din forward.',
+      });
+      return;
+    }
 
     // Handle incoming Telegram media (photo, audio/voice, video) — OWNER ONLY before downloading any file
     if (!text && (hasPhoto || hasAudio || hasVideo)) {
@@ -889,7 +982,7 @@ class TelegramManager {
     if (isCommand) {
       if (normalizedCmd === '/start') {
         const reply = isOwner
-          ? `${justLinkedOwner ? '✅ Cont asociat ca proprietar Alexandru!\n\n' : ''}Bună, Alexandru! Sunt Alexia pe Telegram.\nComenzi disponibile:\n• /bau_start / /bau_pauza — pornește sau pune pe pauză autonomia Bau\n• /status — sănătate reală WhatsApp / DB / AI / zrok\n• /echipa — scara ierarhică azi\n• /verdict — ultimul verdict Remy\n• /rezumat — rezumat zilnic\n• /stop / /porneste — control răspunsuri automate\nSau scrie-mi orice mesaj obișnuit.`
+          ? `${justLinkedOwner ? '✅ Cont asociat ca proprietar Alexandru!\n\n' : ''}Bună, Alexandru! Sunt Alexia pe Telegram.\nComenzi disponibile:\n• /bau <instrucțiune> — trimite direct instrucțiune către Bau\n• /aproba / /respinge — aprobă sau respinge propunerea curentă\n• /scrie cale/fisier.ts — propune modificare de cod cu confirmare\n• /bau_start / /bau_pauza — pornește sau pune pe pauză autonomia Bau\n• /status — sănătate reală WhatsApp / DB / AI / zrok\n• /echipa — scara ierarhică azi\n• /verdict — ultimul verdict Remy\n• /rezumat — rezumat zilnic\n• /stop / /porneste — control răspunsuri automate\nSau scrie-mi un prompt lung / cod cu \`// file: cale/fisier.ts\`.`
           : 'Acces rezervat proprietarului. Pentru asociere, generează un cod unic din panoul Telegram al aplicației și trimite /start COD.';
 
         await this.sendTextMessage(chatId, reply);
@@ -908,6 +1001,10 @@ class TelegramManager {
       }
 
       const controlCommands = [
+        '/bau',
+        '/aproba',
+        '/aprobă',
+        '/respinge',
         '/bau_start',
         '/bau_pauza',
         '/bau_pause',
@@ -928,6 +1025,7 @@ class TelegramManager {
         if (!isOwner) {
           const deniedMsg = 'Comenzile de control sunt disponibile doar pentru contul proprietarului.';
           await this.sendTextMessage(chatId, deniedMsg);
+          const hasCode = Boolean(parseTelegramCodeRewrite(text));
           this.addLog({
             timestamp: new Date().toISOString(),
             chatId: maskChatId(chatId) || 'anon',
@@ -936,7 +1034,7 @@ class TelegramManager {
             isOwner: false,
             direction: 'in',
             action: 'command_denied',
-            incomingText: text,
+            incomingText: hasCode ? `[Comandă cod respinsă — conținut omis]` : text,
             replyText: deniedMsg,
             reason: 'Cont străin a încercat o comandă de control.',
           });
@@ -946,8 +1044,86 @@ class TelegramManager {
         const t0 = Date.now();
         let reply = '';
         let logIncomingText = text;
+        let logAction: TelegramLogEntry['action'] = 'command';
         let replyMarkup: Record<string, any> | undefined;
-        if (normalizedCmd === '/bau_start') {
+        if (normalizedCmd === '/bau') {
+          const instruction = text.replace(/^\/bau(?:@[A-Za-z0-9_]+)?\s*/i, '').trim();
+          if (!instruction) {
+            reply = 'Folosește: /bau <instrucțiune> (sau trimite direct un prompt lung ori cod cu `// file: cale/fisier.ts`).';
+          } else if (!this.hooks.onBauInstruction) {
+            reply = 'Handler-ul pentru instrucțiuni directe Bau nu este configurat în server.';
+          } else {
+            logIncomingText = `[Comandă /bau — ${instruction.length} caractere]`;
+            await this.sendTextMessage(chatId, 'Am luat, lucrez.');
+            const res = await this.hooks.onBauInstruction({
+              instruction,
+              senderName,
+              chatId,
+              source: 'command',
+            });
+            reply = res.message;
+            logAction = 'approval';
+            if (res.needsApproval && res.cycleId) {
+              this.lastPendingApproval = { kind: 'cycle', id: res.cycleId };
+              replyMarkup = {
+                inline_keyboard: [
+                  [
+                    { text: '✅ Aprobă', callback_data: `tg_approve:${res.cycleId}` },
+                    { text: '❌ Respinge', callback_data: `tg_reject:${res.cycleId}` },
+                  ],
+                ],
+              };
+            }
+          }
+        } else if (normalizedCmd === '/aproba' || normalizedCmd === '/aprobă') {
+          const explicitId = (parts[1] || '').trim();
+          const target = explicitId
+            ? { kind: explicitId.startsWith('rw-') ? ('rewrite' as const) : ('cycle' as const), id: explicitId }
+            : this.lastPendingApproval;
+          if (!target) {
+            reply = 'ℹ️ Nu există nicio propunere sau rescriere de cod în așteptarea aprobării.';
+          } else if (target.kind === 'rewrite') {
+            const res = this.hooks.onConfirmRewriteCode
+              ? await this.hooks.onConfirmRewriteCode({ rewriteId: target.id, senderName, chatId })
+              : { ok: false, message: 'Confirmarea rescrierii de cod nu este disponibilă.' };
+            if (!explicitId || this.lastPendingApproval?.id === target.id) {
+              this.lastPendingApproval = null;
+            }
+            reply = res.message;
+            logAction = res.rolledBack ? 'rollback' : 'code_rewrite';
+          } else {
+            const res = await this.hooks.onApproveCycle(target.id);
+            if (!explicitId || this.lastPendingApproval?.id === target.id) {
+              this.lastPendingApproval = null;
+            }
+            reply = res.message;
+            logAction = res.rolledBack ? 'rollback' : 'approval';
+          }
+        } else if (normalizedCmd === '/respinge') {
+          const explicitId = (parts[1] || '').trim();
+          const target = explicitId
+            ? { kind: explicitId.startsWith('rw-') ? ('rewrite' as const) : ('cycle' as const), id: explicitId }
+            : this.lastPendingApproval;
+          if (!target) {
+            reply = 'ℹ️ Nu există nicio propunere sau rescriere de cod de respins.';
+          } else if (target.kind === 'rewrite') {
+            const res = this.hooks.onCancelRewriteCode
+              ? await this.hooks.onCancelRewriteCode({ rewriteId: target.id, senderName, chatId })
+              : { ok: true, message: 'Rescriere anulată.' };
+            if (!explicitId || this.lastPendingApproval?.id === target.id) {
+              this.lastPendingApproval = null;
+            }
+            reply = res.message;
+            logAction = 'code_rewrite';
+          } else {
+            const res = await this.hooks.onRejectCycle(target.id);
+            if (!explicitId || this.lastPendingApproval?.id === target.id) {
+              this.lastPendingApproval = null;
+            }
+            reply = res.message;
+            logAction = 'approval';
+          }
+        } else if (normalizedCmd === '/bau_start') {
           reply = this.hooks.onBauStartCommand
             ? await this.hooks.onBauStartCommand(senderName)
             : 'Controlul Bau nu este configurat în server.';
@@ -967,6 +1143,7 @@ class TelegramManager {
             : null;
           reply = remReply || 'Folosește formatul: /memento mâine la 9 să sun la contabil (sau peste 30 minute ...)';
         } else if (normalizedCmd === '/scrie' || normalizedCmd === '/rescrie') {
+          logAction = 'code_rewrite';
           const parsed = parseTelegramCodeRewrite(text);
           logIncomingText = parsed?.filePath
             ? `[Comandă ${normalizedCmd} pentru ${parsed.filePath} — cod omis din log]`
@@ -982,6 +1159,7 @@ class TelegramManager {
             });
             reply = staged.message;
             if (staged.ok && staged.rewriteId) {
+              this.lastPendingApproval = { kind: 'rewrite', id: staged.rewriteId };
               replyMarkup = {
                 inline_keyboard: [
                   [
@@ -1020,7 +1198,7 @@ class TelegramManager {
           username,
           isOwner: true,
           direction: 'in',
-          action: normalizedCmd === '/scrie' || normalizedCmd === '/rescrie' ? 'code_rewrite' : 'command',
+          action: logAction,
           incomingText: logIncomingText,
           replyText: reply,
           durationMs: Date.now() - t0,
@@ -1030,7 +1208,7 @@ class TelegramManager {
 
       // Unknown slash command
       const unknownMsg = isOwner
-        ? 'Comandă necunoscută. Folosește: /bau_start, /bau_pauza, /status, /echipa, /verdict, /rezumat, /memento, /scrie, /rollback, /stop sau /porneste.'
+        ? 'Comandă necunoscută. Folosește: /bau, /aproba, /respinge, /bau_start, /bau_pauza, /status, /echipa, /verdict, /rezumat, /memento, /scrie, /rollback, /stop sau /porneste.'
         : 'Îmi poți scrie direct fără comenzi cu /.';
       await this.sendTextMessage(chatId, unknownMsg);
       this.addLog({
@@ -1086,6 +1264,9 @@ class TelegramManager {
                 ],
               }
             : undefined;
+        if (staged.ok && staged.rewriteId) {
+          this.lastPendingApproval = { kind: 'rewrite', id: staged.rewriteId };
+        }
         await this.sendTextMessage(chatId, staged.message, replyMarkup);
         this.addLog({
           timestamp: new Date().toISOString(),
@@ -1142,6 +1323,46 @@ class TelegramManager {
         });
         return;
       }
+    }
+
+    // Long prompt from owner on Telegram -> automatically handled directly by Bau (with "Am luat, lucrez.")
+    if (this.hooks.onBauInstruction && isLongBauPrompt(text)) {
+      const t0 = Date.now();
+      await this.sendTextMessage(chatId, 'Am luat, lucrez.');
+      const res = await this.hooks.onBauInstruction({
+        instruction: text,
+        senderName,
+        chatId,
+        source: 'long_prompt',
+      });
+      const replyMarkup =
+        res.needsApproval && res.cycleId
+          ? {
+              inline_keyboard: [
+                [
+                  { text: '✅ Aprobă', callback_data: `tg_approve:${res.cycleId}` },
+                  { text: '❌ Respinge', callback_data: `tg_reject:${res.cycleId}` },
+                ],
+              ],
+            }
+          : undefined;
+      if (res.needsApproval && res.cycleId) {
+        this.lastPendingApproval = { kind: 'cycle', id: res.cycleId };
+      }
+      await this.sendTextMessage(chatId, res.message, replyMarkup);
+      this.addLog({
+        timestamp: new Date().toISOString(),
+        chatId: maskChatId(chatId) || 'owner',
+        senderName,
+        username,
+        isOwner,
+        direction: 'in',
+        action: 'approval',
+        incomingText: `[Prompt lung preluat de Bau — ${text.length} caractere]`,
+        replyText: res.message,
+        durationMs: Date.now() - t0,
+      });
+      return;
     }
 
     // Normal chat message from owner: single AI call, short & warm Romanian Alexia style

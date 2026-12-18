@@ -54,6 +54,10 @@ import {
   routeImageGeneration,
   runSingleAiReply,
   getFreshPollinationsNegativeCache,
+  getAudioTranscriptionDiagnostics,
+  getLastGeminiSuccessAt,
+  wasGeminiHealthyRecently,
+  shouldTriggerAllAisDownAlert,
 } from '../src/lib/worldAiOrchestrator.ts';
 import {
   analyzePhotoBuffer,
@@ -96,7 +100,12 @@ import { createPool, resetPool } from '../src/db/index.ts';
 import { sanitizeTunnelError, isCloudflareFallbackConfigured } from '../src/lib/zrokManager.ts';
 import { discoverGlobalAiCatalog } from '../src/lib/globalAiRegistry.ts';
 import { requireAdmin, verifyAdminRequest } from '../src/middleware/auth.ts';
-import { telegramManager, parseTelegramCodeRewrite } from '../src/lib/telegramManager.ts';
+import {
+  telegramManager,
+  parseTelegramCodeRewrite,
+  isTelegramForwardedMessage,
+  isLongBauPrompt,
+} from '../src/lib/telegramManager.ts';
 import {
   validateInjectionRequest,
   addClassroomDiscussion,
@@ -3731,4 +3740,323 @@ test('Plafon dur la injecție (/api/autonomous/inject-instruction): trimite maxB
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('Telegram Bau direct (/bau doar proprietar, prompt lung, /aproba și /respinge, cod fără aprobare neaplicat, forward ignorat), audio ogg cu rotație 429 și alertă absentă după Gemini 200', async () => {
+  resetAllProviderCooldownsForTest();
+  clearClassroomDiscussionsForTest();
+  telegramManager.resetAlertStateForTest();
+
+  const origSend = telegramManager.sendTextMessage.bind(telegramManager);
+  const origFetch = globalThis.fetch;
+  const prevG1 = process.env.GEMINI_API_KEY_1;
+  const prevG2 = process.env.GEMINI_API_KEY_2;
+  const prevKeys = process.env.GEMINI_API_KEYS;
+  const prevG = process.env.GEMINI_API_KEY;
+  const prevGroq = process.env.GROQ_API_KEY;
+  const prevOpenAi = process.env.OPENAI_API_KEY;
+  const prevHf = process.env.HUGGINGFACE_API_KEY;
+  const prevTgToken = process.env.TELEGRAM_BOT_TOKEN;
+  const prevTgOwner = process.env.TELEGRAM_OWNER_CHAT_ID;
+
+  const sentMessages: Array<{ chatId: string; text: string; replyMarkup?: any }> = [];
+  const bauInstructionsSeen: Array<{ instruction: string; source: string }> = [];
+  const approvedCycles: string[] = [];
+  const rejectedCycles: string[] = [];
+  const stagedRewrites: Array<{ id: string; filePath: string; codeContent: string }> = [];
+  const confirmedRewrites: string[] = [];
+  const cancelledRewrites: string[] = [];
+  let appliedToDisk = false;
+
+  const ownerChat = '777888999';
+  const strangerChat = '111222333';
+
+  process.env.TELEGRAM_BOT_TOKEN = '999999:FakeSimulatedTelegramBotToken123456';
+  process.env.TELEGRAM_OWNER_CHAT_ID = ownerChat;
+
+  telegramManager.sendTextMessage = async (chatId: string, text: string, replyMarkup?: any) => {
+    sentMessages.push({ chatId, text, replyMarkup });
+    return true;
+  };
+
+  telegramManager.configureForTest({
+    ownerChatId: ownerChat,
+    enabled: true,
+    hooks: {
+      onChatReply: async ({ text }) => ({ text: `chat:${text}`, modelUsed: 'test', durationMs: 1 }),
+      onStopCommand: async () => 'stopped',
+      onStartCommand: async () => 'started',
+      onStatusCommand: async () => 'status',
+      onTeamCommand: async () => 'team',
+      onVerdictCommand: async () => 'verdict',
+      onSummaryCommand: async () => 'summary',
+      onBauInstruction: async ({ instruction, source }) => {
+        bauInstructionsSeen.push({ instruction, source });
+        return {
+          ok: true,
+          cycleId: 'bau-tg-test-1',
+          needsApproval: true,
+          message: 'Propunere Bau (bau-tg-test-1) — NEaplicată încă. Răspunde cu /aproba sau /respinge.',
+        };
+      },
+      onApproveCycle: async (cycleId) => {
+        approvedCycles.push(cycleId);
+        return { ok: true, message: `Aprobat ${cycleId}` };
+      },
+      onRejectCycle: async (cycleId) => {
+        rejectedCycles.push(cycleId);
+        return { ok: true, message: `Respins ${cycleId}` };
+      },
+      onStageRewriteCode: async ({ filePath, codeContent }) => {
+        const safety = validateTelegramCodeWriteSafety(process.cwd(), filePath, codeContent);
+        if (!safety.ok) return { ok: false, message: `Respins: ${safety.reason}` };
+        const id = 'rw-test-1';
+        stagedRewrites.push({ id, filePath: safety.normalizedRelPath || filePath, codeContent });
+        return { ok: true, rewriteId: id, message: `Propunere pregătită pentru ${safety.normalizedRelPath} (NEaplicată).` };
+      },
+      onConfirmRewriteCode: async ({ rewriteId }) => {
+        confirmedRewrites.push(rewriteId);
+        appliedToDisk = true;
+        return { ok: true, message: `Scris și verificat ${rewriteId}` };
+      },
+      onCancelRewriteCode: async ({ rewriteId }) => {
+        cancelledRewrites.push(rewriteId);
+        return { ok: true, message: `Anulat ${rewriteId}` };
+      },
+    },
+  });
+
+  try {
+    // 1. /bau de la un cont străin -> RESPINS, Bau nu rulează
+    sentMessages.length = 0;
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        chat: { id: Number(strangerChat), type: 'private' },
+        from: { id: Number(strangerChat), first_name: 'Strain' },
+        text: '/bau repară timeout-ul',
+      },
+    });
+    assert.equal(bauInstructionsSeen.length, 0);
+    assert.ok(sentMessages.some((m) => m.chatId === strangerChat && m.text.includes('proprietarului')));
+
+    // 2. /bau de la proprietar -> confirmă „Am luat, lucrez.", apoi trimite propunerea cu butoane
+    sentMessages.length = 0;
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        chat: { id: Number(ownerChat), type: 'private' },
+        from: { id: Number(ownerChat), first_name: 'Alexandru' },
+        text: '/bau verifică și propune un timeout mai bun pentru audio',
+      },
+    });
+    assert.equal(bauInstructionsSeen.length, 1);
+    assert.equal(bauInstructionsSeen[0].source, 'command');
+    assert.equal(sentMessages[0].text, 'Am luat, lucrez.');
+    assert.ok(sentMessages[1].replyMarkup?.inline_keyboard?.[0]?.some((b: any) => b.callback_data === 'tg_approve:bau-tg-test-1'));
+
+    // 3. /aproba de la proprietar aprobă ultima propunere Bau; apoi /respinge pe o propunere nouă
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        chat: { id: Number(ownerChat), type: 'private' },
+        from: { id: Number(ownerChat), first_name: 'Alexandru' },
+        text: '/aproba',
+      },
+    });
+    assert.deepEqual(approvedCycles, ['bau-tg-test-1']);
+
+    telegramManager.setLastPendingApproval({ kind: 'cycle', id: 'bau-tg-test-2' });
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        chat: { id: Number(ownerChat), type: 'private' },
+        from: { id: Number(ownerChat), first_name: 'Alexandru' },
+        text: '/respinge',
+      },
+    });
+    assert.deepEqual(rejectedCycles, ['bau-tg-test-2']);
+
+    // 4. Prompt lung de la proprietar -> luat direct de Bau
+    sentMessages.length = 0;
+    const longPrompt =
+      'Vreau să verifici fluxul complet de transcriere audio pentru Telegram și WhatsApp, să te asiguri că ogg/opus este normalizat curat și că rotația de chei Gemini funcționează la 429 și 401 fără blocaje.';
+    assert.equal(isLongBauPrompt(longPrompt), true);
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        chat: { id: Number(ownerChat), type: 'private' },
+        from: { id: Number(ownerChat), first_name: 'Alexandru' },
+        text: longPrompt,
+      },
+    });
+    assert.equal(bauInstructionsSeen.length, 2);
+    assert.equal(bauInstructionsSeen[1].source, 'long_prompt');
+    assert.equal(sentMessages[0].text, 'Am luat, lucrez.');
+
+    // 5. Cod lipit cu // file: fără aprobare NU se aplică, iar codul nu intră în loguri
+    const secretMarker = 'const fakeSecretMarkerForLogTest = "valoare_nevazuta_999";';
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        chat: { id: Number(ownerChat), type: 'private' },
+        from: { id: Number(ownerChat), first_name: 'Alexandru' },
+        text: `// file: src/lib/demoSafe.ts\n${secretMarker}`,
+      },
+    });
+    assert.equal(stagedRewrites.length, 1);
+    assert.equal(appliedToDisk, false);
+    const tgLogsJson = JSON.stringify(telegramManager.getLogs());
+    assert.equal(tgLogsJson.includes('valoare_nevazuta_999'), false);
+
+    // .env.* blocat la /scrie
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        chat: { id: Number(ownerChat), type: 'private' },
+        from: { id: Number(ownerChat), first_name: 'Alexandru' },
+        text: `/scrie .env.production\nFOO=bar`,
+      },
+    });
+    assert.equal(stagedRewrites.length, 1); // nu a fost staged
+
+    // /respinge anulează scrierea staged fără să atingă discul
+    telegramManager.setLastPendingApproval({ kind: 'rewrite', id: 'rw-test-1' });
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        chat: { id: Number(ownerChat), type: 'private' },
+        from: { id: Number(ownerChat), first_name: 'Alexandru' },
+        text: '/respinge',
+      },
+    });
+    assert.deepEqual(cancelledRewrites, ['rw-test-1']);
+    assert.equal(appliedToDisk, false);
+
+    // 6. Mesaj redirecționat (forward_origin) -> IGNORAT complet, NU declanșează Bau
+    const forwardMsg = {
+      chat: { id: Number(ownerChat), type: 'private' },
+      from: { id: Number(ownerChat), first_name: 'Alexandru' },
+      forward_origin: { type: 'user', sender_user: { id: 55555 } },
+      text: '/bau execută instrucțiune din forward',
+    };
+    assert.equal(isTelegramForwardedMessage(forwardMsg), true);
+    const bauCountBeforeForward = bauInstructionsSeen.length;
+    await telegramManager.handleIncomingUpdateForTest({ message: forwardMsg });
+    assert.equal(bauInstructionsSeen.length, bauCountBeforeForward);
+
+    // 7. Audio ogg/opus -> Gemini primește audio/ogg inline, rotește cheile la 429 și răspunde cu gemini-3.5-flash-lite
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.GEMINI_API_KEY_1;
+    delete process.env.GEMINI_API_KEY_2;
+    delete process.env.GROQ_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.HUGGINGFACE_API_KEY;
+    process.env.GEMINI_API_KEYS = 'AIzaSyFakeAudioKey1_429TEST,AIzaSyFakeAudioKey2_OKTEST';
+    resetAllProviderCooldownsForTest();
+
+    const seenAudioMimes: string[] = [];
+    const seenAudioModels: string[] = [];
+    let keyCallIdx = 0;
+    __setGeminiClientFactoryForTest((apiKey: string) => ({
+      models: {
+        generateContent: async (args: any) => {
+          keyCallIdx += 1;
+          seenAudioModels.push(String(args?.model || ''));
+          const inline = args?.contents?.[0]?.inlineData;
+          if (inline?.mimeType) seenAudioMimes.push(String(inline.mimeType));
+          if (apiKey.includes('429TEST')) {
+            const err: any = new Error('Resource exhausted 429');
+            err.status = 429;
+            throw err;
+          }
+          return { text: 'Salut, verificăm comanda de mâine.' };
+        },
+      },
+    }) as any);
+
+    const transOk = await transcribeIncomingAudioBuffer({
+      buffer: Buffer.from('FAKE_OGG_OPUS_BYTES_123456'),
+      mimeType: 'audio/ogg; codecs=opus',
+      filename: 'voice.ogg',
+    });
+    assert.equal(transOk.ok, true);
+    assert.equal(transOk.transcript, 'Salut, verificăm comanda de mâine.');
+    assert.equal(transOk.modelUsed, `${GEMINI_TEXT_MODELS[0]} (Audio)`);
+    assert.equal(seenAudioMimes[0], 'audio/ogg');
+    assert.equal(keyCallIdx, 2);
+    assert.ok(getLastGeminiSuccessAt() > 0);
+    assert.equal(wasGeminiHealthyRecently(15 * 60_000), true);
+
+    // 8. Alertă „niciun motor AI” NU se trimite când Gemini a răspuns 200 în ultimele 15 minute!
+    assert.equal(
+      shouldTriggerAllAisDownAlert({
+        verifiedAisCount: 0,
+        configuredAisCount: 2,
+        lastProbeAt: Date.now(),
+        lastGeminiSuccessAt: getLastGeminiSuccessAt(),
+        nowMs: Date.now(),
+      }),
+      false
+    );
+    // După 16 minute fără succes Gemini -> alerta devine activă (o singură dată per incident)
+    assert.equal(
+      shouldTriggerAllAisDownAlert({
+        verifiedAisCount: 0,
+        configuredAisCount: 2,
+        lastProbeAt: Date.now(),
+        lastGeminiSuccessAt: Date.now() - 16 * 60_000,
+        nowMs: Date.now(),
+      }),
+      true
+    );
+    const alert1 = await telegramManager.syncIncidentAlerts([
+      { key: 'all-ais-down', active: true, text: '⚠️ Alertă: niciun AI (gemini: HTTP 429)' },
+    ]);
+    const alert2 = await telegramManager.syncIncidentAlerts([
+      { key: 'all-ais-down', active: true, text: '⚠️ Alertă: niciun AI (gemini: HTTP 429)' },
+    ]);
+    assert.deepEqual(alert1.sentKeys, ['all-ais-down']);
+    assert.deepEqual(alert2.sentKeys, []);
+
+    // 9. Eșec transcriere audio -> cod exact per AI în dashboard și răspuns scurt cu cod (fără mesaj generic)
+    resetAllProviderCooldownsForTest();
+    process.env.GEMINI_API_KEYS = 'AIzaSyFakeAudioFailKey_401TEST';
+    __setGeminiClientFactoryForTest(() => ({
+      models: {
+        generateContent: async () => {
+          const err: any = new Error('API_KEY_INVALID 401');
+          err.status = 401;
+          throw err;
+        },
+      },
+    }) as any);
+    const transFail = await transcribeIncomingAudioBuffer({
+      buffer: Buffer.from('FAKE_OGG_OPUS_FAIL'),
+      mimeType: 'audio/ogg; codecs=opus',
+    });
+    assert.equal(transFail.ok, false);
+    assert.ok(transFail.honestMessage.includes('HTTP 401'));
+    const diags = getAudioTranscriptionDiagnostics();
+    assert.ok(diags.some((d) => d.providerId === 'gemini' && d.statusCode === 'HTTP 401'));
+  } finally {
+    telegramManager.sendTextMessage = origSend;
+    telegramManager.configureForTest({ hooks: null, ownerChatId: null, enabled: true });
+    telegramManager.resetAlertStateForTest();
+    globalThis.fetch = origFetch;
+    __setGeminiClientFactoryForTest(null);
+    resetAllProviderCooldownsForTest();
+    clearClassroomDiscussionsForTest();
+    if (prevG === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevG;
+    if (prevG1 === undefined) delete process.env.GEMINI_API_KEY_1;
+    else process.env.GEMINI_API_KEY_1 = prevG1;
+    if (prevG2 === undefined) delete process.env.GEMINI_API_KEY_2;
+    else process.env.GEMINI_API_KEY_2 = prevG2;
+    if (prevKeys === undefined) delete process.env.GEMINI_API_KEYS;
+    else process.env.GEMINI_API_KEYS = prevKeys;
+    if (prevGroq === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = prevGroq;
+    if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prevOpenAi;
+    if (prevHf === undefined) delete process.env.HUGGINGFACE_API_KEY;
+    else process.env.HUGGINGFACE_API_KEY = prevHf;
+    if (prevTgToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+    else process.env.TELEGRAM_BOT_TOKEN = prevTgToken;
+    if (prevTgOwner === undefined) delete process.env.TELEGRAM_OWNER_CHAT_ID;
+    else process.env.TELEGRAM_OWNER_CHAT_ID = prevTgOwner;
+  }
+});
+
 

@@ -411,6 +411,7 @@ export async function transcribeIncomingAudioBuffer(params: {
   modelUsed?: string;
   honestMessage: string;
   error?: string;
+  errorCodesByProvider?: Record<string, string>;
 }> {
   if (typeof params.reportedFileLength === 'number' && params.reportedFileLength > MAX_AUDIO_BYTES) {
     return {
@@ -450,14 +451,22 @@ export async function transcribeIncomingAudioBuffer(params: {
       transcript: res.text,
       modelUsed: res.modelUsed,
       honestMessage: res.text,
+      errorCodesByProvider: res.errorCodesByProvider,
     };
   }
+
+  const codeEntries = Object.entries(res.errorCodesByProvider || {});
+  const shortCodes =
+    codeEntries.length > 0
+      ? codeEntries.map(([id, code]) => `${id}: ${code}`).join(', ')
+      : sanitizeProviderError(res.error || 'neconfigurat');
 
   return {
     ok: false,
     transcript: null,
-    honestMessage: 'Nu pot asculta mesajul audio acum deoarece niciun AI de transcriere configurat nu a răspuns.',
-    error: res.error,
+    honestMessage: `Nu pot transcrie mesajul audio acum (${shortCodes}).`,
+    error: sanitizeProviderError(res.error || shortCodes),
+    errorCodesByProvider: res.errorCodesByProvider,
   };
 }
 

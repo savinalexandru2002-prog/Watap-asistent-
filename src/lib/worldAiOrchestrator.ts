@@ -84,8 +84,18 @@ const providerCooldownMap = new Map<
   { until: number; code: string; reason: string }
 >();
 
+export interface AudioProviderDiagnosticEntry {
+  providerId: string;
+  model?: string;
+  statusCode: string;
+  error?: string;
+  testedAt: string;
+}
+
 let lastGithubDiagnostics: GithubModelDiagnosticEntry[] = [];
 let lastGeminiDiagnostics: GeminiModelDiagnosticEntry[] = [];
+let lastAudioTranscriptionDiagnostics: AudioProviderDiagnosticEntry[] = [];
+let lastGemini200At: number = 0;
 
 export function getGithubModelsDiagnostics(): GithubModelDiagnosticEntry[] {
   return [...lastGithubDiagnostics];
@@ -93,6 +103,43 @@ export function getGithubModelsDiagnostics(): GithubModelDiagnosticEntry[] {
 
 export function getGeminiDiagnostics(): GeminiModelDiagnosticEntry[] {
   return [...lastGeminiDiagnostics];
+}
+
+export function getAudioTranscriptionDiagnostics(): AudioProviderDiagnosticEntry[] {
+  return [...lastAudioTranscriptionDiagnostics];
+}
+
+export function resetAudioTranscriptionDiagnosticsForTest(): void {
+  lastAudioTranscriptionDiagnostics = [];
+}
+
+export function getLastGeminiSuccessAt(): number {
+  return lastGemini200At;
+}
+
+export function wasGeminiHealthyRecently(
+  windowMs: number = 15 * 60_000,
+  nowMs: number = Date.now()
+): boolean {
+  return lastGemini200At > 0 && nowMs - lastGemini200At < windowMs;
+}
+
+export function shouldTriggerAllAisDownAlert(params: {
+  verifiedAisCount: number;
+  configuredAisCount: number;
+  lastProbeAt: number;
+  lastGeminiSuccessAt?: number;
+  nowMs?: number;
+  windowMs?: number;
+}): boolean {
+  const nowMs = params.nowMs ?? Date.now();
+  const windowMs = params.windowMs ?? 15 * 60_000;
+  const geminiOkAt = params.lastGeminiSuccessAt ?? lastGemini200At;
+  if (params.verifiedAisCount > 0) return false;
+  if (params.configuredAisCount <= 0) return false;
+  if (params.lastProbeAt <= 0) return false;
+  if (geminiOkAt > 0 && nowMs - geminiOkAt < windowMs) return false;
+  return true;
 }
 
 export function sanitizeProviderError(raw: string): string {
@@ -188,6 +235,8 @@ export function resetAllProviderCooldownsForTest(): void {
   providerVerificationMap.clear();
   geminiKeyCooldownMap.clear();
   geminiQuotaCooldownUntil = 0;
+  lastGemini200At = 0;
+  lastAudioTranscriptionDiagnostics = [];
 }
 
 export function extractErrorCodeFromMessage(raw?: string): string | undefined {
@@ -218,6 +267,9 @@ export function markProviderTestResult(
   });
   if (passed) {
     providerCooldownMap.delete(providerId);
+    if (providerId === 'gemini') {
+      lastGemini200At = Date.now();
+    }
   }
 }
 
@@ -3019,12 +3071,39 @@ export interface AudioTranscriptionRouteResult {
   modelUsed?: string;
   providerId?: string;
   error?: string;
+  errorCodesByProvider?: Record<string, string>;
   attemptsLog: Array<{ providerId: string; status?: number; error?: string }>;
+}
+
+function normalizeAudioFormat(rawMime?: string, rawFilename?: string): {
+  baseMime: string;
+  geminiMime: string;
+  ext: string;
+} {
+  const lowered = String(rawMime || '').split(';')[0].trim().toLowerCase();
+  const fname = String(rawFilename || '').toLowerCase();
+
+  if (lowered === 'audio/oga' || lowered === 'audio/opus' || lowered.includes('ogg') || fname.endsWith('.ogg') || fname.endsWith('.opus') || fname.endsWith('.oga')) {
+    return { baseMime: 'audio/ogg', geminiMime: 'audio/ogg', ext: 'ogg' };
+  }
+  if (lowered === 'audio/x-m4a' || lowered === 'audio/m4a' || lowered === 'audio/mp4' || lowered.includes('mp4') || lowered.includes('m4a') || fname.endsWith('.m4a') || fname.endsWith('.mp4')) {
+    return { baseMime: 'audio/mp4', geminiMime: 'audio/mp4', ext: 'm4a' };
+  }
+  if (lowered === 'audio/x-wav' || lowered === 'audio/wave' || lowered.includes('wav') || fname.endsWith('.wav')) {
+    return { baseMime: 'audio/wav', geminiMime: 'audio/wav', ext: 'wav' };
+  }
+  if (lowered.includes('webm') || fname.endsWith('.webm')) {
+    return { baseMime: 'audio/webm', geminiMime: 'audio/webm', ext: 'webm' };
+  }
+  if (lowered === 'audio/mp3' || lowered.includes('mpeg') || lowered.includes('mp3') || fname.endsWith('.mp3')) {
+    return { baseMime: 'audio/mpeg', geminiMime: 'audio/mp3', ext: 'mp3' };
+  }
+  return { baseMime: 'audio/ogg', geminiMime: 'audio/ogg', ext: 'ogg' };
 }
 
 /**
  * Transcrie audio folosind motoarele AI configurate cu capabilitate 'audio'
- * (Gemini multimodal -> Groq Whisper -> OpenAI Whisper -> Hugging Face Whisper).
+ * (Gemini multimodal cu rotație chei la 429/401/403 -> Groq Whisper -> OpenAI Whisper -> Hugging Face Whisper).
  */
 export async function routeAudioTranscription(params: {
   audioBuffer: Buffer;
@@ -3033,19 +3112,11 @@ export async function routeAudioTranscription(params: {
   promptHint?: string;
   ai?: GoogleGenAI | null;
 }): Promise<AudioTranscriptionRouteResult> {
-  const mimeType = params.mimeType || 'audio/ogg; codecs=opus';
-  const baseMime = mimeType.split(';')[0].trim() || 'audio/ogg';
-  const ext = baseMime.includes('mp4') || baseMime.includes('m4a')
-    ? 'm4a'
-    : baseMime.includes('mpeg') || baseMime.includes('mp3')
-    ? 'mp3'
-    : baseMime.includes('wav')
-    ? 'wav'
-    : baseMime.includes('webm')
-    ? 'webm'
-    : 'ogg';
+  const { baseMime, geminiMime, ext } = normalizeAudioFormat(params.mimeType, params.filename);
   const filename = params.filename || `voice.${ext}`;
   const attemptsLog: Array<{ providerId: string; status?: number; error?: string }> = [];
+  const errorCodesByProvider: Record<string, string> = {};
+  const audioDiagBatch: AudioProviderDiagnosticEntry[] = [];
   const hfToken = process.env.HUGGINGFACE_API_KEY || process.env.HF_TOKEN;
 
   const geminiKeys = getAllGeminiKeys();
@@ -3072,7 +3143,7 @@ export async function routeAudioTranscription(params: {
         }
 
         if (clientEntries.length === 0) {
-          return { text: null, modelUsed: 'gemini-audio', status: 429, error: 'Cheile Gemini sunt în cooldown (429)' };
+          return { text: null, modelUsed: 'gemini-audio', status: 429, error: 'HTTP 429 (toate cheile Gemini în cooldown)' };
         }
 
         const base64Audio = params.audioBuffer.toString('base64');
@@ -3088,7 +3159,7 @@ export async function routeAudioTranscription(params: {
               const res = await client.models.generateContent({
                 model: modelId,
                 contents: [
-                  { inlineData: { data: base64Audio, mimeType } },
+                  { inlineData: { data: base64Audio, mimeType: geminiMime } },
                   prompt,
                 ],
               });
@@ -3097,29 +3168,69 @@ export async function routeAudioTranscription(params: {
                   ...lastGeminiDiagnostics,
                   { keyLabel, model: modelId, statusCode: 'HTTP 200', testedAt: new Date().toISOString() },
                 ].slice(-20);
-                return { text: res.text.trim(), modelUsed: `${modelId} (Audio)` };
+                return { text: res.text.trim(), modelUsed: `${modelId} (Audio)`, status: 200 };
               }
+              lastErr = `${modelId}: transcriere goală`;
+              lastGeminiDiagnostics = [
+                ...lastGeminiDiagnostics,
+                { keyLabel, model: modelId, statusCode: 'GOL', testedAt: new Date().toISOString() },
+              ].slice(-20);
             } catch (err: any) {
               const msg = String(err?.message || err);
+              const upper = msg.toUpperCase();
               const statusNum = Number(err?.status || err?.code || 0);
-              if (statusNum === 429 || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+              if (statusNum === 429 || msg.includes('429') || upper.includes('RESOURCE_EXHAUSTED')) {
                 lastStatus = 429;
                 lastErr = `${modelId}: HTTP 429`;
+                lastGeminiDiagnostics = [
+                  ...lastGeminiDiagnostics,
+                  { keyLabel, model: modelId, statusCode: 'HTTP 429', testedAt: new Date().toISOString() },
+                ].slice(-20);
                 if (key) setGeminiKeyCooldown(key, 60_000);
                 break;
               }
-              if (statusNum === 401 || statusNum === 403 || msg.includes('401') || msg.includes('403')) {
-                lastStatus = statusNum === 403 || msg.includes('403') ? 403 : 401;
+              if (
+                statusNum === 401 ||
+                statusNum === 403 ||
+                msg.includes('401') ||
+                msg.includes('403') ||
+                upper.includes('API_KEY_INVALID') ||
+                upper.includes('PERMISSION_DENIED') ||
+                upper.includes('UNAUTHENTICATED')
+              ) {
+                lastStatus = statusNum === 403 || msg.includes('403') || upper.includes('PERMISSION_DENIED') ? 403 : 401;
                 lastErr = `${modelId}: HTTP ${lastStatus}`;
+                lastGeminiDiagnostics = [
+                  ...lastGeminiDiagnostics,
+                  { keyLabel, model: modelId, statusCode: `HTTP ${lastStatus}`, testedAt: new Date().toISOString() },
+                ].slice(-20);
                 if (key) setGeminiKeyCooldown(key, 5 * 60_000);
                 break;
               }
-              if (statusNum === 404 || msg.includes('404') || msg.includes('NOT_FOUND')) {
+              if (statusNum === 404 || msg.includes('404') || upper.includes('NOT_FOUND')) {
                 lastStatus = 404;
                 lastErr = `${modelId}: HTTP 404`;
+                lastGeminiDiagnostics = [
+                  ...lastGeminiDiagnostics,
+                  { keyLabel, model: modelId, statusCode: 'HTTP 404', testedAt: new Date().toISOString() },
+                ].slice(-20);
                 continue;
               }
+              if (statusNum === 400 || msg.includes('400')) {
+                lastStatus = 400;
+                lastErr = `${modelId}: HTTP 400`;
+                lastGeminiDiagnostics = [
+                  ...lastGeminiDiagnostics,
+                  { keyLabel, model: modelId, statusCode: 'HTTP 400', testedAt: new Date().toISOString() },
+                ].slice(-20);
+                continue;
+              }
+              const errCode = extractErrorCodeFromMessage(msg) || 'eșuat';
               lastErr = `${modelId}: ${sanitizeProviderError(msg)}`;
+              lastGeminiDiagnostics = [
+                ...lastGeminiDiagnostics,
+                { keyLabel, model: modelId, statusCode: errCode, testedAt: new Date().toISOString() },
+              ].slice(-20);
             }
           }
         }
@@ -3215,42 +3326,77 @@ export async function routeAudioTranscription(params: {
     if (!cand.configured) continue;
     if (isProviderInCooldown(cand.id)) {
       const cd = getProviderCooldownInfo(cand.id);
-      attemptsLog.push({ providerId: cand.id, error: `cooldown (${cd?.code || 'activ'})` });
+      const code = cd?.code || 'cooldown';
+      errorCodesByProvider[cand.id] = code;
+      attemptsLog.push({ providerId: cand.id, error: `cooldown (${code})` });
+      audioDiagBatch.push({
+        providerId: cand.id,
+        statusCode: code,
+        error: `cooldown (${code})`,
+        testedAt: new Date().toISOString(),
+      });
       continue;
     }
     try {
       const res = await cand.execute();
       if (res.text) {
-        markProviderTestResult(cand.id, true);
+        markProviderTestResult(cand.id, true, undefined, 'HTTP 200');
+        audioDiagBatch.push({
+          providerId: cand.id,
+          model: res.modelUsed,
+          statusCode: 'HTTP 200',
+          testedAt: new Date().toISOString(),
+        });
+        lastAudioTranscriptionDiagnostics = audioDiagBatch.slice(-10);
         return {
           ok: true,
           text: res.text,
           modelUsed: res.modelUsed,
           providerId: cand.id,
+          errorCodesByProvider,
           attemptsLog,
         };
       }
-      const code = res.status ? `HTTP ${res.status}` : extractErrorCodeFromMessage(res.error);
+      const code = res.status ? `HTTP ${res.status}` : extractErrorCodeFromMessage(res.error) || 'eșuat';
       if (res.status === 429 || res.status === 401 || res.status === 403) {
-        setProviderCooldown(cand.id, code || 'HTTP error', res.error || 'failed', res.status === 429 ? 60_000 : 300_000);
+        setProviderCooldown(cand.id, code, res.error || 'failed', res.status === 429 ? 60_000 : 300_000);
       }
+      errorCodesByProvider[cand.id] = code;
       markProviderTestResult(cand.id, false, res.error || code, code);
-      attemptsLog.push({ providerId: cand.id, status: res.status, error: sanitizeProviderError(res.error || 'eșuat') });
+      const cleanErr = sanitizeProviderError(res.error || code);
+      attemptsLog.push({ providerId: cand.id, status: res.status, error: cleanErr });
+      audioDiagBatch.push({
+        providerId: cand.id,
+        model: res.modelUsed,
+        statusCode: code,
+        error: cleanErr,
+        testedAt: new Date().toISOString(),
+      });
     } catch (err: any) {
       const msg = sanitizeProviderError(err?.message || String(err));
-      markProviderTestResult(cand.id, false, msg, extractErrorCodeFromMessage(msg));
+      const code = extractErrorCodeFromMessage(msg) || 'eșuat';
+      errorCodesByProvider[cand.id] = code;
+      markProviderTestResult(cand.id, false, msg, code);
       attemptsLog.push({ providerId: cand.id, error: msg });
+      audioDiagBatch.push({
+        providerId: cand.id,
+        statusCode: code,
+        error: msg,
+        testedAt: new Date().toISOString(),
+      });
     }
   }
 
+  lastAudioTranscriptionDiagnostics = audioDiagBatch.slice(-10);
   const configuredCount = candidates.filter((c) => c.configured).length;
   return {
     ok: false,
     text: null,
+    errorCodesByProvider,
     error:
       configuredCount === 0
-        ? 'Niciun AI de transcriere audio configurat (Gemini / Groq / OpenAI / Hugging Face).'
-        : attemptsLog.map((a) => `${a.providerId}: ${a.error || a.status || 'eșuat'}`).join('; '),
+        ? 'neconfigurat (lipsește Gemini / Groq / OpenAI / Hugging Face)'
+        : attemptsLog.map((a) => `${a.providerId}: ${a.status ? `HTTP ${a.status}` : a.error || 'eșuat'}`).join(', '),
     attemptsLog,
   };
 }
