@@ -650,8 +650,8 @@ export function AutonomousTeamDashboard() {
             </div>
           </div>
           <div className="bg-emerald-500/20 px-3 py-1 rounded-full border border-emerald-500/45 text-xs font-mono text-emerald-300 flex items-center gap-1.5">
-            <span>✨ Sănătate &amp; Capacitate:</span>
-            <strong className="text-white">200% (Sistem 100/100 · Toți AI Activi)</strong>
+            <span>Sănătate reală:</span>
+            <strong className="text-white">{health?.score || 0}/100 · {health?.overallStatus || 'STANDBY'}</strong>
           </div>
         </div>
 

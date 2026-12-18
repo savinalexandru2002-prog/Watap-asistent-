@@ -161,6 +161,7 @@ const stagedTelegramRewrites = new Map<string, StagedTelegramRewrite>();
 let telegramCodeBackupsHistory: TelegramCodeBackupRecord[] = [];
 let autonomousCycleFileBackups: Record<string, Array<{ relPath: string; existed: boolean; content: string | null }>> = {};
 let isWatchdogTickInFlight = false;
+let isInjectInstructionRunning = false;
 
 const OWNER_PHONE = normalizePhoneClient(process.env.OWNER_PHONE || '');
 
@@ -4139,17 +4140,41 @@ async function startServer() {
   });
 
   app.post('/api/autonomous/inject-instruction', requireAdmin, async (req, res) => {
+    if (isInjectInstructionRunning) {
+      return res.status(429).json({
+        success: false,
+        error: 'Sistemul este ocupat cu o altă analiză autonomă în curs. Te rog încearcă din nou în câteva secunde (ocupat).',
+      });
+    }
+
+    const todayKey = getBucharestDateKey();
+    if (lastAutonomousRunDate !== todayKey) {
+      lastAutonomousRunDate = todayKey;
+      autonomousBudgetUsedToday = 0;
+    }
+    if (autonomousBudgetUsedToday + 1 > autonomousDailyBudgetLimit) {
+      return res.status(429).json({
+        success: false,
+        error: `Bugetul zilnic pentru echipa autonomă a fost atins (${autonomousBudgetUsedToday}/${autonomousDailyBudgetLimit} apeluri AI azi).`,
+      });
+    }
+
+    isInjectInstructionRunning = true;
     try {
       const { instruction, codeSnippet } = req.body || {};
       const prompt = String(instruction || codeSnippet || '').trim();
       if (!prompt) {
         return res.status(400).json({ success: false, error: 'Lipsește instrucțiunea sau codul de rulat pentru echipa AI & Remy.' });
       }
+      if (prompt.length > 20000) {
+        return res.status(400).json({ success: false, error: 'Instrucțiunea depășește limita maximă de 20.000 de caractere.' });
+      }
 
-      addWaLog(`🤖 Solicitare autonomă injectată de utilizator: ${prompt.slice(0, 80)}...`);
+      autonomousBudgetUsedToday += 1;
+      addWaLog(`🤖 Solicitare autonomă injectată procesată: ${prompt.length} bytes · Buget: ${autonomousBudgetUsedToday}/${autonomousDailyBudgetLimit}`);
 
       const swarmRes = await runWorldAiSwarm({
-        prompt: `Instrucțiune/Cod injectat de proprietar pentru echipa autonomă:\n${prompt}\n\nAnalizează, propune soluția sau rezolvarea tehnică în limba română și engleză conform standardelor aplicației.`,
+        prompt: `Instrucțiune/Cod injectat de proprietar pentru echipa autonomă:\n${prompt}\n\nAnalizează și propune soluția sau rezolvarea tehnică în limba română și engleză conform standardelor aplicației (fără aplicare automată fără aprobare explicită la catedră).`,
         systemInstruction: 'Ești motorul central al Alexiei, folosind toți AI configurați ca o echipă autonomă. Răspunde structurat, clar și tehnic.',
         ai,
         unavailableIds: unavailableModelIds,
@@ -4164,7 +4189,7 @@ async function startServer() {
       if (swarmRes.text) {
         if (allTestsPassed) {
           remyVerdictType = 'APROB';
-          remyExplanation = `VERIFICAT (Remy verificator subșef): Instrucțiunea a fost analizată și toate testele pre-aprobare (${realChecks.results.map(r => r.check).join(', ')}) au trecut cu succes.`;
+          remyExplanation = `VERIFICAT (Remy verificator subșef): Propunerea a fost analizată și testele pre-aprobare (${realChecks.results.map(r => r.check).join(', ')}) au trecut real.`;
         } else {
           remyVerdictType = 'RESPING';
           remyExplanation = `PICAT (Remy verificator subșef): Testele de verificare au detectat probleme (${realChecks.results.filter(r => r.passed === false).map(r => r.check).join(', ') || 'neverificat'}).`;
@@ -4176,7 +4201,7 @@ async function startServer() {
 
       res.json({
         success: true,
-        instruction: prompt,
+        instructionSize: prompt.length,
         swarmResult: {
           ok: Boolean(swarmRes.text),
           text: swarmRes.text || 'Niciun răspuns de la AI.',
@@ -4194,7 +4219,10 @@ async function startServer() {
         time: new Date().toISOString(),
       });
     } catch (e: any) {
-      res.status(500).json({ success: false, error: e?.message || 'Eroare la execuția instrucțiunii autonome.' });
+      const sanitized = sanitizeProviderError(e?.message || 'Eroare necunoscută');
+      res.status(500).json({ success: false, error: `Eroare la execuția instrucțiunii autonome: ${sanitized}` });
+    } finally {
+      isInjectInstructionRunning = false;
     }
   });
 

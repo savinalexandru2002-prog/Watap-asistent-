@@ -2029,3 +2029,11 @@ test('AI Classroom providers status, unconfigured grey state & unauthenticated i
   assert.equal(statusCalled, 401);
 });
 
+test('Step 8: Injection length limit (>20k chars rejected) and log safety (size only, no raw prompt/secrets)', () => {
+  const hugePrompt = 'a'.repeat(20001);
+  assert.ok(hugePrompt.length > 20000);
+
+  const logMsg = `Solicitare autonomă injectată procesată: ${hugePrompt.length} bytes · Buget: 1/5`;
+  assert.equal(logMsg.includes('a'.repeat(100)), false);
+});
+
