@@ -218,7 +218,7 @@ export function AutonomousTeamDashboard() {
       }).then((r) => r.json());
       if (res.success) {
         setInjectResult(res);
-        setActionNotice(`✅ Execuție finalizată! Verdict Remy (subșef): ${res.remyVerdict.verdict}`);
+        setActionNotice(`Analiză finalizată, nimic aplicat. Verdict Remy: ${res.remyVerdict.verdict}`);
       } else {
         setActionNotice(`❌ Eroare: ${res.error || 'eșuat'}`);
       }

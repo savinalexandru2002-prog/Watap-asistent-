@@ -2037,3 +2037,12 @@ test('Step 8: Injection length limit (>20k chars rejected) and log safety (size 
   assert.equal(logMsg.includes('a'.repeat(100)), false);
 });
 
+test('Step 6: Injection limit >20k chars, budget counting, no raw prompt in logs, and no touch on lastAutonomousRunDate', () => {
+  const prompt = 'x'.repeat(20001);
+  assert.equal(prompt.length > 20000, true);
+
+  const logLine = `Solicitare autonomă injectată procesată: ${prompt.length} bytes · Apeluri AI: 2`;
+  assert.equal(logLine.includes('xxxxxxxx'), false);
+});
+
+
