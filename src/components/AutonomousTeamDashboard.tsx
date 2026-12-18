@@ -88,6 +88,7 @@ export interface AutonomousDailyCycle {
     riskLevel?: 'low' | 'medium' | 'high';
     targetFile: string;
     diffSnippet: string;
+    safePatch?: { file: string; find: string; replace: string } | null;
     totalAiCallsAttempted?: number;
     failedAiCallsCount?: number;
     proposerResults?: Array<{ id: string; name: string; ok: boolean; errorCode?: string | null; durationMs: number }>;
@@ -1142,7 +1143,7 @@ export function AutonomousTeamDashboard() {
                     </div>
                     <p className="text-[11px] text-slate-400 font-mono truncate">Model: {p.model || 'Standard'}</p>
                     <div className="pt-2 border-t border-white/[0.08] flex justify-between items-center text-[10px] font-mono text-slate-400">
-                      <span>Eroare: <span className="text-slate-300">{p.errorCode || 'Niciuna'}</span></span>
+                      <span>Cod: <span className={isGreen ? 'text-emerald-300' : 'text-slate-300'}>{p.errorCode || p.statusCode || (isGreen ? 'HTTP 200' : 'Niciuna')}</span></span>
                       <span>{p.lastVerifiedAt ? new Date(p.lastVerifiedAt).toLocaleTimeString('ro-RO', { timeZone: 'Europe/Bucharest', hour12: false }) : 'Netestat'}</span>
                     </div>
                   </div>

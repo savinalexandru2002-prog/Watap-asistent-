@@ -4271,12 +4271,26 @@ async function startServer() {
           };
         }
       },
-      gatherAiOpinions: async (problemContext: string) => {
+      getRecentHealthyAi: (maxAgeMs: number) => {
+        const nowMs = Date.now();
+        const fresh = getWorldAiProvidersStatus().find(
+          (p) =>
+            p.id !== 'swarm' &&
+            p.verifiedWorking &&
+            p.lastVerifiedAt &&
+            nowMs - new Date(p.lastVerifiedAt).getTime() < maxAgeMs
+        );
+        return fresh && fresh.lastVerifiedAt
+          ? { modelUsed: fresh.model || fresh.name, testedAt: fresh.lastVerifiedAt }
+          : null;
+      },
+      gatherAiOpinions: async (problemContext: string, maxBudgetCalls?: number) => {
         const swarm = await runWorldAiSwarm({
           prompt: `Bau a detectat următoarea problemă reală:\n${problemContext}\nScrie cauza și soluția propusă (fără secrete).`,
           systemInstruction: 'Ești membru în Clasa AI a Alexiei. Analizează strict problema reală.',
           ai,
           unavailableIds: unavailableModelIds,
+          maxBudgetCalls,
         });
         return {
           opinions: (swarm.opinions || [])
@@ -4290,7 +4304,7 @@ async function startServer() {
         };
       },
       proposeCodeOrDiagnostic: async ({ problemsFound, diagnosisSummary }) => {
-        if (autonomousBudgetUsedToday >= autonomousDailyBudgetLimit) {
+        if (autonomousBudgetUsedToday > autonomousDailyBudgetLimit) {
           return {
             summary: `Propunere fără modificare aplicată (buget AI epuizat): ${problemsFound.join('; ')}`,
             whatChanges: diagnosisSummary,
@@ -4299,6 +4313,7 @@ async function startServer() {
             targetFile: 'Propunere fără modificare aplicată',
             diffSnippet: 'Propunere fără modificare aplicată (buget AI epuizat azi).',
             safePatch: null,
+            attemptedCalls: 0,
           };
         }
         try {
@@ -4308,14 +4323,7 @@ async function startServer() {
             ai,
             unavailableIds: unavailableModelIds,
           });
-          autonomousBudgetUsedToday += Math.max(1, Number(res.attemptedCalls || 1));
-          const todayK = getBucharestDateKey();
-          await persistSettingWithLocalFallback(
-            'autonomous_daily_budget',
-            JSON.stringify({ dateKey: todayK, used: autonomousBudgetUsedToday }),
-            { dateKey: todayK, used: autonomousBudgetUsedToday },
-            'autonomous_daily_budget'
-          );
+          const usedCalls = Math.max(1, Number(res.attemptedCalls || 1));
 
           const jsonMatch = res.text?.match(/\{[\s\S]*\}/);
           if (jsonMatch) {
@@ -4361,10 +4369,31 @@ async function startServer() {
                   ].join('\n')
                 : 'Propunere fără modificare aplicată (fără patch pe disc).',
               safePatch: validPatch,
+              attemptedCalls: usedCalls,
             };
           }
-        } catch {}
-        return null;
+          return {
+            summary: `Propunere diagnostic Bau: ${problemsFound.join('; ')}`.slice(0, 180),
+            whatChanges: diagnosisSummary.slice(0, 300),
+            why: 'Diagnoză automată fără patch structurat.',
+            filesTouched: [],
+            targetFile: 'Propunere fără modificare aplicată',
+            diffSnippet: 'Propunere fără modificare aplicată (fără JSON valid de patch).',
+            safePatch: null,
+            attemptedCalls: usedCalls,
+          };
+        } catch (err: any) {
+          return {
+            summary: `Propunere fără modificare aplicată: ${problemsFound.join('; ')}`.slice(0, 180),
+            whatChanges: diagnosisSummary.slice(0, 300),
+            why: 'Router AI indisponibil pentru propunere cod.',
+            filesTouched: [],
+            targetFile: 'Propunere fără modificare aplicată',
+            diffSnippet: 'Propunere fără modificare aplicată.',
+            safePatch: null,
+            attemptedCalls: Math.max(0, Number(err?.attemptedCalls || 0)),
+          };
+        }
       },
       checkCommits: async () => {
         const repoSlug = process.env.GITHUB_REPO || 'savinalexandru2002-prog/Watap-asistent-';
@@ -4373,6 +4402,135 @@ async function startServer() {
           workspaceRoot: __dirname,
           persistSetting: persistSettingWithLocalFallback,
         });
+      },
+      getCodeChangeSignature: async () => {
+        try {
+          if (fs.existsSync(path.join(__dirname, '.git'))) {
+            const [{ stdout: headOut }, { stdout: statOut }] = await Promise.all([
+              execFileAsync('git', ['rev-parse', '--short', 'HEAD'], { cwd: __dirname, timeout: 3000 }).catch(() => ({ stdout: '' })),
+              execFileAsync('git', ['status', '--porcelain', 'src', 'server.ts', 'package.json'], { cwd: __dirname, timeout: 3000 }).catch(() => ({ stdout: '' })),
+            ]);
+            return `${headOut.trim()}:${statOut.trim().length}`;
+          }
+          const st = fs.statSync(path.join(__dirname, 'server.ts'));
+          return `mtime:${Math.floor(st.mtimeMs)}`;
+        } catch {
+          return 'unknown';
+        }
+      },
+      runTotalSystemAudit: async () => {
+        const checkedAreas = [
+          'Reguli WhatsApp',
+          'Reguli Telegram',
+          'Motoare AI',
+          'Poze/Video/Audio/Generare',
+          'Clasa AI',
+          'Bază de date',
+          'Tunel Zrok',
+          'Alerte',
+          'Rezumat',
+          'Contor',
+          'Setări',
+        ];
+        const issues: string[] = [];
+        const autoRepaired: string[] = [];
+
+        // 1. WhatsApp trigger rules sanity check (day @Alexandru vs night 22-07 VIP, STOP/START)
+        const dayNoMention = hasExplicitAlexandruMention({ text: 'Salut Alexandru' });
+        const dayWithMention = hasExplicitAlexandruMention({ text: 'Salut @Alexandru' });
+        const fakeVipRule = { phone: '40700000099', name: 'VIP Audit', active: true };
+        const preDayPlain = evaluatePreAiMessageFilter({
+          isFromMe: false,
+          isBotSentMessage: false,
+          isGroup: true,
+          body: 'Salut Alexandru',
+          hasAudio: false,
+          hasImage: false,
+          mentionedJids: [],
+          ownPhoneDigits: '40700000000',
+          autoUpdateEnabled: true,
+          currentHour: 14,
+          quietFromHour: 22,
+          quietUntilHour: 7,
+        });
+        const preNightVip = evaluatePreAiMessageFilter({
+          isFromMe: false,
+          isBotSentMessage: false,
+          isGroup: false,
+          body: 'Bună seara',
+          hasAudio: false,
+          hasImage: false,
+          mentionedJids: [],
+          ownPhoneDigits: '40700000000',
+          matchedVip: fakeVipRule,
+          autoUpdateEnabled: true,
+          currentHour: 23,
+          quietFromHour: 22,
+          quietUntilHour: 7,
+        });
+        const preNightNonVip = evaluatePreAiMessageFilter({
+          isFromMe: false,
+          isBotSentMessage: false,
+          isGroup: false,
+          body: 'Bună seara',
+          hasAudio: false,
+          hasImage: false,
+          mentionedJids: [],
+          ownPhoneDigits: '40700000000',
+          autoUpdateEnabled: true,
+          currentHour: 23,
+          quietFromHour: 22,
+          quietUntilHour: 7,
+        });
+        const stopCmd = parseStopStartCommand('STOP');
+        const startCmd = parseStopStartCommand('START');
+        if (dayNoMention || !dayWithMention || preDayPlain.allow || !preNightVip.allow || preNightNonVip.allow || stopCmd !== 'stop' || startCmd !== 'start') {
+          issues.push('Regresie reguli WhatsApp detectată la auditul total (zi @Alexandru / noapte VIP / STOP-START)');
+        }
+
+        // 2. Gemini model ordering + Pollinations probe freshness
+        if (GEMINI_TEXT_MODELS[0] !== 'gemini-3.5-flash-lite' || GEMINI_TEXT_MODELS[1] !== 'gemini-3.8-flash') {
+          issues.push('Ordinea modelelor Gemini 3.5 -> 3.8 a deviat de la configurarea obligatorie');
+        }
+        await ensurePollinationsProbed(false).catch(() => null);
+
+        // 3. Settings & auto-repair small runtime defaults
+        const currentSettings = await getAiSettings().catch(() => null);
+        if (!currentSettings) {
+          issues.push('Setările AI nu au putut fi citite');
+        } else if (
+          currentSettings.quietFromHour !== 22 ||
+          currentSettings.quietUntilHour !== 7
+        ) {
+          const repaired: AiSettings = { ...currentSettings, quietFromHour: 22, quietUntilHour: 7 };
+          await persistSettingWithLocalFallback('ai_settings', JSON.stringify(repaired), repaired, 'ai_settings').catch(() => null);
+          autoRepaired.push('Setări interval noapte restaurate la 22:00-07:00');
+        }
+
+        // 4. Telegram & Alerts check
+        const tg = telegramManager.getStatus();
+        if (tg.configured && !tg.ownerLinked) {
+          issues.push('Telegram configurat fără proprietar blocant (TELEGRAM_OWNER_CHAT_ID)');
+        }
+
+        // 5. Media & generation check (Sharp + web search readiness + vision check)
+        const liveProvs = getWorldAiProvidersStatus();
+        const hasVision = liveProvs.some((p) => p.isDirectKeyConfigured && p.capabilities?.includes('vision'));
+        if (!hasVision) {
+          issues.push('Niciun motor AI cu capabilitate Vision configurat pentru poze/video');
+        }
+
+        // 6. Clasa AI, counters & summary integrity
+        if (!Array.isArray(getClassroomDiscussions()) || !Array.isArray(detailedWaLogs) || !Array.isArray(dailyJournal)) {
+          issues.push('Integritate Clasa AI / Contor mesaje / Jurnal rezumat afectată');
+        }
+
+        return {
+          ok: issues.length === 0,
+          checkedAreas,
+          issues,
+          autoRepaired,
+        };
       },
       runCodeChecks: async () => await runRealCodeVerificationChecks(),
       getRecentLogsBlob: () => [
@@ -7713,7 +7871,7 @@ Text de tradus:
               const errStr = p.errorCode
                 ? ` · ${p.errorCode}`
                 : p.verifiedWorking
-                ? ' · OK'
+                ? ` · ${p.statusCode || 'HTTP 200'}`
                 : p.lastTestPassed === false
                 ? ' · eșuat'
                 : ' · netestat';

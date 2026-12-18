@@ -54,6 +54,11 @@ export interface BauAutonomousState {
   lastBudgetPausedAiAt: string | null;
   cycleCount: number;
   deferredDailyCycleDate: string | null;
+  lastHeavyChecksAt: string | null;
+  lastHeavyChecksCodeSig: string | null;
+  lastSuccessfulAiAt: string | null;
+  lastProblemSignature: string | null;
+  lastProblemReportedAt: string | null;
 }
 
 export interface BauSafetyValidationInput {
@@ -120,10 +125,18 @@ const DEFAULT_BAU_STATE: BauAutonomousState = {
   lastBudgetPausedAiAt: null,
   cycleCount: 0,
   deferredDailyCycleDate: null,
+  lastHeavyChecksAt: null,
+  lastHeavyChecksCodeSig: null,
+  lastSuccessfulAiAt: null,
+  lastProblemSignature: null,
+  lastProblemReportedAt: null,
 };
 
 export const BAU_DEFAULT_REST_INTERVAL_MS = 60_000;
 export const BAU_MAX_BACKOFF_MS = 15 * 60_000; // 15 minute maxim
+export const BAU_HEAVY_CHECKS_INTERVAL_MS = 15 * 60_000; // Verificări grele maxim o dată la 15m (sau la schimbare de cod)
+export const BAU_AI_FRESHNESS_WINDOW_MS = 15 * 60_000; // Proba AI doar dacă niciun AI nu a răspuns recent
+export const BAU_PROBLEM_DEDUP_WINDOW_MS = 15 * 60_000; // Fără propuneri/discuții duplicate pentru aceeași cauză
 const STAGED_CONFIRMATION_TTL_MS = 5 * 60_000;
 
 let bauState: BauAutonomousState = { ...DEFAULT_BAU_STATE };
@@ -134,8 +147,28 @@ let bauLoopConfig: { restIntervalMs: number; maxBackoffMs: number } = {
   restIntervalMs: BAU_DEFAULT_REST_INTERVAL_MS,
   maxBackoffMs: BAU_MAX_BACKOFF_MS,
 };
+let cachedHeavyCodeChecks: {
+  hasFailed: boolean;
+  hasUnverified: boolean;
+  results: Array<{ check: string; passed: boolean | null; status: string; output: string }>;
+} | null = null;
 
 const stagedProtectedConfirmations = new Map<string, StagedProtectedConfirmationRecord>();
+
+function normalizeProblemSignature(problems: string[]): string {
+  return [...problems]
+    .map((p) =>
+      String(p || '')
+        .toLowerCase()
+        .replace(/\b\d+\s*ms\b/g, 'Nms')
+        .replace(/\d{4}-\d{2}-\d{2}t\d{2}:\d{2}:\d{2}(\.\d+)?z?/gi, 'TS')
+        .replace(/\s+/g, ' ')
+        .trim()
+    )
+    .filter(Boolean)
+    .sort()
+    .join(' || ');
+}
 
 function computeProtectedActionFingerprint(input: {
   actionType: BauSafetyValidationInput['actionType'];
@@ -346,6 +379,7 @@ export function resetBauStateForTest(): void {
   }
   bauState = { ...DEFAULT_BAU_STATE };
   isBauCycleRunning = false;
+  cachedHeavyCodeChecks = null;
   bauLoopConfig = {
     restIntervalMs: BAU_DEFAULT_REST_INTERVAL_MS,
     maxBackoffMs: BAU_MAX_BACKOFF_MS,
@@ -419,6 +453,11 @@ export function loadBauStateFromPayload(payload: any): BauAutonomousState {
     lastBudgetPausedAiAt: payload.lastBudgetPausedAiAt ? String(payload.lastBudgetPausedAiAt) : null,
     cycleCount: Number(payload.cycleCount || 0) || 0,
     deferredDailyCycleDate: payload.deferredDailyCycleDate ? String(payload.deferredDailyCycleDate) : null,
+    lastHeavyChecksAt: payload.lastHeavyChecksAt ? String(payload.lastHeavyChecksAt) : null,
+    lastHeavyChecksCodeSig: payload.lastHeavyChecksCodeSig ? String(payload.lastHeavyChecksCodeSig) : null,
+    lastSuccessfulAiAt: payload.lastSuccessfulAiAt ? String(payload.lastSuccessfulAiAt) : null,
+    lastProblemSignature: payload.lastProblemSignature ? String(payload.lastProblemSignature) : null,
+    lastProblemReportedAt: payload.lastProblemReportedAt ? String(payload.lastProblemReportedAt) : null,
   };
   return getBauStatusSnapshot();
 }
@@ -521,6 +560,7 @@ export interface BauCodeProposalCandidate {
   diffSnippet: string;
   safePatch: { file: string; find: string; replace: string } | null;
   riskLevel?: 'low' | 'medium' | 'high';
+  attemptedCalls?: number;
 }
 
 export interface BauCycleDeps {
@@ -548,7 +588,8 @@ export interface BauCycleDeps {
     attemptedCalls: number;
     replyText?: string;
   }>;
-  gatherAiOpinions?: (problemContext: string) => Promise<{
+  getRecentHealthyAi?: (maxAgeMs: number) => { modelUsed: string; testedAt: string } | null;
+  gatherAiOpinions?: (problemContext: string, maxBudgetCalls?: number) => Promise<{
     opinions: Array<{ sender: string; role: string; text: string }>;
     attemptedCalls: number;
   }>;
@@ -558,11 +599,23 @@ export interface BauCycleDeps {
     logsBlob: string;
   }) => Promise<BauCodeProposalCandidate | null>;
   checkCommits?: () => Promise<BauCommitCheckReport>;
+  getCodeChangeSignature?: () => Promise<string> | string;
+  runTotalSystemAudit?: () => Promise<{
+    ok: boolean;
+    checkedAreas: string[];
+    issues: string[];
+    autoRepaired: string[];
+  }>;
   runCodeChecks: () => Promise<{
     hasFailed: boolean;
     hasUnverified: boolean;
     results: Array<{ check: string; passed: boolean | null; status: string; output: string }>;
   }>;
+  heavyChecksIntervalMs?: number;
+  aiFreshnessWindowMs?: number;
+  dedupWindowMs?: number;
+  forceHeavyChecks?: boolean;
+  forceAiProbe?: boolean;
   getRecentLogsBlob: () => string;
   getBudgetUsed: () => number;
   setBudgetUsed: (val: number) => void;
@@ -583,6 +636,10 @@ export interface BauCycleRunResult {
   budgetExhausted?: boolean;
   aiCallsAttemptedInCycle?: number;
   nonAiChecksCompleted?: boolean;
+  heavyChecksSkippedCached?: boolean;
+  aiProbeSkippedFresh?: boolean;
+  deduplicatedProblem?: boolean;
+  totalAuditAreas?: string[];
   reason?: string;
   state: BauAutonomousState;
   problemsFound: string[];
@@ -741,8 +798,54 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
 
     if (!bauState.enabled) return await abortedResult('verificarea testelor și AI');
 
-    // 3. Real code checks (npm test, tsc, vite build, bun) - non-AI
-    const codeChecks = await deps.runCodeChecks();
+    // 2c. Total system audit sweep (WA/TG rules, media pipelines, Clasa AI, DB, alerts, counters, settings)
+    let totalAuditAreas: string[] = [];
+    if (deps.runTotalSystemAudit) {
+      const audit = await deps.runTotalSystemAudit().catch((e: any) => ({
+        ok: false,
+        checkedAreas: ['Audit total'],
+        issues: [`Audit sistem eșuat: ${sanitizeProviderError(e?.message || 'eroare')}`],
+        autoRepaired: [] as string[],
+      }));
+      totalAuditAreas = audit.checkedAreas || [];
+      for (const rep of audit.autoRepaired || []) {
+        repairsPerformed.push(rep);
+      }
+      for (const iss of audit.issues || []) {
+        problemsFound.push(iss);
+      }
+    }
+
+    // 3. Heavy code checks (npm test, tsc, vite build, bun) — max once per 15m or when code changes
+    const heavyIntervalMs = Math.max(1000, deps.heavyChecksIntervalMs ?? BAU_HEAVY_CHECKS_INTERVAL_MS);
+    const customCodeSig = deps.getCodeChangeSignature
+      ? await Promise.resolve(deps.getCodeChangeSignature()).catch(() => '')
+      : '';
+    const codeSig = `${customCodeSig}|${commitReport?.sha || 'local'}`;
+    const heavyLastMs = bauState.lastHeavyChecksAt ? new Date(bauState.lastHeavyChecksAt).getTime() : 0;
+    const canReuseHeavyChecks =
+      !deps.forceHeavyChecks &&
+      Boolean(cachedHeavyCodeChecks) &&
+      heavyLastMs > 0 &&
+      Date.now() - heavyLastMs < heavyIntervalMs &&
+      bauState.lastHeavyChecksCodeSig === codeSig;
+
+    let heavyChecksSkippedCached = false;
+    let codeChecks: {
+      hasFailed: boolean;
+      hasUnverified: boolean;
+      results: Array<{ check: string; passed: boolean | null; status: string; output: string }>;
+    };
+    if (canReuseHeavyChecks && cachedHeavyCodeChecks) {
+      codeChecks = cachedHeavyCodeChecks;
+      heavyChecksSkippedCached = true;
+    } else {
+      codeChecks = await deps.runCodeChecks();
+      cachedHeavyCodeChecks = codeChecks;
+      bauState.lastHeavyChecksAt = nowIso;
+      bauState.lastHeavyChecksCodeSig = codeSig;
+    }
+
     if (codeChecks.hasFailed) {
       const failedNames = codeChecks.results.filter((r) => r.passed === false).map((r) => r.check).join(', ');
       problemsFound.push(`Verificări cod picate: ${failedNames}`);
@@ -750,7 +853,17 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
 
     if (!bauState.enabled) return await abortedResult('apelurile AI');
 
-    // 4. Check AIs via real failover router ONLY if daily AI budget allows
+    // Helper: persist daily budget consistently
+    const persistBudgetNow = async () => {
+      await deps.persistSetting(
+        'autonomous_daily_budget',
+        JSON.stringify({ dateKey: todayKey, used: deps.getBudgetUsed() }),
+        { dateKey: todayKey, used: deps.getBudgetUsed() },
+        'autonomous_daily_budget'
+      );
+    };
+
+    // 4. Check AIs ONLY if no AI answered recently, and reserve budget BEFORE probing
     let aiProbeResult: {
       ok: boolean;
       modelUsed?: string;
@@ -759,10 +872,30 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
       attemptedCalls: number;
       replyText?: string;
     };
+    let aiProbeSkippedFresh = false;
+
+    const aiFreshMs = Math.max(1000, deps.aiFreshnessWindowMs ?? BAU_AI_FRESHNESS_WINDOW_MS);
+    const recentHealthyFromDep = deps.getRecentHealthyAi ? deps.getRecentHealthyAi(aiFreshMs) : null;
+    const recentHealthyLocal =
+      bauState.lastSuccessfulAiAt &&
+      bauState.lastModelUsed &&
+      bauState.status !== 'down' &&
+      Date.now() - new Date(bauState.lastSuccessfulAiAt).getTime() < aiFreshMs
+        ? { modelUsed: bauState.lastModelUsed, testedAt: bauState.lastSuccessfulAiAt }
+        : null;
+    const recentHealthy = recentHealthyFromDep || recentHealthyLocal;
 
     const currentUsed = deps.getBudgetUsed();
     const limit = deps.getBudgetLimit();
-    if (currentUsed >= limit) {
+
+    if (!deps.forceAiProbe && recentHealthy) {
+      aiProbeSkippedFresh = true;
+      aiProbeResult = {
+        ok: true,
+        modelUsed: recentHealthy.modelUsed,
+        attemptedCalls: 0,
+      };
+    } else if (currentUsed + 1 > limit) {
       budgetExhausted = true;
       bauState.lastBudgetPausedAiAt = nowIso;
       aiProbeResult = {
@@ -772,19 +905,19 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
         attemptedCalls: 0,
       };
     } else {
+      // Reserve 1 slot BEFORE invoking AI probe so parallel/unexpected usage cannot slip past cap unchecked
+      deps.setBudgetUsed(currentUsed + 1);
+      await persistBudgetNow();
+
       aiProbeResult = await deps.probeAiWithFailover();
       const counted = Math.max(0, Number(aiProbeResult.attemptedCalls || 0));
       aiCallsAttemptedInCycle += counted;
-      if (counted > 0) {
-        deps.setBudgetUsed(deps.getBudgetUsed() + counted);
-        await deps.persistSetting(
-          'autonomous_daily_budget',
-          JSON.stringify({ dateKey: todayKey, used: deps.getBudgetUsed() }),
-          { dateKey: todayKey, used: deps.getBudgetUsed() },
-          'autonomous_daily_budget'
-        );
-      }
-      if (!aiProbeResult.ok) {
+      deps.setBudgetUsed(currentUsed + counted);
+      await persistBudgetNow();
+
+      if (aiProbeResult.ok) {
+        bauState.lastSuccessfulAiAt = new Date().toISOString();
+      } else {
         const code = aiProbeResult.errorCode || extractErrorCodeFromMessage(aiProbeResult.error) || 'AI_INDISPONIBIL';
         problemsFound.push(`Niciun AI configurat nu a răspuns (${code})`);
       }
@@ -801,7 +934,7 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
         statusLabel: 'Activ (Buget AI epuizat azi · Non-AI OK)',
         errorCode: 'BUGET_AI_EPUIZAT',
         lastTestedAt: nowIso,
-        lastResult: `Buget AI zilnic epuizat (${currentUsed}/${limit}). Verificări non-AI completate: WA=${afterSub.whatsapp.ok ? 'OK' : 'Offline'}, DB=${afterSub.database.ok ? 'OK' : 'Offline'}, Teste=${testsSummary}.`,
+        lastResult: `Buget AI zilnic epuizat (${deps.getBudgetUsed()}/${limit}). Verificări non-AI completate: WA=${afterSub.whatsapp.ok ? 'OK' : 'Offline'}, DB=${afterSub.database.ok ? 'OK' : 'Offline'}, Teste=${testsSummary}.`,
         lastActionAt: nowIso,
         lastCycleSummary: `Buget AI epuizat · Non-AI: ${problemsFound.length > 0 ? problemsFound.join('; ') : 'OK'} | Teste: ${testsSummary}`,
       };
@@ -869,183 +1002,236 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
           };
         })();
 
-    // 7. If problems exist OR AI fell down: discuss in Clasa AI & create approvable proposal at Catedra (never auto-applied!)
+    // 7. Deduplicate identical root-cause problems across cycles so Clasa AI & Catedra are never spammed
+    let deduplicatedProblem = false;
+    const dedupWindowMs = Math.max(1000, deps.dedupWindowMs ?? BAU_PROBLEM_DEDUP_WINDOW_MS);
+
     if (problemsFound.length > 0 && bauState.enabled) {
-      const causeMsg = sanitizeTextForClassroom(
-        `Diagnostic Bau (${bauState.statusLabel}): Cauze reale detectate -> ${problemsFound.join(' | ')}${
-          repairsPerformed.length > 0 ? ` · Reparații runtime încercate: ${repairsPerformed.join(' | ')}` : ''
-        }`
-      );
-      addClassroomDiscussion({
-        sender: 'Bau (Orchestrator Autonom)',
-        senderRole: 'Bancă Bau · Diagnostic Sistem',
-        message: causeMsg,
-        verdict: aiProbeResult.ok && !codeChecks.hasFailed && !codeChecks.hasUnverified ? 'VERIFICAT' : codeChecks.hasFailed || !aiProbeResult.ok ? 'PICAT' : 'NEVERIFICAT',
-        proof: testsSummary,
-      });
+      const probSig = normalizeProblemSignature(problemsFound);
+      const lastRepMs = bauState.lastProblemReportedAt ? new Date(bauState.lastProblemReportedAt).getTime() : 0;
+      const isDuplicateCause =
+        Boolean(probSig) &&
+        bauState.lastProblemSignature === probSig &&
+        lastRepMs > 0 &&
+        Date.now() - lastRepMs < dedupWindowMs;
 
-      const realOpinions: Array<{ sender: string; role: string; text: string }> = [];
-      if (!budgetExhausted && aiProbeResult.ok && deps.gatherAiOpinions && deps.getBudgetUsed() < deps.getBudgetLimit() && bauState.enabled) {
-        try {
-          const opRes = await deps.gatherAiOpinions(causeMsg);
-          if (opRes.attemptedCalls > 0) {
-            aiCallsAttemptedInCycle += opRes.attemptedCalls;
-            deps.setBudgetUsed(deps.getBudgetUsed() + opRes.attemptedCalls);
-            await deps.persistSetting(
-              'autonomous_daily_budget',
-              JSON.stringify({ dateKey: todayKey, used: deps.getBudgetUsed() }),
-              { dateKey: todayKey, used: deps.getBudgetUsed() },
-              'autonomous_daily_budget'
-            );
-          }
-          for (const op of opRes.opinions || []) {
-            const cleanText = sanitizeTextForClassroom(op.text);
-            if (!cleanText) continue;
-            realOpinions.push({ ...op, text: cleanText });
-            addClassroomDiscussion({
-              sender: sanitizeTextForClassroom(op.sender),
-              senderRole: op.role || 'Bancă AI · Opinie Bau',
-              message: cleanText,
-              verdict: 'NEVERIFICAT',
-            });
-          }
-        } catch {}
-      }
+      if (isDuplicateCause) {
+        deduplicatedProblem = true;
+      } else {
+        bauState.lastProblemSignature = probSig;
+        bauState.lastProblemReportedAt = nowIso;
 
-      if (!bauState.enabled) return await abortedResult('crearea propunerii');
-
-      if (deps.onProposalCreated) {
-        let codeCandidate: BauCodeProposalCandidate | null = null;
-        if (deps.proposeCodeOrDiagnostic && bauState.enabled) {
-          codeCandidate = await deps
-            .proposeCodeOrDiagnostic({ problemsFound, diagnosisSummary: causeMsg, logsBlob })
-            .catch(() => null);
-        }
-
-        // Validate any proposed safePatch against protected zones
-        let validatedPatch: { file: string; find: string; replace: string } | null = null;
-        let validatedFilesTouched: string[] = [];
-        if (codeCandidate?.safePatch && codeCandidate.safePatch.file) {
-          const patchSafety = validateBauActionSafety({
-            actionType: 'apply_patch',
-            targetPaths: [codeCandidate.safePatch.file, ...(codeCandidate.filesTouched || [])],
-            description: codeCandidate.summary,
-            codeContent: codeCandidate.safePatch.replace,
-            workspaceRoot: deps.workspaceRoot,
-          });
-          if (patchSafety.allowed && isConfinedSafeWorkspaceFile(deps.workspaceRoot || process.cwd(), codeCandidate.safePatch.file).ok) {
-            validatedPatch = codeCandidate.safePatch;
-            validatedFilesTouched = Array.from(
-              new Set([codeCandidate.safePatch.file, ...(codeCandidate.filesTouched || [])].filter((f) =>
-                isConfinedSafeWorkspaceFile(deps.workspaceRoot || process.cwd(), f).ok
-              ))
-            );
-          }
-        }
-
-        const proposalId = `bau-${Date.now().toString(36)}`;
-        proposalCycleId = proposalId;
-        const summaryText = sanitizeTextForClassroom(
-          codeCandidate?.summary ||
-            `Propunere Bau (neaplicată, așteaptă aprobarea lui Alexandru): ${problemsFound.join('; ')}`
+        const causeMsg = sanitizeTextForClassroom(
+          `Diagnostic Bau (${bauState.statusLabel}): Cauze reale detectate -> ${problemsFound.join(' | ')}${
+            repairsPerformed.length > 0 ? ` · Reparații runtime încercate: ${repairsPerformed.join(' | ')}` : ''
+          }`
         );
-        const diffPreview = validatedPatch
-          ? sanitizeTextForClassroom(
-              codeCandidate?.diffSnippet ||
-                [
-                  `--- a/${validatedPatch.file}`,
-                  `+++ b/${validatedPatch.file} (neaplicat — așteaptă aprobare + backup + teste + rollback)`,
-                  `@@ Modificare propusă @@`,
-                  ...validatedPatch.find.split('\n').slice(0, 6).map((l) => `- ${l}`),
-                  ...validatedPatch.replace.split('\n').slice(0, 6).map((l) => `+ ${l}`),
-                ].join('\n')
-            )
-          : [
-              `--- Propunere fără modificare aplicată (${nowIso})`,
-              `+++ Stare: NEVERIFICAT / Așteaptă aprobarea la Catedra lui Alexandru`,
-              `@@ Diagnostic Bau @@`,
-              ...problemsFound.map((p) => `- Problemă: ${sanitizeTextForClassroom(p)}`),
-              ...(realOpinions.length > 0
-                ? realOpinions.map((o) => `+ Opinie ${o.sender}: ${o.text.slice(0, 140)}`)
-                : ['+ Nicio opinie AI suplimentară disponibilă (fără comentarii inventate).']),
-            ].join('\n');
-
-        const honestChecks = calculateHonestInjectionChecks({
-          realChecks: codeChecks,
-          enginesUsed: aiProbeResult.modelUsed ? [aiProbeResult.modelUsed] : [],
-          knownConfiguredAis: deps.getKnownConfiguredAiNames(),
-          respondedEngines: aiProbeResult.ok && aiProbeResult.modelUsed ? [aiProbeResult.modelUsed] : [],
-          emittedOutputs: [summaryText, diffPreview, logsBlob, ...realOpinions.map((o) => o.text)],
-          budgetUsedToday: deps.getBudgetUsed(),
-          budgetLimit: deps.getBudgetLimit(),
-          workspaceDir: deps.workspaceRoot,
+        addClassroomDiscussion({
+          sender: 'Bau (Orchestrator Autonom)',
+          senderRole: 'Bancă Bau · Diagnostic Sistem',
+          message: causeMsg,
+          verdict: aiProbeResult.ok && !codeChecks.hasFailed && !codeChecks.hasUnverified ? 'VERIFICAT' : codeChecks.hasFailed || !aiProbeResult.ok ? 'PICAT' : 'NEVERIFICAT',
+          proof: testsSummary,
         });
 
-        deps.onProposalCreated({
-          id: proposalId,
-          runAt: nowIso,
-          level: 1,
-          budgetLimit: deps.getBudgetLimit(),
-          budgetUsed: deps.getBudgetUsed(),
-          verification: honestHealth,
-          repairs: repairsPerformed.map((r) => ({ subsystem: 'Bau Runtime', attempts: 1, success: true, details: r })),
-          teamProposal: {
-            proposer: {
-              engine: aiProbeResult.modelUsed || (budgetExhausted ? 'Bau (Buget AI Epuizat)' : 'Bau Router (Căzut)'),
-              role: 'Bau (Orchestrator Autonom)',
-              output: summaryText,
+        // Reserve budget BEFORE gatherAiOpinions so opinions + proposal stay strictly within daily limit
+        const realOpinions: Array<{ sender: string; role: string; text: string }> = [];
+        const hasProposerCall = Boolean(deps.onProposalCreated && deps.proposeCodeOrDiagnostic);
+        const remainingBeforeOpinions = Math.max(0, limit - deps.getBudgetUsed());
+        const proposalReserveNeeded = hasProposerCall ? 1 : 0;
+        const maxOpinionsBudget = Math.max(0, remainingBeforeOpinions - proposalReserveNeeded);
+
+        if (!budgetExhausted && aiProbeResult.ok && deps.gatherAiOpinions && maxOpinionsBudget >= 1 && bauState.enabled) {
+          const usedBeforeOpinions = deps.getBudgetUsed();
+          const estimatedOpinionCalls = Math.min(
+            maxOpinionsBudget,
+            Math.max(1, deps.getKnownConfiguredAiNames().length || 1)
+          );
+          deps.setBudgetUsed(usedBeforeOpinions + estimatedOpinionCalls);
+          await persistBudgetNow();
+          try {
+            const opRes = await deps.gatherAiOpinions(causeMsg, maxOpinionsBudget);
+            const opActual = Math.max(0, Number(opRes.attemptedCalls || 0));
+            aiCallsAttemptedInCycle += opActual;
+            deps.setBudgetUsed(usedBeforeOpinions + opActual);
+            await persistBudgetNow();
+
+            for (const op of opRes.opinions || []) {
+              const cleanText = sanitizeTextForClassroom(op.text);
+              if (!cleanText) continue;
+              realOpinions.push({ ...op, text: cleanText });
+              addClassroomDiscussion({
+                sender: sanitizeTextForClassroom(op.sender),
+                senderRole: op.role || 'Bancă AI · Opinie Bau',
+                message: cleanText,
+                verdict: 'NEVERIFICAT',
+              });
+            }
+          } catch {
+            // Release unused reservation on failure (assume at most maxOpinionsBudget attempted)
+            deps.setBudgetUsed(usedBeforeOpinions + Math.min(1, estimatedOpinionCalls));
+            await persistBudgetNow();
+          }
+        }
+
+        if (!bauState.enabled) return await abortedResult('crearea propunerii');
+
+        if (deps.onProposalCreated) {
+          let codeCandidate: BauCodeProposalCandidate | null = null;
+          const usedBeforeProp = deps.getBudgetUsed();
+          if (deps.proposeCodeOrDiagnostic && bauState.enabled && usedBeforeProp + 1 <= limit) {
+            // Reserve 1 slot BEFORE invoking proposeCodeOrDiagnostic
+            deps.setBudgetUsed(usedBeforeProp + 1);
+            await persistBudgetNow();
+            try {
+              codeCandidate = await deps.proposeCodeOrDiagnostic({ problemsFound, diagnosisSummary: causeMsg, logsBlob });
+              const propActual =
+                typeof codeCandidate?.attemptedCalls === 'number'
+                  ? Math.max(0, codeCandidate.attemptedCalls)
+                  : Math.max(0, deps.getBudgetUsed() - usedBeforeProp);
+              aiCallsAttemptedInCycle += propActual;
+              deps.setBudgetUsed(usedBeforeProp + propActual);
+              await persistBudgetNow();
+            } catch {
+              deps.setBudgetUsed(usedBeforeProp);
+              await persistBudgetNow();
+              codeCandidate = null;
+            }
+          } else if (usedBeforeProp >= limit) {
+            budgetExhausted = true;
+            bauState.lastBudgetPausedAiAt = nowIso;
+          }
+
+          // Validate any proposed safePatch against protected zones
+          let validatedPatch: { file: string; find: string; replace: string } | null = null;
+          let validatedFilesTouched: string[] = [];
+          if (codeCandidate?.safePatch && codeCandidate.safePatch.file) {
+            const patchSafety = validateBauActionSafety({
+              actionType: 'apply_patch',
+              targetPaths: [codeCandidate.safePatch.file, ...(codeCandidate.filesTouched || [])],
+              description: codeCandidate.summary,
+              codeContent: codeCandidate.safePatch.replace,
+              workspaceRoot: deps.workspaceRoot,
+            });
+            if (patchSafety.allowed && isConfinedSafeWorkspaceFile(deps.workspaceRoot || process.cwd(), codeCandidate.safePatch.file).ok) {
+              validatedPatch = codeCandidate.safePatch;
+              validatedFilesTouched = Array.from(
+                new Set([codeCandidate.safePatch.file, ...(codeCandidate.filesTouched || [])].filter((f) =>
+                  isConfinedSafeWorkspaceFile(deps.workspaceRoot || process.cwd(), f).ok
+                ))
+              );
+            }
+          }
+
+          const proposalId = `bau-${Date.now().toString(36)}`;
+          proposalCycleId = proposalId;
+          const summaryText = sanitizeTextForClassroom(
+            codeCandidate?.summary ||
+              `Propunere Bau (neaplicată, așteaptă aprobarea lui Alexandru): ${problemsFound.join('; ')}`
+          );
+          const diffPreview = validatedPatch
+            ? sanitizeTextForClassroom(
+                codeCandidate?.diffSnippet ||
+                  [
+                    `--- a/${validatedPatch.file}`,
+                    `+++ b/${validatedPatch.file} (neaplicat — așteaptă aprobare + backup + teste + rollback)`,
+                    `@@ Modificare propusă @@`,
+                    ...validatedPatch.find.split('\n').slice(0, 6).map((l) => `- ${l}`),
+                    ...validatedPatch.replace.split('\n').slice(0, 6).map((l) => `+ ${l}`),
+                  ].join('\n')
+              )
+            : [
+                `--- Propunere fără modificare aplicată (${nowIso})`,
+                `+++ Stare: NEVERIFICAT / Așteaptă aprobarea la Catedra lui Alexandru`,
+                `@@ Diagnostic Bau @@`,
+                ...problemsFound.map((p) => `- Problemă: ${sanitizeTextForClassroom(p)}`),
+                ...(realOpinions.length > 0
+                  ? realOpinions.map((o) => `+ Opinie ${o.sender}: ${o.text.slice(0, 140)}`)
+                  : ['+ Nicio opinie AI suplimentară disponibilă (fără comentarii inventate).']),
+              ].join('\n');
+
+          const honestChecks = calculateHonestInjectionChecks({
+            realChecks: codeChecks,
+            enginesUsed: aiProbeResult.modelUsed ? [aiProbeResult.modelUsed] : [],
+            knownConfiguredAis: deps.getKnownConfiguredAiNames(),
+            respondedEngines: aiProbeResult.ok && aiProbeResult.modelUsed ? [aiProbeResult.modelUsed] : [],
+            emittedOutputs: [summaryText, diffPreview, logsBlob, ...realOpinions.map((o) => o.text)],
+            budgetUsedToday: deps.getBudgetUsed(),
+            budgetLimit: deps.getBudgetLimit(),
+            workspaceDir: deps.workspaceRoot,
+          });
+
+          deps.onProposalCreated({
+            id: proposalId,
+            runAt: nowIso,
+            level: 1,
+            budgetLimit: deps.getBudgetLimit(),
+            budgetUsed: deps.getBudgetUsed(),
+            verification: honestHealth,
+            repairs: repairsPerformed.map((r) => ({ subsystem: 'Bau Runtime', attempts: 1, success: true, details: r })),
+            teamProposal: {
+              proposer: {
+                engine: aiProbeResult.modelUsed || (budgetExhausted ? 'Bau (Buget AI Epuizat)' : 'Bau Router (Căzut)'),
+                role: 'Bau (Orchestrator Autonom)',
+                output: summaryText,
+                durationMs: 0,
+              },
+              reviewer: { engine: 'Remy Verificator', role: 'Verificator Intern', output: 'NEVERIFICAT până la aprobare și aplicare cu teste.', durationMs: 0 },
+              safetyChecker: {
+                engine: 'Bau Safety Guard',
+                role: 'Zone Interzise & Secrete',
+                output: containsUnmaskedSecretOrPhone(logsBlob) ? 'Alertă secret detectat în loguri' : 'Curat',
+                durationMs: 0,
+              },
+              langChecker: { engine: 'Română', role: 'Claritate', output: 'Verificat', durationMs: 0 },
+              taskSummary: summaryText,
+              whatChanges: sanitizeTextForClassroom(codeCandidate?.whatChanges || summaryText),
+              why: sanitizeTextForClassroom(codeCandidate?.why || `Probleme reale detectate de Bau: ${problemsFound.join('; ')}`),
+              filesTouched: validatedFilesTouched,
+              riskLevel: codeCandidate?.riskLevel || 'low',
+              targetFile: validatedPatch ? validatedPatch.file : 'Propunere fără modificare aplicată (fără patch pe disc)',
+              diffSnippet: diffPreview,
+              safePatch: validatedPatch,
+            },
+            remyVerdict: {
+              engine: 'Remy Verificator (Subșef)',
+              verdict: 'NEVERIFICAT',
+              status: codeChecks.hasFailed ? 'PICAT' : 'NEVERIFICAT',
+              isRealMuse: false,
+              proof: {
+                testsRun: codeChecks.results.map((r) => `${r.check}: ${r.status}`),
+                errorCode: bauState.errorCode || 'AȘTEAPTĂ_APROBARE',
+                verifiedAt: nowIso,
+              },
+              explanation: validatedPatch
+                ? 'Modificare de cod pregătită cu backup, teste și rollback. Se aplică exclusiv după aprobarea lui Alexandru.'
+                : 'Propunere fără modificare aplicată pe disc. Necesită aprobare explicită de la Catedra lui Alexandru.',
+              checks: honestChecks,
               durationMs: 0,
             },
-            reviewer: { engine: 'Remy Verificator', role: 'Verificator Intern', output: 'NEVERIFICAT până la aprobare și aplicare cu teste.', durationMs: 0 },
-            safetyChecker: {
-              engine: 'Bau Safety Guard',
-              role: 'Zone Interzise & Secrete',
-              output: containsUnmaskedSecretOrPhone(logsBlob) ? 'Alertă secret detectat în loguri' : 'Curat',
-              durationMs: 0,
-            },
-            langChecker: { engine: 'Română', role: 'Claritate', output: 'Verificat', durationMs: 0 },
-            taskSummary: summaryText,
-            whatChanges: sanitizeTextForClassroom(codeCandidate?.whatChanges || summaryText),
-            why: sanitizeTextForClassroom(codeCandidate?.why || `Probleme reale detectate de Bau: ${problemsFound.join('; ')}`),
-            filesTouched: validatedFilesTouched,
-            riskLevel: codeCandidate?.riskLevel || 'low',
-            targetFile: validatedPatch ? validatedPatch.file : 'Propunere fără modificare aplicată (fără patch pe disc)',
-            diffSnippet: diffPreview,
-            safePatch: validatedPatch,
-          },
-          remyVerdict: {
-            engine: 'Remy Verificator (Subșef)',
-            verdict: 'NEVERIFICAT',
-            status: codeChecks.hasFailed ? 'PICAT' : 'NEVERIFICAT',
-            isRealMuse: false,
-            proof: {
-              testsRun: codeChecks.results.map((r) => `${r.check}: ${r.status}`),
-              errorCode: bauState.errorCode || 'AȘTEAPTĂ_APROBARE',
-              verifiedAt: nowIso,
-            },
-            explanation: validatedPatch
-              ? 'Modificare de cod pregătită cu backup, teste și rollback. Se aplică exclusiv după aprobarea lui Alexandru.'
-              : 'Propunere fără modificare aplicată pe disc. Necesită aprobare explicită de la Catedra lui Alexandru.',
-            checks: honestChecks,
-            durationMs: 0,
-          },
-          testsPassed: !codeChecks.hasFailed && !codeChecks.hasUnverified,
-          realVerificationResults: codeChecks.results.map((r) => ({ check: r.check, passed: r.passed, output: r.output })),
-          approvalStatus: 'pending_user_approval',
-          applied: false,
-          rolledBack: false,
-        });
+            testsPassed: !codeChecks.hasFailed && !codeChecks.hasUnverified,
+            realVerificationResults: codeChecks.results.map((r) => ({ check: r.check, passed: r.passed, output: r.output })),
+            approvalStatus: 'pending_user_approval',
+            applied: false,
+            rolledBack: false,
+          });
+        }
       }
     } else if (problemsFound.length === 0) {
-      addClassroomDiscussion({
-        sender: 'Bau (Orchestrator Autonom)',
-        senderRole: 'Bancă Bau · Verificare Completă',
-        message: sanitizeTextForClassroom(
-          `Verificare completă pe Start OK: WA=${afterSub.whatsapp.ok ? 'OK' : 'Oprit'}, DB=${afterSub.database.ok ? 'OK' : 'Offline'}, AI=${budgetExhausted ? 'Buget Epuizat' : aiProbeResult.modelUsed}, Teste=${testsSummary}.`
-        ),
-        verdict: !codeChecks.hasFailed && !codeChecks.hasUnverified && !budgetExhausted ? 'VERIFICAT' : 'NEVERIFICAT',
-        proof: testsSummary,
-      });
+      const wasHealthyBefore = bauState.lastProblemSignature === null && bauState.cycleCount > 1;
+      bauState.lastProblemSignature = null;
+      bauState.lastProblemReportedAt = null;
+      if (!wasHealthyBefore) {
+        addClassroomDiscussion({
+          sender: 'Bau (Orchestrator Autonom)',
+          senderRole: 'Bancă Bau · Verificare Completă',
+          message: sanitizeTextForClassroom(
+            `Verificare completă pe Start OK: WA=${afterSub.whatsapp.ok ? 'OK' : 'Oprit'}, DB=${afterSub.database.ok ? 'OK' : 'Offline'}, AI=${budgetExhausted ? 'Buget Epuizat' : aiProbeResult.modelUsed}, Teste=${testsSummary}.`
+          ),
+          verdict: !codeChecks.hasFailed && !codeChecks.hasUnverified && !budgetExhausted ? 'VERIFICAT' : 'NEVERIFICAT',
+          proof: testsSummary,
+        });
+      }
     }
 
     await persistBauState(deps.persistSetting);
@@ -1062,6 +1248,10 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
       budgetExhausted,
       aiCallsAttemptedInCycle,
       nonAiChecksCompleted: true,
+      heavyChecksSkippedCached,
+      aiProbeSkippedFresh,
+      deduplicatedProblem,
+      totalAuditAreas,
       state: getBauStatusSnapshot(),
       problemsFound,
       repairsPerformed,

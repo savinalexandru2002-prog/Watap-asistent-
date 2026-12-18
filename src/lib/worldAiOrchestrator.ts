@@ -39,6 +39,7 @@ export interface WorldProviderDescriptor {
   lastTestPassed?: boolean | null;
   lastTestError?: string | null;
   errorCode?: string | null;
+  statusCode?: string | null;
   trafficState?: 'green' | 'yellow' | 'grey';
   cooldownUntil?: string | null;
   catalogModelId?: string;
@@ -75,7 +76,7 @@ export function __setGeminiClientFactoryForTest(factory: GeminiClientFactory | n
 
 const providerVerificationMap = new Map<
   string,
-  { passed: boolean; testedAt: string; error?: string; errorCode?: string }
+  { passed: boolean; testedAt: string; error?: string; errorCode?: string; statusCode?: string }
 >();
 
 const providerCooldownMap = new Map<
@@ -207,12 +208,13 @@ export function markProviderTestResult(
   explicitErrorCode?: string
 ): void {
   const cleanErr = error ? sanitizeProviderError(error) : undefined;
-  const extractedCode = explicitErrorCode || extractErrorCodeFromMessage(cleanErr) || (passed ? undefined : 'eșuat');
+  const extractedCode = explicitErrorCode || extractErrorCodeFromMessage(cleanErr) || (passed ? 'HTTP 200' : 'eșuat');
   providerVerificationMap.set(providerId, {
     passed,
     testedAt: new Date().toISOString(),
     error: cleanErr,
     errorCode: passed ? undefined : extractedCode,
+    statusCode: passed ? (explicitErrorCode || 'HTTP 200') : extractedCode,
   });
   if (passed) {
     providerCooldownMap.delete(providerId);
@@ -526,6 +528,7 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       verifiedWorking: isWorking,
       trafficState,
       errorCode,
+      statusCode: v ? (v.passed ? (v.statusCode || 'HTTP 200') : errorCode) : null,
       lastTestPassed: v ? (v.passed === false ? false : isRecent ? true : false) : null,
       lastTestError: v?.error || cd?.reason || (expiredSuccess ? 'verificare expirată (>30m)' : null),
       cooldownUntil: cd ? new Date(cd.until).toISOString() : null,
@@ -676,15 +679,17 @@ export async function callOllamaApi(
   return out.text;
 }
 
-async function discoverValidPollinationsModels(): Promise<string[]> {
+async function discoverValidPollinationsModels(): Promise<{ models: string[]; callsMade: number }> {
+  let callsMade = 0;
   try {
+    callsMade += 1;
     const res = await fetch('https://text.pollinations.ai/models', {
       method: 'GET',
       signal: AbortSignal.timeout(4000),
     });
-    if (!res.ok) return [];
+    if (!res.ok) return { models: [], callsMade };
     const data: any = await res.json().catch(() => null);
-    if (!Array.isArray(data)) return [];
+    if (!Array.isArray(data)) return { models: [], callsMade };
     const out: string[] = [];
     for (const entry of data) {
       const name = typeof entry === 'string' ? entry : typeof entry?.name === 'string' ? entry.name : entry?.id;
@@ -696,9 +701,9 @@ async function discoverValidPollinationsModels(): Promise<string[]> {
       }
       if (out.length >= 2) break;
     }
-    return out;
+    return { models: out, callsMade };
   } catch {
-    return [];
+    return { models: [], callsMade };
   }
 }
 
@@ -754,10 +759,14 @@ export async function callPollinationsDirectDetailed(
   if (primaryOut.status !== undefined) lastStatus = primaryOut.status;
   if (primaryOut.error) lastError = primaryOut.error;
 
-  // If alias 'openai' returned HTTP 400 (model invalid), HTTP 402 (quota/limit), or timeout, try valid models from Pollinations public catalog
+  // If alias 'openai' returned HTTP 400 (model invalid), HTTP 402 (quota/limit), or timeout, query public /models catalog once and count it
   let catalogModels: string[] = [];
+  let catalogChecked = false;
   if (primaryOut.status === 400 || primaryOut.status === 402 || primaryOut.error?.includes('timeout') || !primaryOut.text) {
-    catalogModels = await discoverValidPollinationsModels();
+    const cat = await discoverValidPollinationsModels();
+    catalogModels = cat.models;
+    catalogChecked = true;
+    totalAttempts += cat.callsMade;
     const postCandidates = primaryOut.error?.includes('timeout') ? catalogModels.slice(0, 1) : catalogModels;
     for (const altModel of postCandidates) {
       const altOut = await tryOpenAiPost(altModel, 4000);
@@ -774,10 +783,12 @@ export async function callPollinationsDirectDetailed(
   }
 
   // 2. Last reserve GET endpoint — use catalog model(s), NEVER hardcoded 'openai'
-  const getModelsToTry =
-    catalogModels.length > 0
-      ? catalogModels
-      : (await discoverValidPollinationsModels().catch(() => []));
+  let getModelsToTry = catalogModels;
+  if (!catalogChecked) {
+    const cat = await discoverValidPollinationsModels().catch(() => ({ models: [], callsMade: 0 }));
+    getModelsToTry = cat.models;
+    totalAttempts += cat.callsMade;
+  }
   const rawGetModels = getModelsToTry.length > 0 ? getModelsToTry : ['openai-fast'];
   const effectiveGetModels = primaryOut.error?.includes('timeout') ? rawGetModels.slice(0, 1) : rawGetModels;
   const encoded = encodeURIComponent(fullPrompt);
@@ -831,6 +842,7 @@ export async function callPollinationsDirectDetailed(
 }
 
 let pollinationsProbeInFlight: Promise<OpenAICallOutcome> | null = null;
+const POLLINATIONS_NEGATIVE_CACHE_MS = 5 * 60_000;
 
 /**
  * Ensures Pollinations ('opensource') has a live verified HTTP status code & timestamp
@@ -838,12 +850,19 @@ let pollinationsProbeInFlight: Promise<OpenAICallOutcome> | null = null;
  */
 export async function ensurePollinationsProbed(force: boolean = false): Promise<OpenAICallOutcome> {
   const existing = providerVerificationMap.get('opensource');
+  const ttlMs = existing?.passed ? PROVIDER_VERIFICATION_TTL_MS : POLLINATIONS_NEGATIVE_CACHE_MS;
   const isFresh =
-    existing?.testedAt && Date.now() - new Date(existing.testedAt).getTime() < PROVIDER_VERIFICATION_TTL_MS;
+    existing?.testedAt && Date.now() - new Date(existing.testedAt).getTime() < ttlMs;
   if (!force && existing && isFresh) {
     return {
       text: existing.passed ? 'OK' : null,
-      status: existing.errorCode?.startsWith('HTTP ') ? Number(existing.errorCode.slice(5)) : existing.passed ? 200 : undefined,
+      status: existing.statusCode?.startsWith('HTTP ')
+        ? Number(existing.statusCode.slice(5))
+        : existing.errorCode?.startsWith('HTTP ')
+        ? Number(existing.errorCode.slice(5))
+        : existing.passed
+        ? 200
+        : undefined,
       error: existing.error,
       attemptedCalls: 0,
     };
@@ -853,7 +872,7 @@ export async function ensurePollinationsProbed(force: boolean = false): Promise<
     try {
       const out = await callPollinationsDirectDetailed('Spune doar OK.');
       if (out.text) {
-        markProviderTestResult('opensource', true);
+        markProviderTestResult('opensource', true, undefined, `HTTP ${out.status || 200}`);
       } else {
         const code = out.status
           ? `HTTP ${out.status}`
@@ -881,7 +900,7 @@ export async function callOpenSourcePollinationsDetailed(
 
   const poll = await callPollinationsDirectDetailed(prompt, systemInstruction);
   if (poll.text) {
-    markProviderTestResult('opensource', true);
+    markProviderTestResult('opensource', true, undefined, `HTTP ${poll.status || 200}`);
   } else {
     const code = poll.status ? `HTTP ${poll.status}` : poll.error?.toLowerCase().includes('timeout') ? 'timeout' : extractErrorCodeFromMessage(poll.error) || 'eșuat';
     markProviderTestResult('opensource', false, poll.error || code, code);
@@ -1521,9 +1540,10 @@ export async function runWorldAiSwarm(params: {
   ai: GoogleGenAI | null;
   unavailableIds: Set<string>;
   compactMode?: boolean;
+  maxBudgetCalls?: number;
 }): Promise<WorldAiResult> {
   const start = Date.now();
-  const { prompt, provider = 'swarm', systemInstruction, ai, unavailableIds, compactMode = false } = params;
+  const { prompt, provider = 'swarm', systemInstruction, ai, unavailableIds, compactMode = false, maxBudgetCalls } = params;
 
   if (provider !== 'swarm' && provider !== 'world_council') {
     const single = await invokeSingleWorldProvider(provider, prompt, systemInstruction, ai, unavailableIds);
@@ -1562,14 +1582,13 @@ export async function runWorldAiSwarm(params: {
     { id: 'muse', label: 'Muse AI', role: 'Stil & Creativitate', configured: Boolean(process.env.MUSE_API_KEY || process.env.META_MUSE_TOKEN) },
   ];
 
-  const councilTasks: Array<Promise<CouncilOpinion | null>> = [];
-
+  const councilTaskFactories: Array<() => Promise<CouncilOpinion | null>> = [];
   const swarmAttemptCounter = { count: 0 };
 
   for (const ext of directCandidates.filter((c) => c.configured)) {
-    const t0 = Date.now();
-    councilTasks.push(
-      invokeSingleWorldProvider(ext.id, prompt, systemInstruction, ai, unavailableIds, swarmAttemptCounter)
+    councilTaskFactories.push(() => {
+      const t0 = Date.now();
+      return invokeSingleWorldProvider(ext.id, prompt, systemInstruction, ai, unavailableIds, swarmAttemptCounter)
         .then((res) =>
           res
             ? {
@@ -1583,8 +1602,8 @@ export async function runWorldAiSwarm(params: {
               }
             : null
         )
-        .catch(() => null)
-    );
+        .catch(() => null);
+    });
   }
 
   // Only include Gemini specialist nodes when Gemini keys or client are actually configured
@@ -1611,9 +1630,9 @@ export async function runWorldAiSwarm(params: {
     ];
 
     for (const node of specialistNodes) {
-      const t0 = Date.now();
-      councilTasks.push(
-        callGeminiSafe(ai, [node.model, ...GEMINI_TEXT_MODELS], unavailableIds, prompt, node.sys, swarmAttemptCounter)
+      councilTaskFactories.push(() => {
+        const t0 = Date.now();
+        return callGeminiSafe(ai, [node.model, ...GEMINI_TEXT_MODELS], unavailableIds, prompt, node.sys, swarmAttemptCounter)
           .then((res) =>
             res
               ? {
@@ -1627,15 +1646,15 @@ export async function runWorldAiSwarm(params: {
                 }
               : null
           )
-          .catch(() => null)
-      );
+          .catch(() => null);
+      });
     }
   }
 
   if (!compactMode) {
-    const tOpen = Date.now();
-    councilTasks.push(
-      Promise.race([
+    councilTaskFactories.push(() => {
+      const tOpen = Date.now();
+      return Promise.race([
         callOpenSourcePollinationsDetailed(
           prompt,
           'Răspunde scurt și la obiect în limba română (maxim 2-3 fraze) cu un punct de vedere practic.'
@@ -1664,9 +1683,26 @@ export async function runWorldAiSwarm(params: {
             resolve(null);
           }, 4500)
         ),
-      ])
-    );
+      ]);
+    });
   }
+
+  if (typeof maxBudgetCalls === 'number' && maxBudgetCalls <= 0) {
+    return {
+      text: '',
+      modelUsed: 'Consiliul Multi-AI (Buget rezervat epuizat)',
+      routedVia: 'budget-cap',
+      enginesUsed: [],
+      opinions: [],
+      attemptedCalls: 0,
+      durationMs: Date.now() - start,
+    };
+  }
+
+  const effectiveLimit =
+    typeof maxBudgetCalls === 'number' ? Math.max(1, Math.floor(maxBudgetCalls)) : councilTaskFactories.length;
+  const selectedFactories = councilTaskFactories.slice(0, effectiveLimit);
+  const councilTasks = selectedFactories.map((fn) => fn());
 
   const settled = await Promise.allSettled(councilTasks);
   let attemptedCalls = Math.max(councilTasks.length, swarmAttemptCounter.count);
@@ -1675,15 +1711,19 @@ export async function runWorldAiSwarm(params: {
     .filter((x): x is CouncilOpinion => Boolean(x && x.text));
 
   if (opinions.length === 0) {
-    const ghEmergency = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'gpt-4o');
-    swarmAttemptCounter.count += Math.max(1, ghEmergency.diagnostics?.length || 1);
-    let fallbackEmergency = ghEmergency.text;
-    if (!fallbackEmergency) {
-      const openEmerg = await callOpenSourcePollinationsDetailed(prompt, systemInstruction);
-      swarmAttemptCounter.count += Math.max(1, openEmerg.attemptedCalls || 1);
-      fallbackEmergency = openEmerg.text;
+    const canEmergencyCall = typeof maxBudgetCalls !== 'number' || swarmAttemptCounter.count < maxBudgetCalls;
+    let fallbackEmergency: string | null = null;
+    if (canEmergencyCall) {
+      const ghEmergency = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'gpt-4o');
+      swarmAttemptCounter.count += Math.max(1, ghEmergency.diagnostics?.length || 1);
+      fallbackEmergency = ghEmergency.text;
+      if (!fallbackEmergency && (typeof maxBudgetCalls !== 'number' || swarmAttemptCounter.count < maxBudgetCalls)) {
+        const openEmerg = await callOpenSourcePollinationsDetailed(prompt, systemInstruction);
+        swarmAttemptCounter.count += Math.max(1, openEmerg.attemptedCalls || 1);
+        fallbackEmergency = openEmerg.text;
+      }
+      attemptedCalls = Math.max(attemptedCalls, swarmAttemptCounter.count);
     }
-    attemptedCalls = Math.max(attemptedCalls, swarmAttemptCounter.count);
     if (fallbackEmergency) {
       return {
         text: fallbackEmergency,
@@ -1711,7 +1751,8 @@ export async function runWorldAiSwarm(params: {
     };
   }
 
-  // Synthesize consensus answer combining all gathered AI opinions
+  // Synthesize consensus answer combining all gathered AI opinions only when budget allows
+  const canSynthesize = typeof maxBudgetCalls !== 'number' || attemptedCalls < maxBudgetCalls;
   const synthesisInput = opinions
     .map((op, i) => `[${i + 1}. ${op.providerName} · ${op.role}]: ${op.text}`)
     .join('\n\n');
@@ -1720,17 +1761,19 @@ export async function runWorldAiSwarm(params: {
     ? `${systemInstruction || 'Ești Alexandru pe WhatsApp.'} Sintetizează ideile de mai jos într-un singur răspuns natural, scurt (1-2 fraze), cald și direct în limba română, fără să menționezi AI-uri sau etichete.`
     : `Ești Moderatorul Consiliului Global Multi-AI al platformei Alexia (WhatsOmni AI). Sintetizează perspectivele primite într-un singur răspuns clar, coerent, practic și bine structurat în limba română.`;
 
-  const synthRes = await callGeminiSafe(
-    ai,
-    [...GEMINI_TEXT_MODELS],
-    unavailableIds,
-    `Întrebare / Mesaj original: "${prompt}"\n\nAnalize de la motoarele Consiliului:\n${synthesisInput}\n\nFormulează sinteza finală optimă:`,
-    synthSys,
-    swarmAttemptCounter
-  );
-  attemptedCalls = Math.max(attemptedCalls + 1, swarmAttemptCounter.count);
-
-  const finalText = synthRes?.text || opinions[0].text;
+  let finalText = opinions[0].text;
+  if (canSynthesize) {
+    const synthRes = await callGeminiSafe(
+      ai,
+      [...GEMINI_TEXT_MODELS],
+      unavailableIds,
+      `Întrebare / Mesaj original: "${prompt}"\n\nAnalize de la motoarele Consiliului:\n${synthesisInput}\n\nFormulează sinteza finală optimă:`,
+      synthSys,
+      swarmAttemptCounter
+    );
+    attemptedCalls = Math.max(attemptedCalls + 1, swarmAttemptCounter.count);
+    finalText = synthRes?.text || opinions[0].text;
+  }
   const enginesUsed = opinions.map((o) => o.providerName);
 
   return {

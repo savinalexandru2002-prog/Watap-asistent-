@@ -115,7 +115,24 @@ import {
   pauseBauAutonomy,
   runBauAutonomousCycle,
   validateBauActionSafety,
+  startBauContinuousLoop,
+  stopBauContinuousLoopTimer,
+  computeNextBauDelayMs,
+  setDeferredDailyCycleDate,
+  getDeferredDailyCycleDate,
+  stageProtectedZoneConfirmation,
+  confirmStagedProtectedZoneAction,
+  clearStagedProtectedConfirmationsForTest,
+  BAU_MAX_BACKOFF_MS,
+  BAU_HEAVY_CHECKS_INTERVAL_MS,
+  BAU_AI_FRESHNESS_WINDOW_MS,
+  BAU_PROBLEM_DEDUP_WINDOW_MS,
 } from '../src/lib/bauAutonomousEngine.ts';
+import {
+  registerBauAndStatusRoutes,
+  resumeBauLoopOnStartupIfEnabled,
+  computeHonestMediaVerdict,
+} from '../src/lib/bauRouteHandlers.ts';
 
 test('WhatsApp explicit mention checks (@Alexandru vs plain Alexandru vs @alexandra)', () => {
   assert.equal(
@@ -2836,9 +2853,577 @@ test('Clasa AI fără comentarii inventate, fără AI fals/neconfigurat trecut c
   assert.equal(discs.some((d) => d.message.includes('Confirm analiza propusă')), false);
   assert.equal(containsUnmaskedSecretOrPhone(JSON.stringify(discs)), false);
 
-  // 3. Verifică că numărul real al proprietarului NU apare nicăieri în tests/ sau src/ sau server.ts
-  const forbiddenDigits = ['40751', '391684'].join('');
-  const testsContent = fs.readFileSync(path.resolve(process.cwd(), 'tests/repairs.test.ts'), 'utf8');
-  assert.equal(testsContent.includes(forbiddenDigits), false);
+  // 3. Verificare repo-wide prin pattern de format că niciun număr de telefon real nu apare în src/, server.ts sau tests/
+  const syntheticAllowlist = new Set([
+    '40700000000', '0700000000',
+    '40700000001', '40700000002', '40700000003', '40700000004',
+    '40700000009', '40700000010', '40700000055', '40700000066',
+    '40700000077', '40700000088', '40700000099', '40700000111',
+    '40700000222', '40700000999',
+    '40712345678', '0712345678', '0700000001', '0700000002',
+    '40799999999', '40799999901', '40799999902',
+  ]);
+  const roPhonePattern = /\b(?:\+?40\s*7\d{2}|07\d{2})[\s.-]?\d{3}[\s.-]?\d{3}\b/g;
+  const filesToScan: string[] = [path.resolve(process.cwd(), 'server.ts')];
+  const collectTsFiles = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) collectTsFiles(full);
+      else if (/\.(ts|tsx|js|jsx)$/.test(entry.name)) filesToScan.push(full);
+    }
+  };
+  collectTsFiles(path.resolve(process.cwd(), 'src'));
+  collectTsFiles(path.resolve(process.cwd(), 'tests'));
+  const envOwnerDigits = String(process.env.OWNER_PHONE || '').replace(/\D/g, '');
+  for (const file of filesToScan) {
+    const content = fs.readFileSync(file, 'utf8');
+    const matches = content.match(roPhonePattern) || [];
+    for (const m of matches) {
+      const norm = m.replace(/\D/g, '');
+      const canonical = norm.startsWith('07') ? `4${norm}` : norm;
+      assert.ok(
+        syntheticAllowlist.has(norm) || syntheticAllowlist.has(canonical),
+        `Număr nepermis în ${path.relative(process.cwd(), file)}: găsit un pattern neașteptat`
+      );
+    }
+    if (envOwnerDigits.length >= 9) {
+      assert.equal(content.includes(envOwnerDigits), false, `Numărul din OWNER_PHONE nu are voie în ${file}`);
+    }
+  }
   clearClassroomDiscussionsForTest();
+});
+
+test('Pollinations /models catalog este numărat în buget și HTTP 200 setează statusCode cinstit', async () => {
+  resetAllProviderCooldownsForTest();
+  const origFetch = globalThis.fetch;
+  try {
+    let fetchUrls: string[] = [];
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      fetchUrls.push(url);
+      if (url.endsWith('/models')) {
+        return new Response(JSON.stringify([{ name: 'openai-fast' }, { name: 'mistral' }]), { status: 200 });
+      }
+      if (url.includes('text.pollinations.ai/openai')) {
+        return new Response('Bad Request', { status: 400 });
+      }
+      return new Response('Payment required', { status: 402 });
+    }) as any;
+
+    const failCatalogRes = await callPollinationsDirectDetailed('Test catalog count');
+    assert.equal(failCatalogRes.text, null);
+    // primary POST (1) + /models catalog (1) + catalog model POST (1) + GET fallback (1) = 4
+    assert.ok(fetchUrls.some((u) => u.endsWith('/models')));
+    assert.equal(failCatalogRes.attemptedCalls, fetchUrls.length);
+    assert.ok(failCatalogRes.attemptedCalls >= 4);
+
+    // Acum revenire cu HTTP 200 -> statusCode devine 'HTTP 200', verifiedWorking=true, timestamp prezent
+    fetchUrls = [];
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      fetchUrls.push(url);
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: 'Pollinations răspunde 200 OK' } }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as any;
+
+    await ensurePollinationsProbed(true);
+    const openSource = getWorldAiProvidersStatus().find((p) => p.id === 'opensource');
+    assert.ok(openSource);
+    assert.equal(openSource.verifiedWorking, true);
+    assert.equal(openSource.trafficState, 'green');
+    assert.equal(openSource.statusCode, 'HTTP 200');
+    assert.equal(openSource.errorCode, null);
+    assert.ok(openSource.lastVerifiedAt);
+  } finally {
+    globalThis.fetch = origFetch;
+    resetAllProviderCooldownsForTest();
+  }
+});
+
+test('Bau buclă economică: throttle 15m pentru verificări grele, AI freshness și deduplicare cauze identice', async () => {
+  resetBauStateForTest();
+  clearClassroomDiscussionsForTest();
+  await startBauAutonomy('Alexandru (Catedră)');
+
+  let heavyRunCount = 0;
+  let aiProbeCount = 0;
+  let proposalsCreated = 0;
+  let codeSig = 'sha-v1';
+
+  let budgetDate = '2026-12-18';
+  const makeDeps = () => ({
+    checkSubsystems: async () => ({
+      whatsapp: { ok: true, status: 'Conectat', needsReconnect: false },
+      telegram: { ok: true, status: 'OK', configured: true },
+      database: { ok: true, status: 'OK', latencyMs: 5 },
+      tunnel: { ok: true, status: 'Activ', autoStart: true },
+    }),
+    recordAutoRepair: () => {},
+    repairWhatsAppSocket: async () => ({ ok: true, detail: 'OK' }),
+    repairDatabasePool: async () => ({ ok: true, detail: 'OK' }),
+    repairTunnel: async () => ({ ok: true, detail: 'OK' }),
+    clearExpiredAiCooldowns: () => 0,
+    probeAiWithFailover: async () => {
+      aiProbeCount += 1;
+      return { ok: true, modelUsed: 'Gemini 3.5 Flash Lite', attemptedCalls: 1, replyText: 'OK' };
+    },
+    runCodeChecks: async () => {
+      heavyRunCount += 1;
+      return {
+        hasFailed: true,
+        hasUnverified: false,
+        results: [{ check: 'npm test', passed: false, status: 'PICAT', output: 'fail demo' }],
+      };
+    },
+    getCodeChangeSignature: () => codeSig,
+    heavyChecksIntervalMs: BAU_HEAVY_CHECKS_INTERVAL_MS,
+    aiFreshnessWindowMs: BAU_AI_FRESHNESS_WINDOW_MS,
+    dedupWindowMs: BAU_PROBLEM_DEDUP_WINDOW_MS,
+    getRecentLogsBlob: () => 'Log curat',
+    getKnownConfiguredAiNames: () => ['Google Gemini'],
+    getBudgetUsed: () => 0,
+    setBudgetUsed: () => {},
+    getBudgetDate: () => budgetDate,
+    setBudgetDate: (d: string) => {
+      budgetDate = d;
+    },
+    getBudgetLimit: () => 20,
+    getTodayKey: () => '2026-12-18',
+    persistSetting: async () => ({ dbOk: true }),
+    logAction: () => {},
+    onProposalCreated: () => {
+      proposalsCreated += 1;
+    },
+  });
+
+  // Ciclul 1: rulează heavy checks, probe AI și creează 1 propunere + 1 discuție diagnostic
+  const c1 = await runBauAutonomousCycle(makeDeps());
+  assert.equal(c1.heavyChecksSkippedCached, false);
+  assert.equal(c1.aiProbeSkippedFresh, false);
+  assert.equal(c1.deduplicatedProblem, false);
+  assert.equal(heavyRunCount, 1);
+  assert.equal(aiProbeCount, 1);
+  assert.equal(proposalsCreated, 1);
+  const discCountAfterC1 = getClassroomDiscussions().length;
+  assert.ok(discCountAfterC1 >= 1);
+
+  // Ciclul 2 la câteva milisecunde cu același cod și aceeași cauză -> sare heavy checks, sare AI probe, deduplică propunerea
+  const c2 = await runBauAutonomousCycle(makeDeps());
+  assert.equal(c2.heavyChecksSkippedCached, true);
+  assert.equal(c2.aiProbeSkippedFresh, true);
+  assert.equal(c2.deduplicatedProblem, true);
+  assert.equal(heavyRunCount, 1);
+  assert.equal(aiProbeCount, 1);
+  assert.equal(proposalsCreated, 1);
+  assert.equal(getClassroomDiscussions().length, discCountAfterC1);
+
+  // Dacă codul s-a schimbat -> heavy checks rulează din nou imediat!
+  codeSig = 'sha-v2';
+  const c3 = await runBauAutonomousCycle(makeDeps());
+  assert.equal(c3.heavyChecksSkippedCached, false);
+  assert.equal(heavyRunCount, 2);
+
+  resetBauStateForTest();
+  clearClassroomDiscussionsForTest();
+});
+
+test('Bau rezervare buget înainte de probe/opinii/propunere: nu depășește niciodată budgetLimit', async () => {
+  resetBauStateForTest();
+  clearClassroomDiscussionsForTest();
+  await startBauAutonomy('Alexandru (Catedră)');
+
+  let budgetUsed = 2;
+  let budgetDate = '2026-12-18';
+  const budgetLimit = 4; // Doar 2 apeluri disponibile în ziua curentă
+  let observedOpinionCap = -1;
+  let proposalRan = false;
+
+  await runBauAutonomousCycle({
+    checkSubsystems: async () => ({
+      whatsapp: { ok: false, status: 'Oprit', needsReconnect: true },
+      telegram: { ok: true, status: 'OK', configured: true },
+      database: { ok: true, status: 'OK', latencyMs: 4 },
+      tunnel: { ok: true, status: 'Activ', autoStart: true },
+    }),
+    recordAutoRepair: () => {},
+    repairWhatsAppSocket: async () => ({ ok: false, detail: 'Oprit în test' }),
+    repairDatabasePool: async () => ({ ok: true, detail: 'OK' }),
+    repairTunnel: async () => ({ ok: true, detail: 'OK' }),
+    clearExpiredAiCooldowns: () => 0,
+    probeAiWithFailover: async () => {
+      // Rezervarea de +1 trebuia deja făcută ÎNAINTE de intrarea în probe
+      assert.ok(budgetUsed >= 3);
+      return { ok: true, modelUsed: 'Gemini 3.5 Flash Lite', attemptedCalls: 1 };
+    },
+    runCodeChecks: async () => ({
+      hasFailed: false,
+      hasUnverified: false,
+      results: [{ check: 'tsc --noEmit', passed: true, status: 'OK', output: 'ok' }],
+    }),
+    gatherAiOpinions: async (_cause, maxBudgetCalls) => {
+      observedOpinionCap = maxBudgetCalls ?? -1;
+      return { opinions: [], attemptedCalls: 0 };
+    },
+    proposeCodeOrDiagnostic: async () => {
+      // Rezervarea de +1 trebuia făcută ÎNAINTE de intrarea în proposeCodeOrDiagnostic
+      assert.equal(budgetUsed, 4);
+      proposalRan = true;
+      return {
+        summary: 'Propunere în buget',
+        whatChanges: 'Nicio modificare pe disc în test',
+        why: 'Test rezervare buget',
+        filesTouched: [],
+        targetFile: 'Propunere diagnostic',
+        diffSnippet: 'Diagnostic fără modificare aplicată',
+        safePatch: null,
+        attemptedCalls: 1,
+      };
+    },
+    onProposalCreated: () => {},
+    getRecentLogsBlob: () => 'WA deconectat',
+    getKnownConfiguredAiNames: () => ['Google Gemini', 'OpenRouter', 'Groq'],
+    getBudgetUsed: () => budgetUsed,
+    setBudgetUsed: (n) => {
+      budgetUsed = n;
+    },
+    getBudgetDate: () => budgetDate,
+    setBudgetDate: (d) => {
+      budgetDate = d;
+    },
+    getBudgetLimit: () => budgetLimit,
+    getTodayKey: () => '2026-12-18',
+    persistSetting: async () => ({ dbOk: true }),
+    logAction: () => {},
+  });
+
+  // Cu 4 limită și 2 folosite -> 1 pt probe => 1 rămas rezervat pentru propunere => 0 pt opinii
+  assert.equal(observedOpinionCap, -1);
+  assert.equal(proposalRan, true);
+  assert.ok(budgetUsed <= budgetLimit);
+  resetBauStateForTest();
+  clearClassroomDiscussionsForTest();
+});
+
+test('Rute reale Bau HTTP (registerBauAndStatusRoutes): owner-only, Pauză respinge sarcini 409, abort în mijlocul ciclului, restart, backoff, epuizare buget, alerte pe Pauză, safePatch cu backup+rollback, zone protejate în 2 pași și audit total', async () => {
+  resetBauStateForTest();
+  clearClassroomDiscussionsForTest();
+  clearStagedProtectedConfirmationsForTest();
+  const prevAdminApiToken = process.env.ADMIN_API_TOKEN;
+  const prevTgToken = process.env.TELEGRAM_BOT_TOKEN;
+  const prevTgOwner = process.env.TELEGRAM_OWNER_CHAT_ID;
+  const origTgSend = telegramManager.sendTextMessage.bind(telegramManager);
+  process.env.ADMIN_API_TOKEN = 'test-owner-token-bau';
+  process.env.TELEGRAM_BOT_TOKEN = '123456:FakeTelegramTestToken';
+  process.env.TELEGRAM_OWNER_CHAT_ID = '999000111';
+  (telegramManager as any).activeIncidents = new Set<string>();
+  const tgAlertTexts: string[] = [];
+  telegramManager.sendTextMessage = async (_chatId: string, text: string) => {
+    tgAlertTexts.push(text);
+    return true;
+  };
+
+  const persistedMap = new Map<string, any>();
+  const persistSetting = async (key: string, value: string) => {
+    persistedMap.set(key, JSON.parse(value));
+    return { dbOk: true };
+  };
+
+  let latestCycle: any = null;
+  let deferredRan = false;
+  let budgetUsed = 0;
+  let budgetDate = '2026-12-18';
+  const budgetLimit = 5;
+  let auditCalls = 0;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alexia-bau-routes-'));
+  // Folosim un fișier sigur temporar chiar în workspace sub tests/.tmp-bau-patch-target.ts pentru test real confined patch + backup + rollback
+  const confinedRel = 'tests/.tmp-bau-patch-target.ts';
+  const confinedAbs = path.resolve(process.cwd(), confinedRel);
+  fs.writeFileSync(confinedAbs, 'export const bauDemo = 1;\n', 'utf8');
+
+  const app = express();
+  app.use(express.json());
+
+  const makeCycleDeps = () => ({
+    checkSubsystems: async () => ({
+      whatsapp: { ok: true, status: 'Conectat', needsReconnect: false },
+      telegram: { ok: true, status: 'OK', configured: true },
+      database: { ok: true, status: 'OK', latencyMs: 5 },
+      tunnel: { ok: true, status: 'Activ', autoStart: true },
+    }),
+    recordAutoRepair: () => {},
+    repairWhatsAppSocket: async () => ({ ok: true, detail: 'OK' }),
+    repairDatabasePool: async () => ({ ok: true, detail: 'OK' }),
+    repairTunnel: async () => ({ ok: true, detail: 'OK' }),
+    clearExpiredAiCooldowns: () => 0,
+    runTotalSystemAudit: async () => {
+      auditCalls += 1;
+      return {
+        ok: true,
+        checkedAreas: [
+          'Reguli WhatsApp zi/noapte/VIP/STOP-START',
+          'Telegram proprietar & alerte',
+          'AI router Gemini 3.5->3.8 & Pollinations',
+          'Media foto/video/audio',
+          'Clasa AI & jurnal/memorie',
+          'Baza de date & tunel & contoare',
+        ],
+        issues: [],
+        autoRepaired: ['quietFromHour -> 22 verificat'],
+      };
+    },
+    probeAiWithFailover: async () => ({ ok: true, modelUsed: 'Gemini 3.5 Flash Lite', attemptedCalls: 1 }),
+    runCodeChecks: async () => ({
+      hasFailed: false,
+      hasUnverified: false,
+      results: [{ check: 'tsc --noEmit', passed: true, status: 'OK', output: 'ok' }],
+    }),
+    getRecentLogsBlob: () => '',
+    getKnownConfiguredAiNames: () => ['Google Gemini'],
+    getBudgetUsed: () => budgetUsed,
+    setBudgetUsed: (n: number) => {
+      budgetUsed = n;
+    },
+    getBudgetDate: () => budgetDate,
+    setBudgetDate: (d: string) => {
+      budgetDate = d;
+    },
+    getBudgetLimit: () => budgetLimit,
+    getTodayKey: () => '2026-12-18',
+    persistSetting,
+    logAction: () => {},
+    onProposalCreated: (c: any) => {
+      latestCycle = c;
+    },
+  });
+
+  registerBauAndStatusRoutes(app, requireAdmin, {
+    getBauCycleDeps: makeCycleDeps,
+    persistSetting,
+    logAction: () => {},
+    getHonestSystemHealth: async () => ({ score: 95, overallStatus: 'OPTIMAL' }),
+    getProvidersStatus: () => [{ id: 'gemini', name: 'Google Gemini', isDirectKeyConfigured: true, capabilities: ['vision', 'text'] }],
+    getAllGitHubTokens: () => [],
+    checkLatestGithubCommit: async (repo) => ({ ok: true, repo, sha: 'abc1234', message: 'clean' }),
+    runCodeChecks: async () => ({
+      hasFailed: false,
+      hasUnverified: false,
+      results: [{ check: 'npm test', passed: true, status: 'OK', output: 'ok' }],
+    }),
+    getTodayKey: () => '2026-12-18',
+    runDeferredDailyCycle: async () => {
+      deferredRan = true;
+    },
+    getStatusExtras: async () => ({ autonomousEnabled: true }),
+    onProposalCreated: (c) => {
+      latestCycle = c;
+    },
+    getLatestCycle: () => latestCycle,
+    getLevel: () => 1,
+    getBudgetLimit: () => budgetLimit,
+    getBudgetUsed: () => budgetUsed,
+    hasSpeechConfigured: () => false,
+    workspaceRoot: process.cwd(),
+    loopOptions: { restIntervalMs: 25, maxBackoffMs: BAU_MAX_BACKOFF_MS },
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as any).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const reqJson = async (method: string, route: string, body?: any, token?: string) => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers['X-Admin-Token'] = token;
+    const r = await fetch(`${baseUrl}${route}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    return { status: r.status, data: await r.json() };
+  };
+
+  try {
+    // 1. Fără token -> 401 pe Start și Pauză
+    const unauthStart = await reqJson('POST', '/api/autonomous/bau/start', {});
+    assert.equal(unauthStart.status, 401);
+    const unauthPause = await reqJson('POST', '/api/autonomous/bau/pause', {});
+    assert.equal(unauthPause.status, 401);
+
+    // 2. Pe Pauză, sarcinile test_media / check_commits / propose_feature returnează 409
+    for (const taskType of ['test_media', 'check_commits', 'propose_feature']) {
+      const blocked = await reqJson('POST', '/api/autonomous/bau/task', { taskType }, 'test-owner-token-bau');
+      assert.equal(blocked.status, 409);
+      assert.equal(blocked.data.paused, true);
+    }
+
+    // 3. Alerte Telegram continuă chiar și când Bau e pe Pauză
+    const alertRes = await telegramManager.syncIncidentAlerts([{ key: 'wa_down', active: true, text: 'WA test alert on pause' }]);
+    assert.equal(getBauStatusSnapshot().enabled, false);
+    assert.deepEqual(alertRes.sentKeys, ['wa_down']);
+    assert.equal(tgAlertTexts.length, 1);
+    await telegramManager.syncIncidentAlerts([{ key: 'wa_down', active: false, text: 'OK' }]);
+
+    // 4. Start Bau cu token proprietar -> pornește bucla, execută audit total și ciclu continuu
+    await setDeferredDailyCycleDate('2026-12-18', persistSetting);
+    const started = await reqJson('POST', '/api/autonomous/bau/start', {}, 'test-owner-token-bau');
+    assert.equal(started.status, 200);
+    assert.equal(started.data.bau.enabled, true);
+    assert.equal(started.data.deferredCycleRan, true);
+    assert.ok(auditCalls >= 1);
+
+    // Lasă bucla continuă să facă >= 2 cicluri cu pauză 25ms
+    await new Promise((r) => setTimeout(r, 85));
+    assert.ok(getBauStatusSnapshot().cycleCount >= 2);
+    assert.equal(getBauStatusSnapshot().loopActive, true);
+
+    // 5. Pauză oprește bucla curat
+    const paused = await reqJson('POST', '/api/autonomous/bau/pause', {}, 'test-owner-token-bau');
+    assert.equal(paused.status, 200);
+    assert.equal(paused.data.bau.enabled, false);
+    assert.equal(paused.data.bau.loopActive, false);
+
+    // 6. Abort în mijlocul ciclului dacă proprietarul apasă Pauză în timp ce verificările rulează
+    await startBauAutonomy('Alexandru (Catedră)');
+    let midCycleAiCalled = false;
+    const aborted = await runBauAutonomousCycle({
+      ...makeCycleDeps(),
+      checkSubsystems: async () => {
+        await pauseBauAutonomy('Alexandru (Catedră)');
+        return {
+          whatsapp: { ok: true, status: 'Conectat', needsReconnect: false },
+          telegram: { ok: true, status: 'OK', configured: true },
+          database: { ok: true, status: 'OK', latencyMs: 2 },
+          tunnel: { ok: true, status: 'Activ', autoStart: true },
+        };
+      },
+      probeAiWithFailover: async () => {
+        midCycleAiCalled = true;
+        return { ok: true, modelUsed: 'X', attemptedCalls: 1 };
+      },
+    });
+    assert.equal(aborted.abortedOnPause, true);
+    assert.equal(midCycleAiCalled, false);
+
+    // 7. Reluare automată la restart server dacă Start era salvat persistent + zi amânată
+    await startBauAutonomy('Alexandru (Catedră)', persistSetting);
+    await setDeferredDailyCycleDate('2026-12-18', persistSetting);
+    const savedState = persistedMap.get('bau_autonomous_state');
+    resetBauStateForTest();
+    assert.equal(getBauStatusSnapshot().enabled, false);
+    loadBauStateFromPayload(savedState);
+    deferredRan = false;
+    const resumed = await resumeBauLoopOnStartupIfEnabled({
+      getBauCycleDeps: makeCycleDeps,
+      getTodayKey: () => '2026-12-18',
+      runDeferredDailyCycle: async () => {
+        deferredRan = true;
+      },
+      persistSetting,
+      logAction: () => {},
+      loopOptions: { restIntervalMs: 30 },
+    });
+    assert.equal(resumed.resumed, true);
+    assert.equal(resumed.ranDeferredDaily, true);
+    assert.equal(deferredRan, true);
+    stopBauContinuousLoopTimer();
+    while (getBauStatusSnapshot().isRunningCycle) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    // 8. Backoff exponențial plafonat la 15m (BAU_MAX_BACKOFF_MS) și resetat după succes
+    assert.equal(computeNextBauDelayMs({ hadError: false, consecutiveFailures: 0, restIntervalMs: 60_000 }), 60_000);
+    assert.equal(computeNextBauDelayMs({ hadError: true, consecutiveFailures: 1, restIntervalMs: 60_000 }), 60_000);
+    assert.equal(computeNextBauDelayMs({ hadError: true, consecutiveFailures: 2, restIntervalMs: 60_000 }), 120_000);
+    assert.equal(computeNextBauDelayMs({ hadError: true, consecutiveFailures: 9, restIntervalMs: 60_000 }), BAU_MAX_BACKOFF_MS);
+
+    // 9. Buget AI epuizat -> 0 apeluri AI dar nonAiChecksCompleted rămâne true
+    budgetUsed = budgetLimit;
+    let aiOnExhausted = false;
+    const exhaustedRes = await runBauAutonomousCycle({
+      ...makeCycleDeps(),
+      forceAiProbe: true,
+      probeAiWithFailover: async () => {
+        aiOnExhausted = true;
+        return { ok: true, modelUsed: 'X', attemptedCalls: 1 };
+      },
+    });
+    assert.equal(aiOnExhausted, false);
+    assert.equal(exhaustedRes.budgetExhausted, true);
+    assert.equal(exhaustedRes.nonAiChecksCompleted, true);
+    budgetUsed = 0;
+
+    // 10. propose_feature cu safePatch: NU scrie pe disc la propunere; backup + test + rollback automat la eșec
+    const propRes = await reqJson(
+      'POST',
+      '/api/autonomous/bau/task',
+      {
+        taskType: 'propose_feature',
+        description: 'Actualizare demo sigură',
+        targetPaths: [confinedRel],
+        safePatch: { file: confinedRel, find: 'bauDemo = 1', replace: 'bauDemo = 2' },
+      },
+      'test-owner-token-bau'
+    );
+    assert.equal(propRes.status, 200);
+    assert.equal(propRes.data.cycle.applied, false);
+    assert.equal(fs.readFileSync(confinedAbs, 'utf8'), 'export const bauDemo = 1;\n');
+
+    // Simulează backup + aplicare + eșec test -> restore automat aduce înapoi bauDemo = 1
+    const bk = createConfinedFileBackup(process.cwd(), [confinedRel]);
+    assert.equal(bk.ok, true);
+    fs.writeFileSync(confinedAbs, 'export const bauDemo = 2;\n', 'utf8');
+    restoreConfinedFileBackup(process.cwd(), bk.backups);
+    assert.equal(fs.readFileSync(confinedAbs, 'utf8'), 'export const bauDemo = 1;\n');
+
+    // 11. Zone interzise: bare explicitOwnerApproval=true returnează 403; doar confirmare separată în 2 pași permite
+    const forbiddenBare = await reqJson(
+      'POST',
+      '/api/autonomous/bau/task',
+      { taskType: 'propose_feature', targetPaths: ['.env'], description: 'Edit env', explicitOwnerApproval: true },
+      'test-owner-token-bau'
+    );
+    assert.equal(forbiddenBare.status, 403);
+    assert.equal(forbiddenBare.data.requiresSeparateConfirmation, true);
+
+    const staged = await reqJson(
+      'POST',
+      '/api/autonomous/bau/stage-protected',
+      { taskType: 'custom', targetPaths: ['.env'], description: 'Edit env permis doar separat' },
+      'test-owner-token-bau'
+    );
+    assert.equal(staged.status, 202);
+    assert.ok(staged.data.confirmationId);
+
+    const confirmed = await reqJson(
+      'POST',
+      '/api/autonomous/bau/confirm-protected',
+      { confirmationId: staged.data.confirmationId, expectedSummary: staged.data.summary, confirm: true },
+      'test-owner-token-bau'
+    );
+    assert.equal(confirmed.status, 200);
+
+    // computeHonestMediaVerdict check
+    assert.equal(computeHonestMediaVerdict({ photo: { status: 'OK' }, video: { status: 'OK' }, audio: { status: 'OK' } }), 'VERIFICAT');
+    assert.equal(computeHonestMediaVerdict({ photo: { status: 'OK' }, video: { status: 'NEVERIFICAT' }, audio: { status: 'OK' } }), 'NEVERIFICAT');
+    assert.equal(computeHonestMediaVerdict({ photo: { status: 'EȘUAT' }, video: { status: 'OK' }, audio: { status: 'OK' } }), 'PICAT');
+  } finally {
+    stopBauContinuousLoopTimer();
+    resetBauStateForTest();
+    clearClassroomDiscussionsForTest();
+    clearStagedProtectedConfirmationsForTest();
+    telegramManager.sendTextMessage = origTgSend;
+    (telegramManager as any).activeIncidents = new Set<string>();
+    if (prevAdminApiToken === undefined) delete process.env.ADMIN_API_TOKEN;
+    else process.env.ADMIN_API_TOKEN = prevAdminApiToken;
+    if (prevTgToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+    else process.env.TELEGRAM_BOT_TOKEN = prevTgToken;
+    if (prevTgOwner === undefined) delete process.env.TELEGRAM_OWNER_CHAT_ID;
+    else process.env.TELEGRAM_OWNER_CHAT_ID = prevTgOwner;
+    if (fs.existsSync(confinedAbs)) fs.unlinkSync(confinedAbs);
+    if (fs.existsSync(tmpDir)) fs.rmSync(tmpDir, { recursive: true, force: true });
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
