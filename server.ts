@@ -4047,6 +4047,7 @@ async function startServer() {
         dailyJournal: dailyJournal.slice(0, 30),
         repairHistory: autoHealHistory.slice(0, 25),
         unsyncedDbKeys: getUnsyncedSettingKeys(),
+        providers: getWorldAiProvidersStatus(),
       });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message || 'Eroare preluare stare echipă autonomă.' });

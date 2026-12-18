@@ -180,7 +180,7 @@ interface WeeklyReportData {
 }
 
 export function AutonomousTeamDashboard() {
-  const [subTab, setSubTab] = useState<'ladder' | 'team' | 'journal' | 'quota_backup'>('ladder');
+  const [subTab, setSubTab] = useState<'ladder' | 'team' | 'journal' | 'quota_backup' | 'classroom'>('classroom');
   const [cycle, setCycle] = useState<AutonomousDailyCycle | null>(null);
   const [history, setHistory] = useState<AutonomousDailyCycle[]>([]);
   const [dailyJournal, setDailyJournal] = useState<DailyJournalEntry[]>([]);
@@ -192,6 +192,7 @@ export function AutonomousTeamDashboard() {
   const [weeklyReport, setWeeklyReport] = useState<WeeklyReportData | null>(null);
   const [autoBackupInfo, setAutoBackupInfo] = useState<{ createdAt?: string; vipCount?: number; source?: string } | null>(null);
   const [pendingGithubUpdate, setPendingGithubUpdate] = useState<PendingGithubUpdate | null>(null);
+  const [providers, setProviders] = useState<any[]>([]);
 
   const [level, setLevel] = useState<number>(1);
   const [consecutiveGoodDays, setConsecutiveGoodDays] = useState<number>(0);
@@ -249,6 +250,7 @@ export function AutonomousTeamDashboard() {
         setConsecutiveGoodDays(Number(statusRes.consecutiveGoodDays || 0));
         setBudgetLimit(statusRes.budgetLimit || 5);
         setBudgetUsed(statusRes.budgetUsed || 0);
+        if (Array.isArray(statusRes.providers)) setProviders(statusRes.providers);
       }
       if (ladderRes?.success && Array.isArray(ladderRes.ladder)) {
         setLadder(ladderRes.ladder);
@@ -619,6 +621,15 @@ export function AutonomousTeamDashboard() {
         >
           📊 Cotă Zilnică &amp; Backup
         </button>
+        <button
+          type="button"
+          onClick={() => setSubTab('classroom')}
+          className={`h-9 px-3.5 rounded-lg text-xs font-semibold cursor-pointer ${
+            subTab === 'classroom' ? 'bg-emerald-500 text-slate-950' : 'text-slate-400 hover:text-white'
+          }`}
+        >
+          🏫 Clasa AI (Catedră &amp; Băncile)
+        </button>
       </div>
 
       {actionNotice && (
@@ -752,6 +763,184 @@ export function AutonomousTeamDashboard() {
                 </div>
               </div>
             ))}
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 0: CLASA AI (CATEDRĂ & BĂNCILE) ==================== */}
+      {subTab === 'classroom' && (
+        <div className="space-y-6 animate-fadeIn">
+          {/* CATEDRA LUI ALEXANDRU (TOP) */}
+          <div className="bg-gradient-to-r from-blue-950/50 via-[#05070B] to-emerald-950/50 p-5 rounded-2xl border border-blue-500/30 space-y-4 shadow-xl">
+            <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-3">
+              <div className="flex items-center gap-3">
+                <span className="text-2xl">🎓</span>
+                <div>
+                  <h3 className="font-bold text-white text-base">Catedra lui Alexandru (Proprietar &amp; Profesor)</h3>
+                  <p className="text-xs text-slate-300">Coordonatorul suprem al clasei AI. Aici analizezi propunerile echipei și decizi aprobarea sau respingerea lor.</p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (!cycle) return;
+                    setLoading(true);
+                    try {
+                      const res = await authedFetch('/api/autonomous/approve-proposal', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ cycleId: cycle.id }),
+                      }).then(r => r.json());
+                      if (res.success) {
+                        setActionNotice(`✅ Propunere aprobată de la catedră! ${res.message || ''}`);
+                        fetchAllTeamData();
+                      } else {
+                        setActionNotice(`❌ Eroare la aprobare: ${res.error || 'eșuat'}`);
+                      }
+                    } catch (e: any) {
+                      setActionNotice(`❌ Eroare: ${e?.message || 'rețea'}`);
+                    } finally {
+                      setLoading(false);
+                    }
+                  }}
+                  disabled={loading || !cycle || cycle.applied}
+                  className="h-9 px-4 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 text-xs font-bold rounded-xl flex items-center gap-1.5 cursor-pointer shadow"
+                >
+                  <span>✅</span>
+                  <span>Aprobă Propunerea la Catedră</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (!cycle) return;
+                    setLoading(true);
+                    try {
+                      const res = await authedFetch('/api/autonomous/reject-proposal', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ cycleId: cycle.id, reason: 'Respins de Alexandru de la catedră.' }),
+                      }).then(r => r.json());
+                      if (res.success) {
+                        setActionNotice('❌ Propunere respinsă de la catedră.');
+                        fetchAllTeamData();
+                      }
+                    } finally {
+                      setLoading(false);
+                    }
+                  }}
+                  disabled={loading || !cycle}
+                  className="h-9 px-4 bg-red-500/20 hover:bg-red-500/30 text-red-300 text-xs font-bold rounded-xl border border-red-500/40 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <span>❌</span>
+                  <span>Respinge</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRunDaily}
+                  disabled={loading}
+                  className="h-9 px-4 bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 cursor-pointer"
+                >
+                  <span>🔄</span>
+                  <span>Cere Altă Propunere (Re-run)</span>
+                </button>
+              </div>
+            </div>
+
+            {cycle?.teamProposal && (
+              <div className="bg-[#05070B] p-4 rounded-xl border border-white/[0.08] space-y-2 text-xs">
+                <div className="flex justify-between items-center text-slate-300 font-semibold">
+                  <span>📌 Propunerea curentă de la Echipa AI: {cycle.teamProposal.targetFile || 'Sistem'}</span>
+                  <span className="font-mono text-emerald-400">Risc: {cycle.teamProposal.riskLevel || 'low'}</span>
+                </div>
+                <p className="text-slate-200 leading-relaxed font-mono">{cycle.teamProposal.taskSummary || cycle.teamProposal.proposer?.output}</p>
+                {cycle.teamProposal.diffSnippet && (
+                  <pre className="p-3 bg-[#0B0E14] rounded-lg text-[11px] font-mono text-emerald-300 overflow-x-auto max-h-36">
+                    {cycle.teamProposal.diffSnippet}
+                  </pre>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* BĂNCILE AI ȘI REMY SUB CATEDRĂ */}
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h4 className="font-bold text-white text-sm flex items-center gap-2">
+                <span>🏫</span> Băncile Clasei AI &amp; Remy Verificator (Subșef)
+              </h4>
+              <span className="text-xs text-slate-400 font-mono">
+                {providers.filter(p => p.trafficState === 'green').length} active · {providers.filter(p => p.trafficState === 'gray' || !p.isDirectKeyConfigured).length} neconfigurate (gri)
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              {/* REMY VERIFICATOR DESK */}
+              <div className="bg-[#05070B] p-4 rounded-xl border border-indigo-500/40 space-y-2 relative overflow-hidden">
+                <div className="absolute top-2 right-2 text-lg">🧑‍⚖️</div>
+                <div className="flex items-center gap-2">
+                  <span className="w-2.5 h-2.5 rounded-full bg-indigo-400 animate-pulse" />
+                  <span className="font-bold text-white text-xs">Remy Verificator (Subșef)</span>
+                </div>
+                <p className="text-[11px] text-slate-300">Verificator intern autonom. Analizează testele și oferă verdictul VERIFICAT / PICAT.</p>
+                <div className="pt-2 border-t border-white/[0.08] flex justify-between items-center text-[10px] font-mono text-slate-400">
+                  <span>Ultim verdict: <strong className="text-emerald-400">{cycle?.remyVerdict?.verdict || 'NEVERIFICAT'}</strong></span>
+                  <span>{cycle?.remyVerdict?.proof?.errorCode || 'OK'}</span>
+                </div>
+              </div>
+
+              {/* AI PROVIDER DESKS */}
+              {providers.map((p) => {
+                const isGreen = p.trafficState === 'green';
+                const isYellow = p.trafficState === 'yellow';
+                const isGray = p.trafficState === 'gray' || !p.isDirectKeyConfigured;
+                const ringColor = isGreen ? 'border-emerald-500/40' : isYellow ? 'border-amber-500/40' : 'border-white/[0.08]';
+                const dotColor = isGreen ? 'bg-emerald-400' : isYellow ? 'bg-amber-400' : 'bg-slate-500';
+                const badgeText = isGreen ? 'Activ (Verde)' : isYellow ? 'Prudență' : 'Neconfigurat (Gri)';
+
+                return (
+                  <div key={p.id} className={`bg-[#05070B] p-4 rounded-xl border ${ringColor} space-y-2`}>
+                    <div className="flex justify-between items-center text-xs">
+                      <div className="flex items-center gap-2">
+                        <span className={`w-2.5 h-2.5 rounded-full ${dotColor}`} />
+                        <span className="font-bold text-white">{p.name}</span>
+                      </div>
+                      <span className={`px-2 py-0.5 rounded text-[10px] font-mono ${isGreen ? 'bg-emerald-500/20 text-emerald-300' : isYellow ? 'bg-amber-500/20 text-amber-300' : 'bg-slate-800 text-slate-400'}`}>
+                        {badgeText}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-400 font-mono truncate">Model: {p.model || 'Standard'}</p>
+                    <div className="pt-2 border-t border-white/[0.08] flex justify-between items-center text-[10px] font-mono text-slate-400">
+                      <span>Eroare: <span className="text-slate-300">{p.errorCode || 'Niciuna'}</span></span>
+                      <span>{p.lastVerifiedAt ? new Date(p.lastVerifiedAt).toLocaleTimeString('ro-RO', { timeZone: 'Europe/Bucharest', hour12: false }) : 'Netestat'}</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* DISCUȚII ÎN CLASĂ (JURNAL AI) */}
+          <div className="bg-[#05070B] p-4 rounded-xl border border-white/[0.08] space-y-3">
+            <h4 className="font-bold text-white text-xs flex items-center gap-2">
+              <span>💬</span> Discuția în Clasă (Echipa AI &amp; Cauze / Soluții)
+            </h4>
+            <div className="space-y-2 max-h-64 overflow-y-auto pr-1 font-mono text-xs">
+              {dailyJournal.length === 0 ? (
+                <p className="text-slate-500 italic text-[11px]">Nicio discuție înregistrată în jurnalul clasei încă.</p>
+              ) : (
+                dailyJournal.map((j, idx) => (
+                  <div key={idx} className="p-2.5 bg-[#0B0E14] rounded-lg border border-white/[0.06] space-y-1">
+                    <div className="flex justify-between items-center text-[11px] text-slate-400">
+                      <span className="text-emerald-400 font-semibold">{j.dateKey} · {new Date(j.runAt).toLocaleTimeString('ro-RO')}</span>
+                      <span>Remy: <strong className={j.remyVerdict === 'APROB' ? 'text-emerald-400' : 'text-amber-400'}>{j.remyVerdict}</strong> · Stare: {j.overallStatus}</span>
+                    </div>
+                    <p className="text-slate-200 text-xs">{j.proposalSummary}</p>
+                    <p className="text-[11px] text-slate-400">Cauză/Rezolvare: {j.why}</p>
+                  </div>
+                ))
+              )}
+            </div>
           </div>
         </div>
       )}

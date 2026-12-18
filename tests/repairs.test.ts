@@ -1999,3 +1999,33 @@ test('DB pool tolerates Cloud SQL cold-start (>10s timeout) and generation-safe 
     resetPool();
   }
 });
+
+test('AI Classroom providers status, unconfigured grey state & unauthenticated injection 401', async () => {
+  const statuses = getWorldAiProvidersStatus();
+  assert.ok(Array.isArray(statuses));
+  const unconfigured = statuses.find((p) => !p.isDirectKeyConfigured);
+  if (unconfigured) {
+    assert.equal(unconfigured.trafficState, 'grey');
+  }
+
+  let statusCalled = 0;
+  let jsonCalled: any = null;
+  const mockReq = { headers: {} } as any;
+  const mockRes = {
+    status(code: number) {
+      statusCalled = code;
+      return {
+        json(obj: any) {
+          jsonCalled = obj;
+        },
+      };
+    },
+  } as any;
+  let nextCalled = false;
+  await verifyAdminRequest(mockReq, mockRes, () => {
+    nextCalled = true;
+  });
+  assert.equal(nextCalled, false);
+  assert.equal(statusCalled, 401);
+});
+
