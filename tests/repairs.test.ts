@@ -3612,3 +3612,123 @@ test('Plafon dur buget: probă cu attemptedCalls peste rezervă nu depășește 
     else process.env.GITHUB_TOKENS = prevGhs;
   }
 });
+
+test('Plafon dur la injecție (/api/autonomous/inject-instruction): trimite maxBudgetCalls real și plafonează la limită și la succes, și la eșec', async () => {
+  clearClassroomDiscussionsForTest();
+  resetAllProviderCooldownsForTest();
+
+  let mockBudget = 3;
+  let mockBudgetDate = '2026-12-18';
+  const budgetLimit = 5;
+  let observedMaxBudgetCalls = -1;
+  let mode: 'success_overflow' | 'fail_overflow' = 'success_overflow';
+  let capturedCycle: any = null;
+  const persistedBudgetEntries: Array<{ key: string; used: number }> = [];
+
+  const app = express();
+  app.use(express.json({ limit: '2mb' }));
+  app.post('/api/autonomous/inject-instruction', async (req, res) => {
+    await handleInjectInstructionEndpoint(req, res, {
+      runSwarm: async ({ maxBudgetCalls }) => {
+        observedMaxBudgetCalls = maxBudgetCalls ?? -1;
+        if (mode === 'fail_overflow') {
+          const err: any = new Error('Failover multiplu epuizat');
+          err.attemptedCalls = 11;
+          throw err;
+        }
+        return {
+          text: 'Analiză în roi cu failover intern',
+          modelUsed: 'Gemini 3.5 Flash Lite',
+          enginesUsed: ['Gemini 3.5 Flash Lite', 'GitHub Models AI', 'Groq Llama'],
+          attemptedCalls: 9,
+          opinions: [
+            {
+              providerId: 'gemini',
+              providerName: 'Gemini 3.5 Flash Lite',
+              role: 'Arhitect',
+              modelUsed: 'gemini-3.5-flash-lite',
+              text: 'Cauză: latency. Propunere: cache local.',
+            },
+          ],
+        };
+      },
+      runCodeChecks: async () => ({
+        hasFailed: false,
+        hasUnverified: false,
+        results: [{ check: 'npm test', passed: true, status: 'OK', output: 'ok' }],
+      }),
+      getHonestHealth: async () => ({ score: 92, overallStatus: 'OPTIMAL' }),
+      persistSetting: async (key, val) => {
+        if (key === 'autonomous_daily_budget') {
+          const parsed = JSON.parse(val);
+          persistedBudgetEntries.push({ key, used: Number(parsed.used) });
+        }
+        return { dbOk: true };
+      },
+      logAction: () => {},
+      getBudget: () => mockBudget,
+      setBudget: (v: number) => {
+        mockBudget = v;
+      },
+      getBudgetDate: () => mockBudgetDate,
+      setBudgetDate: (d: string) => {
+        mockBudgetDate = d;
+      },
+      getBudgetLimit: () => budgetLimit,
+      getLevel: () => 1,
+      getTodayKey: () => '2026-12-18',
+      getActiveEnginesCount: () => 2,
+      getKnownConfiguredAiNames: () => ['Google Gemini', 'GitHub Models', 'Groq Llama'],
+      onCycleCreated: (c) => {
+        capturedCycle = c;
+      },
+    });
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as any;
+  const endpointUrl = `http://127.0.0.1:${addr.port}/api/autonomous/inject-instruction`;
+
+  try {
+    // 1. Succes cu buget rămas mic (limit 5 - used 3 = 2) și roi simulat cu 9 încercări interne -> NU depășește 5
+    mode = 'success_overflow';
+    setLastInjectionTimestamp(0);
+    const resOk = await fetch(endpointUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ instruction: 'Verifică plafonul dur la succes' }),
+    });
+    assert.equal(resOk.status, 200);
+    assert.equal(observedMaxBudgetCalls, 2);
+    assert.equal(mockBudget, budgetLimit);
+    assert.ok(mockBudget <= budgetLimit);
+    assert.equal(capturedCycle?.budgetUsed, budgetLimit);
+    assert.equal(capturedCycle?.teamProposal?.totalAiCallsAttempted, 2);
+    assert.equal(persistedBudgetEntries[persistedBudgetEntries.length - 1]?.used, budgetLimit);
+
+    // 2. Eșec de roi cu buget rămas mic (limit 5 - used 2 = 3) și eroare cu attemptedCalls = 11 -> NU depășește 5
+    mode = 'fail_overflow';
+    mockBudget = 2;
+    observedMaxBudgetCalls = -1;
+    setLastInjectionTimestamp(0);
+    const resFail = await fetch(endpointUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ instruction: 'Verifică plafonul dur la eșec' }),
+    });
+    assert.equal(resFail.status, 500);
+    const jsonFail: any = await resFail.json();
+    assert.equal(observedMaxBudgetCalls, 3);
+    assert.equal(mockBudget, budgetLimit);
+    assert.ok(mockBudget <= budgetLimit);
+    assert.equal(jsonFail.budgetUsed, budgetLimit);
+    assert.equal(jsonFail.attemptedCallsCounted, 3);
+    assert.equal(persistedBudgetEntries[persistedBudgetEntries.length - 1]?.used, budgetLimit);
+  } finally {
+    clearClassroomDiscussionsForTest();
+    resetAllProviderCooldownsForTest();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+

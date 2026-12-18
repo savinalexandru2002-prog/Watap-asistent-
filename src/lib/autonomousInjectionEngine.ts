@@ -351,7 +351,7 @@ export function calculateHonestInjectionChecks(params: {
 }
 
 export interface AutonomousInjectionHandlerDeps {
-  runSwarm: (params: { prompt: string; systemInstruction?: string }) => Promise<{
+  runSwarm: (params: { prompt: string; systemInstruction?: string; maxBudgetCalls?: number }) => Promise<{
     text: string;
     modelUsed?: string;
     enginesUsed?: string[];
@@ -410,7 +410,10 @@ export async function handleInjectInstructionEndpoint(
 
   setIsInjectionRunning(true);
   setLastInjectionTimestamp(Date.now());
-  deps.setBudget(validation.updatedBudgetUsed);
+  const budgetLimit = Math.max(0, deps.getBudgetLimit());
+  const budgetBeforeRun = Math.max(0, Math.min(budgetLimit, validation.updatedBudgetUsed));
+  const remainingBudget = Math.max(0, budgetLimit - budgetBeforeRun);
+  deps.setBudget(budgetBeforeRun);
   deps.setBudgetDate(validation.updatedBudgetDate);
   // NOTE: lastAutonomousRunDate is intentionally NOT touched here so 08:00 morning backup and cycle are NOT skipped!
 
@@ -420,11 +423,13 @@ export async function handleInjectInstructionEndpoint(
     const swarmRes = await deps.runSwarm({
       prompt: `Instrucțiune/Cod injectat de proprietar pentru clasa AI:\n${prompt}\n\nFiecare AI configurat scrie separat: 1) Cauza identificată, 2) Propunerea ta concretă, 3) Comentariu/Observație față de abordare. Scurt și la obiect.`,
       systemInstruction: 'Ești motorul central al clasei AI a Alexiei. Analizează solicitarea tehnic, fără secrete.',
+      maxBudgetCalls: remainingBudget,
     });
 
     const successfulEnginesCount = Math.max(1, swarmRes.enginesUsed?.length || 1);
-    const totalCountedCalls = Math.max(successfulEnginesCount, Number(swarmRes.attemptedCalls || 0));
-    const updatedBudget = deps.getBudget() + totalCountedCalls;
+    const rawCountedCalls = Math.max(successfulEnginesCount, Number(swarmRes.attemptedCalls || 0));
+    const totalCountedCalls = Math.min(remainingBudget, rawCountedCalls);
+    const updatedBudget = Math.min(budgetLimit, budgetBeforeRun + totalCountedCalls);
     deps.setBudget(updatedBudget);
 
     // Salvează persistent bugetul imediat și nu ignora rezultatul
@@ -633,9 +638,13 @@ export async function handleInjectInstructionEndpoint(
       time: new Date().toISOString(),
     });
   } catch (e: any) {
-    // DACĂ ROIUL CADE CU EROARE: apelurile încercate se numără și se salvează persistent, nu se pierd
-    const attemptedCalls = Math.max(1, Number(e?.attemptedCalls) || validation.estimatedSwarmCalls || 1);
-    const updatedBudgetFail = deps.getBudget() + attemptedCalls;
+    // DACĂ ROIUL CADE CU EROARE: apelurile încercate se numără cu plafon dur la limita zilnică și se salvează persistent
+    const hasExplicitAttempted = typeof e?.attemptedCalls === 'number' && Number.isFinite(e.attemptedCalls);
+    const rawAttemptedCalls = hasExplicitAttempted
+      ? Math.max(0, e.attemptedCalls)
+      : Math.max(1, validation.estimatedSwarmCalls || 1);
+    const attemptedCalls = Math.min(remainingBudget, rawAttemptedCalls);
+    const updatedBudgetFail = Math.min(budgetLimit, budgetBeforeRun + attemptedCalls);
     deps.setBudget(updatedBudgetFail);
 
     const pFail = await deps.persistSetting(

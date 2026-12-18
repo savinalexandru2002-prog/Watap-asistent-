@@ -4685,12 +4685,13 @@ async function startServer() {
   app.post('/api/autonomous/inject-instruction', requireAdmin, async (req, res) => {
     const providers = getWorldAiProvidersStatus();
     await handleInjectInstructionEndpoint(req, res, {
-      runSwarm: async ({ prompt, systemInstruction }) => {
+      runSwarm: async ({ prompt, systemInstruction, maxBudgetCalls }) => {
         return await runWorldAiSwarm({
           prompt,
           systemInstruction,
           ai,
           unavailableIds: unavailableModelIds,
+          maxBudgetCalls,
         });
       },
       runCodeChecks: async () => {
