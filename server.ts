@@ -136,6 +136,7 @@ import {
 } from './src/lib/autonomousInjectionEngine.ts';
 import {
   getBauStatusSnapshot,
+  getBauDailyBudgetCap,
   getDeferredDailyCycleDate,
   loadBauStateFromPayload,
   startBauAutonomy,
@@ -670,23 +671,26 @@ async function generateVideoHelper(
   promptText: string,
   replyText?: string,
   providedScenePrompts?: string[],
-  options?: { allowFallbackVisuals?: boolean }
+  options?: { allowFallbackVisuals?: boolean; skipSwarm?: boolean }
 ) {
   let finalNarration = String(replyText || '').trim();
   let scenePrompts = Array.isArray(providedScenePrompts) ? providedScenePrompts : [];
   let enginesUsed: string[] = ['FFmpeg H.264/AAC'];
   let opinions: any[] = [];
+  let lastImageRouteError = '';
 
-  // Orchestrate script & scenes with ALL Global AIs when not already pre-computed
-  const swarmPkg = await runWorldAiSwarm({
-    prompt: `Creează pentru tema "${promptText}":\n1) O narațiune audio expresivă în limba română (2-4 fraze naturale).\n2) 3 descrieri scurte de scene video vizuale în engleză pe linii separate prefixate cu SCENE:.`,
-    provider: 'swarm',
-    systemInstruction:
-      'Ești regizorul Consiliului Global AI. Scrie narațiunea în română și exact 3 linii care încep cu SCENE: urmate de descrierea vizuală în engleză.',
-    ai,
-    unavailableIds: unavailableModelIds,
-    compactMode: false,
-  }).catch(() => null);
+  // Orchestrate script & scenes with Global AIs ONLY when not skipped (saves Gemini quota during failover)
+  const swarmPkg = options?.skipSwarm
+    ? null
+    : await runWorldAiSwarm({
+        prompt: `Creează pentru tema "${promptText}":\n1) O narațiune audio expresivă în limba română (2-4 fraze naturale).\n2) 3 descrieri scurte de scene video vizuale în engleză pe linii separate prefixate cu SCENE:.`,
+        provider: 'swarm',
+        systemInstruction:
+          'Ești regizorul Consiliului Global AI. Scrie narațiunea în română și exact 3 linii care încep cu SCENE: urmate de descrierea vizuală în engleză.',
+        ai,
+        unavailableIds: unavailableModelIds,
+        compactMode: false,
+      }).catch(() => null);
 
   if (swarmPkg) {
     enginesUsed = swarmPkg.enginesUsed || enginesUsed;
@@ -710,7 +714,7 @@ async function generateVideoHelper(
   }
 
   if (!finalNarration) {
-    finalNarration = `Clip video creat pentru tema: ${promptText}.`;
+    finalNarration = `Video compus pentru tema: ${promptText}.`;
   }
   if (scenePrompts.length === 0) {
     scenePrompts = [
@@ -759,9 +763,12 @@ async function generateVideoHelper(
         if (gen.modelUsed && !enginesUsed.includes(gen.modelUsed)) {
           enginesUsed.push(gen.modelUsed);
         }
-      } else if (results.length === 0) {
-        // Dacă primul apel a picat fără cheie/serviciu de imagine configurat, nu repetăm apeluri inutile
-        break;
+      } else {
+        if (gen.error) lastImageRouteError = gen.error;
+        if (results.length === 0) {
+          // Nu repetăm apeluri inutile dacă primul frame a eșuat pe toate motoarele
+          throw new Error(gen.error || 'Poză negenerată: niciun motor de imagine disponibil.');
+        }
       }
     }
     return results;
@@ -774,6 +781,9 @@ async function generateVideoHelper(
     fetchImages,
     fetchImageBuffer,
     generateAiFrameBuffers,
+    onImageError: (err) => {
+      if (err && !lastImageRouteError) lastImageRouteError = err;
+    },
     scenePrompts,
     allowFallbackVisuals: Boolean(options?.allowFallbackVisuals),
   });
@@ -784,6 +794,7 @@ async function generateVideoHelper(
     scenePrompts,
     enginesUsed,
     opinions,
+    lastImageRouteError: lastImageRouteError || null,
   };
 }
 
@@ -1630,20 +1641,23 @@ async function initWhatsAppSocket() {
                 });
               } else {
                 sentRes = await sock.sendMessage(remoteJid, {
-                  text: `${aiResponse.text}\n(ℹ️ Nu am putut genera o imagine AI nouă acum: ${genImg.error || 'lipsește motor imagine configurat'}.)`,
+                  text: `${aiResponse.text}\n(${genImg.error || 'Poză negenerată: niciun motor de imagine disponibil.'})`,
                 });
               }
             } else if (wantsVideo) {
-              const video = await generateVideoHelper(body, aiResponse.text, undefined, { allowFallbackVisuals: false }).catch((e) => ({ error: e?.message || String(e) } as any));
+              const video = await generateVideoHelper(body, aiResponse.text, undefined, {
+                allowFallbackVisuals: false,
+                skipSwarm: true,
+              }).catch((e) => ({ error: e?.message || String(e) } as any));
               if (video && 'buffer' in video && video.buffer) {
                 sentRes = await sock.sendMessage(remoteJid, {
                   video: video.buffer,
-                  caption: aiResponse.text,
-                  mimetype: video.mimetype,
+                  caption: `${aiResponse.text}\n(video compus: ${video.engine || 'imagini + voce TTS'})`.slice(0, 950),
+                  mimetype: video.mimetype || 'video/mp4',
                 });
               } else {
                 sentRes = await sock.sendMessage(remoteJid, {
-                  text: `${aiResponse.text}\n(ℹ️ Clipul video AI nu a putut fi generat acum: ${video?.error || 'lipsește motor video/imagine configurat'}.)`,
+                  text: `${aiResponse.text}\n(${video?.error || 'Video compus negenerat: componentele nu au răspuns.'})`,
                 });
               }
             } else {
@@ -1684,7 +1698,8 @@ async function initWhatsAppSocket() {
           const safeErr = sanitizeProviderError(err?.message || String(err));
           addWaLog(`⚠️ Toate motoarele AI au eșuat pentru "${body.slice(0, 30)}": ${safeErr}`);
           console.error('[AUTO-REPLY-ALL-AIS-FAILED]:', safeErr);
-          const unavailableText = 'Motorul AI este indisponibil momentan.';
+          const aiErrCode = extractErrorCodeFromMessage(safeErr) || 'indisponibil';
+          let unavailableText = `Motorul AI este indisponibil momentan (${aiErrCode}).`;
           try {
             if (!isVip && aiSettings.requireNonVipApproval) {
               const pendingItem: PendingWaReply = {
@@ -1701,7 +1716,51 @@ async function initWhatsAppSocket() {
               pendingWaReplies.unshift(pendingItem);
               if (pendingWaReplies.length > 50) pendingWaReplies.pop();
             } else {
-              const sentErrNotice = await sock.sendMessage(remoteJid, { text: unavailableText });
+              const catchWantsAudio = detectVoiceReplyIntent(body);
+              const catchWantsImage = !catchWantsAudio && !hasImage && !hasVideo && detectImageRequestIntent(body);
+              const catchWantsVideo = !catchWantsAudio && /\b(video|videoclip|clip\s+video|filmule[țt])\b/i.test(lowerBody);
+              let sentErrNotice: any = null;
+
+              if (catchWantsVideo) {
+                const video = await generateVideoHelper(body, `Video compus pentru cererea: ${body}`, undefined, {
+                  allowFallbackVisuals: false,
+                  skipSwarm: true,
+                }).catch((e) => ({ error: e?.message || String(e) } as any));
+                if (video && 'buffer' in video && video.buffer) {
+                  unavailableText = `Iată clipul cerut! (video compus: ${video.engine})`.slice(0, 950);
+                  sentErrNotice = await sock.sendMessage(remoteJid, {
+                    video: video.buffer,
+                    caption: unavailableText,
+                    mimetype: video.mimetype || 'video/mp4',
+                  });
+                } else {
+                  unavailableText = video?.error || `Video compus negenerat: AI text ${aiErrCode}.`;
+                  sentErrNotice = await sock.sendMessage(remoteJid, { text: unavailableText });
+                }
+              } else if (catchWantsImage) {
+                await trackOwnerVisualStyle(body);
+                const enhanced = await enhanceImagePromptWithStyle({
+                  rawPrompt: body,
+                  styleProfile: ownerVisualStyleProfile,
+                  ai,
+                  unavailableIds: unavailableModelIds,
+                });
+                const genImg = await routeImageGeneration({ prompt: enhanced.enhancedPrompt, ai });
+                if (genImg.ok && genImg.buffer) {
+                  unavailableText = `Iată poza cerută! (${genImg.modelUsed || 'AI Imagine'})`.slice(0, 950);
+                  sentErrNotice = await sock.sendMessage(remoteJid, {
+                    image: genImg.buffer,
+                    caption: unavailableText,
+                    mimetype: genImg.mimetype || 'image/jpeg',
+                  });
+                } else {
+                  unavailableText = genImg.error || `Poză negenerată: AI text ${aiErrCode}.`;
+                  sentErrNotice = await sock.sendMessage(remoteJid, { text: unavailableText });
+                }
+              } else {
+                sentErrNotice = await sock.sendMessage(remoteJid, { text: unavailableText });
+              }
+
               if (sentErrNotice) {
                 recordAntiSpamSentReply(g._senderRateMap, spamKey, Date.now(), 600_000);
               }
@@ -7497,10 +7556,15 @@ Text de tradus:
             aiSettings.systemInstruction ||
             'Ești Alexia (asistentul lui Alexandru). Răspunde în limba română, scurt, cald și practic.'
           }\n(Aceasta este conversația separată pe Telegram cu proprietarul.${tgContext})`;
-          try {
-            const wantsVoice = detectVoiceReplyIntent(text);
-            const wantsImageGen = !wantsVoice && detectImageRequestIntent(text);
 
+          const wantsVoice = detectVoiceReplyIntent(text);
+          const wantsImageGen = !wantsVoice && detectImageRequestIntent(text);
+          const wantsVideo = !wantsVoice && /\b(video|videoclip|clip\s+video|filmule[țt])\b/i.test(text);
+
+          let singleText = '';
+          let modelUsed = 'Eroare AI';
+          let textAiError = '';
+          try {
             const single = await runSingleAiReply({
               prompt: `Mesaj Telegram de la ${senderName}: "${text}"`,
               systemInstruction: sys,
@@ -7508,47 +7572,81 @@ Text de tradus:
               unavailableIds: unavailableModelIds,
             });
             trackAiCallUsage(single.modelUsed);
-
-            let finalReply = single.text;
-            let voiceNote: { buffer: Buffer; mimetype: string } | null = null;
-            let photo: { buffer: Buffer; mimetype: string; caption?: string } | null = null;
-
-            if (wantsVoice) {
-              const voice = await generateWhatsAppVoiceNote(single.text, ai).catch(() => null);
-              if (voice) {
-                voiceNote = { buffer: voice.buffer, mimetype: voice.mimetype };
-              } else {
-                finalReply = `${single.text}\n(ℹ️ Nu am putut genera nota vocală audio acum.)`;
-              }
-            } else if (wantsImageGen) {
-              await trackOwnerVisualStyle(text);
-              const enhanced = await enhanceImagePromptWithStyle({
-                rawPrompt: text,
-                styleProfile: ownerVisualStyleProfile,
-                ai,
-                unavailableIds: unavailableModelIds,
-              });
-              const genImg = await routeImageGeneration({ prompt: enhanced.enhancedPrompt, ai });
-              if (genImg.ok && genImg.buffer) {
-                photo = {
-                  buffer: genImg.buffer,
-                  mimetype: genImg.mimetype || 'image/jpeg',
-                  caption: `${single.text} (${genImg.modelUsed || 'AI Imagine'})`.slice(0, 950),
-                };
-              } else {
-                finalReply = `${single.text}\n(ℹ️ Nu am putut genera imaginea AI acum: ${genImg.error || 'lipsește motor imagine configurat'}.)`;
-              }
+            singleText = single.text;
+            modelUsed = single.modelUsed;
+          } catch (aiErr: any) {
+            textAiError = extractErrorCodeFromMessage(aiErr?.message || String(aiErr)) || 'AI indisponibil';
+            if (!wantsImageGen && !wantsVideo) {
+              return {
+                text: `Motorul AI este indisponibil momentan (${textAiError}). Te rog încearcă mai târziu.`,
+                modelUsed: 'Eroare AI',
+                durationMs: Date.now() - t0,
+              };
             }
-
-            await recordTelegramMemoryTurn(chatId, 'assistant', finalReply);
-            return { text: finalReply, modelUsed: single.modelUsed, durationMs: Date.now() - t0, voiceNote, photo };
-          } catch {
-            return {
-              text: 'Motorul AI este indisponibil momentan. Te rog încearcă mai târziu.',
-              modelUsed: 'Eroare AI',
-              durationMs: Date.now() - t0,
-            };
           }
+
+          let finalReply = singleText;
+          let voiceNote: { buffer: Buffer; mimetype: string } | null = null;
+          let photo: { buffer: Buffer; mimetype: string; caption?: string } | null = null;
+          let video: { buffer: Buffer; mimetype: string; caption?: string } | null = null;
+
+          if (wantsVoice) {
+            try {
+              const voice = await generateWhatsAppVoiceNote(singleText, ai);
+              voiceNote = { buffer: voice.buffer, mimetype: voice.mimetype };
+            } catch (vErr: any) {
+              const vCode = extractErrorCodeFromMessage(vErr?.message || '') || vErr?.message || 'eroare TTS';
+              finalReply = `${singleText}\n(Voce TTS negenerată: ${vCode})`;
+            }
+          } else if (wantsVideo) {
+            const narration = singleText || `Iată un video compus pentru cererea: ${text}`;
+            try {
+              const vidRes = await generateVideoHelper(text, narration, undefined, {
+                allowFallbackVisuals: false,
+                skipSwarm: true,
+              });
+              const captionText = `${singleText || 'Iată clipul cerut!'}\n(video compus: ${vidRes.engine})`.slice(0, 900);
+              video = {
+                buffer: vidRes.buffer,
+                mimetype: vidRes.mimetype || 'video/mp4',
+                caption: captionText,
+              };
+              finalReply = captionText;
+              modelUsed = vidRes.engine;
+            } catch (vidErr: any) {
+              const exactVidErr = sanitizeProviderError(vidErr?.message || String(vidErr));
+              finalReply = singleText
+                ? `${singleText}\n(${exactVidErr})`
+                : exactVidErr;
+              modelUsed = 'Video compus eșuat';
+            }
+          } else if (wantsImageGen) {
+            await trackOwnerVisualStyle(text);
+            const enhanced = await enhanceImagePromptWithStyle({
+              rawPrompt: text,
+              styleProfile: ownerVisualStyleProfile,
+              ai,
+              unavailableIds: unavailableModelIds,
+            });
+            const genImg = await routeImageGeneration({ prompt: enhanced.enhancedPrompt, ai });
+            if (genImg.ok && genImg.buffer) {
+              const captionText = `${singleText || 'Iată poza cerută!'} (${genImg.modelUsed || 'AI Imagine'})`.slice(0, 900);
+              photo = {
+                buffer: genImg.buffer,
+                mimetype: genImg.mimetype || 'image/jpeg',
+                caption: captionText,
+              };
+              finalReply = captionText;
+              modelUsed = singleText ? `${modelUsed} + ${genImg.modelUsed}` : (genImg.modelUsed || 'AI Imagine');
+            } else {
+              const imgErr = genImg.error || 'Poză negenerată: niciun motor de imagine disponibil.';
+              finalReply = singleText ? `${singleText}\n(${imgErr})` : imgErr;
+              if (!singleText) modelUsed = 'Imagine eșuată';
+            }
+          }
+
+          await recordTelegramMemoryTurn(chatId, 'assistant', finalReply);
+          return { text: finalReply, modelUsed, durationMs: Date.now() - t0, voiceNote, photo, video };
         },
         onVisionReply: async ({ imageBuffer, mimeType, caption, senderName, chatId }) => {
           const t0 = Date.now();
@@ -7748,15 +7846,32 @@ Text de tradus:
           addWaLog('⏸️ Bau a fost pus pe Pauză din Telegram (/bau_pauza). WhatsApp/Telegram și alertele continuă normal.');
           return `⏸️ Bau a fost pus pe PAUZĂ (${paused.state.statusLabel}). Răspunsurile WhatsApp, Telegram și alertele continuă normal.`;
         },
+        isBauEnabled: () => getBauStatusSnapshot().enabled,
         onBauInstruction: async ({ instruction, senderName, source }) => {
+          if (source === 'long_prompt' && !getBauStatusSnapshot().enabled) {
+            return {
+              ok: false,
+              needsApproval: false,
+              message: '⏸️ Bau este pe PAUZĂ — nu a pornit niciun ciclu autonom și nu a făcut apeluri AI. Trimite /bau_start pentru a reporni autonomia.',
+            };
+          }
+          if (instruction.length > 20_000) {
+            return {
+              ok: false,
+              needsApproval: false,
+              message: `⚠️ Instrucțiunea depășește limita maximă de 20.000 caractere (${instruction.length} caractere primite). Împarte-o în 2 mesaje ca să nu se piardă nimic.`,
+            };
+          }
+
           const todayKey = getBucharestDateKey();
           if (lastAutonomousBudgetDate !== todayKey) {
             autonomousBudgetUsedToday = 0;
             lastAutonomousBudgetDate = todayKey;
           }
-          const cleanInstruction = sanitizeTextForClassroom(instruction).slice(0, 4000);
+          const cleanInstruction = sanitizeTextForClassroom(instruction);
+          const bauBudgetCap = getBauDailyBudgetCap(autonomousDailyBudgetLimit);
           const budgetBefore = Math.max(0, Math.min(autonomousDailyBudgetLimit, autonomousBudgetUsedToday));
-          const remainingBudget = Math.max(0, autonomousDailyBudgetLimit - budgetBefore);
+          const remainingBudget = Math.max(0, bauBudgetCap - budgetBefore);
 
           addClassroomDiscussion({
             sender: `Alexandru (Telegram · ${source === 'command' ? '/bau' : 'prompt'})`,
@@ -7776,13 +7891,14 @@ Text de tradus:
             return {
               ok: false,
               needsApproval: false,
-              message: `⚠️ Bugetul zilnic AI este epuizat (${budgetBefore}/${autonomousDailyBudgetLimit}). Instrucțiunea a fost notată în Clasa AI fără apeluri AI.`,
+              message: `⚠️ Cota Bau este atinsă (${budgetBefore}/${bauBudgetCap} din ${autonomousDailyBudgetLimit} zilnic; restul rămâne rezervat pentru răspunsurile către oameni). Instrucțiunea a fost notată în Clasa AI fără apeluri AI.`,
             };
           }
 
           let usedCalls = 0;
           let swarmSummary = '';
           let swarmModelUsed = 'Roi AI';
+          let swarmEnginesUsed: string[] = [];
           const opinionsLines: string[] = [];
           try {
             const swarmRes = await runWorldAiSwarm({
@@ -7795,6 +7911,7 @@ Text de tradus:
             usedCalls += Math.min(remainingBudget, Math.max(0, Number(swarmRes.attemptedCalls || 0)));
             swarmSummary = sanitizeTextForClassroom(swarmRes.text || '');
             swarmModelUsed = swarmRes.modelUsed || 'Roi AI';
+            swarmEnginesUsed = Array.isArray(swarmRes.enginesUsed) ? swarmRes.enginesUsed : [];
 
             if (swarmRes.opinions && swarmRes.opinions.length > 0) {
               for (const op of swarmRes.opinions) {
@@ -7822,7 +7939,7 @@ Text de tradus:
             const errCalls = Math.max(0, Number(err?.attemptedCalls ?? 1));
             usedCalls += Math.min(remainingBudget, errCalls);
             const cleanErr = sanitizeProviderError(err?.message || 'niciun motor AI nu a răspuns');
-            autonomousBudgetUsedToday = Math.min(autonomousDailyBudgetLimit, budgetBefore + usedCalls);
+            autonomousBudgetUsedToday = Math.min(bauBudgetCap, budgetBefore + usedCalls);
             await persistSettingWithLocalFallback(
               'autonomous_daily_budget',
               JSON.stringify({ dateKey: todayKey, used: autonomousBudgetUsedToday }),
@@ -7896,10 +8013,22 @@ Text de tradus:
             }
           }
 
-          autonomousBudgetUsedToday = Math.min(autonomousDailyBudgetLimit, budgetBefore + usedCalls);
+          autonomousBudgetUsedToday = Math.min(bauBudgetCap, budgetBefore + usedCalls);
           const diffSnippet = validPatch
             ? `Fișier: ${validPatch.file}\n- ${validPatch.find.slice(0, 180)}\n+ ${validPatch.replace.slice(0, 180)}`
             : 'Propunere fără modificare aplicată pe disc (fără safePatch exact validat).';
+          const honestTgChecks = calculateHonestInjectionChecks({
+            realChecks: { hasFailed: false, hasUnverified: true, results: [] },
+            enginesUsed: swarmEnginesUsed.length > 0 ? swarmEnginesUsed : [swarmModelUsed],
+            knownConfiguredAis: getWorldAiProvidersStatus()
+              .filter((p) => p.isDirectKeyConfigured || p.id === 'opensource')
+              .map((p) => p.name),
+            respondedEngines: swarmEnginesUsed,
+            emittedOutputs: [cleanInstruction, proposalSummary, proposalWhatChanges, diffSnippet],
+            budgetUsedToday: autonomousBudgetUsedToday,
+            budgetLimit: autonomousDailyBudgetLimit,
+            workspaceDir: __dirname,
+          });
           const cycleId = `bau-tg-${Date.now().toString(36)}`;
           const newCycle: AutonomousDailyCycle = {
             id: cycleId,
@@ -7954,16 +8083,10 @@ Text de tradus:
                 verifiedAt: new Date().toISOString(),
               },
               explanation: 'Așteaptă aprobarea ta explicită pe Telegram înainte de a aplica orice modificare și de a rula testele.',
-              checks: {
-                honestHealthPassed: true,
-                noFakeAisPassed: true,
-                noSecretsInLogsPassed: true,
-                noBaileysOrEnvInGitPassed: true,
-                noSwarmAbusePassed: autonomousBudgetUsedToday <= autonomousDailyBudgetLimit,
-              },
+              checks: honestTgChecks,
               durationMs: 0,
             },
-            testsPassed: true,
+            testsPassed: false,
             approvalStatus: 'pending_user_approval',
             applied: false,
             rolledBack: false,

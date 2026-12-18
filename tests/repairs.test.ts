@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import { execFileSync } from 'node:child_process';
 import express from 'express';
+import sharp from 'sharp';
 
 import {
   normalizePhoneClient,
@@ -58,7 +60,9 @@ import {
   getLastGeminiSuccessAt,
   wasGeminiHealthyRecently,
   shouldTriggerAllAisDownAlert,
+  setGemini503RetryDelayMsForTest,
 } from '../src/lib/worldAiOrchestrator.ts';
+import { generateWhatsAppVideoClip } from '../src/lib/mediaGenerator.ts';
 import {
   analyzePhotoBuffer,
   analyzeVideoBuffer,
@@ -119,6 +123,7 @@ import {
 } from '../src/lib/autonomousInjectionEngine.ts';
 import {
   getBauStatusSnapshot,
+  getBauDailyBudgetCap,
   loadBauStateFromPayload,
   resetBauStateForTest,
   startBauAutonomy,
@@ -3046,7 +3051,7 @@ test('Bau rezervare buget înainte de probe/opinii/propunere: nu depășește ni
 
   let budgetUsed = 2;
   let budgetDate = '2026-12-18';
-  const budgetLimit = 4; // Doar 2 apeluri disponibile în ziua curentă
+  const budgetLimit = 8; // Cota Bau = jumătate (4), deci doar 2 apeluri disponibile (used=2)
   let observedOpinionCap = -1;
   let proposalRan = false;
 
@@ -3077,13 +3082,13 @@ test('Bau rezervare buget înainte de probe/opinii/propunere: nu depășește ni
       return { opinions: [], attemptedCalls: 0 };
     },
     proposeCodeOrDiagnostic: async () => {
-      // Rezervarea de +1 trebuia făcută ÎNAINTE de intrarea în proposeCodeOrDiagnostic
+      // Rezervarea de +1 trebuia făcută ÎNAINTE de intrarea în proposeCodeOrDiagnostic (cota Bau = 4)
       assert.equal(budgetUsed, 4);
       proposalRan = true;
       return {
-        summary: 'Propunere în buget',
+        summary: 'Propunere în cota Bau',
         whatChanges: 'Nicio modificare pe disc în test',
-        why: 'Test rezervare buget',
+        why: 'Test rezervare cota Bau (50%)',
         filesTouched: [],
         targetFile: 'Propunere diagnostic',
         diffSnippet: 'Diagnostic fără modificare aplicată',
@@ -3108,10 +3113,10 @@ test('Bau rezervare buget înainte de probe/opinii/propunere: nu depășește ni
     logAction: () => {},
   });
 
-  // Cu 4 limită și 2 folosite -> 1 pt probe => 1 rămas rezervat pentru propunere => 0 pt opinii
+  // Cu 8 limită zilnică -> cota Bau este 4; cu 2 folosite -> 1 pt probe + 1 rezervat pt propunere => 0 pt opinii
   assert.equal(observedOpinionCap, -1);
   assert.equal(proposalRan, true);
-  assert.ok(budgetUsed <= budgetLimit);
+  assert.ok(budgetUsed <= getBauDailyBudgetCap(budgetLimit));
   resetBauStateForTest();
   clearClassroomDiscussionsForTest();
 });
@@ -3456,7 +3461,7 @@ test('Plafon dur buget: probă cu attemptedCalls peste rezervă nu depășește 
     await startBauAutonomy('Alexandru (Catedră)');
     let budgetUsed = 3;
     let budgetDate = '2026-12-18';
-    const budgetLimit = 4; // Rezerva rămasă este 1
+    const budgetLimit = 8; // Cota Bau = jumătate (4); rezerva rămasă pentru Bau este 1 (used=3)
     let observedProbeMaxBudget = -1;
 
     await runBauAutonomousCycle({
@@ -3474,7 +3479,7 @@ test('Plafon dur buget: probă cu attemptedCalls peste rezervă nu depășește 
       forceAiProbe: true,
       probeAiWithFailover: async (maxBudgetCalls) => {
         observedProbeMaxBudget = maxBudgetCalls ?? -1;
-        // Chiar dacă un router/apel întoarce attemptedCalls: 6 peste rezerva de 1, Bau plafonează la budgetLimit (4)
+        // Chiar dacă un router/apel întoarce attemptedCalls: 6 peste rezerva Bau de 1, Bau plafonează la 4 (50% din 8)
         return { ok: false, errorCode: 'HTTP 429', error: 'failover multi', attemptedCalls: 6 };
       },
       runCodeChecks: async () => ({
@@ -3500,7 +3505,7 @@ test('Plafon dur buget: probă cu attemptedCalls peste rezervă nu depășește 
 
     assert.equal(observedProbeMaxBudget, 1);
     assert.equal(budgetUsed, 4);
-    assert.ok(budgetUsed <= budgetLimit);
+    assert.ok(budgetUsed <= getBauDailyBudgetCap(budgetLimit));
 
     // 2. Opinii în roi (runWorldAiSwarm) cu failover intern (2 chei Gemini + GitHub + Pollinations) oprite STRICT la maxBudgetCalls
     delete process.env.GEMINI_API_KEY;
@@ -4054,6 +4059,344 @@ test('Telegram Bau direct (/bau doar proprietar, prompt lung, /aproba și /respi
     else process.env.HUGGINGFACE_API_KEY = prevHf;
     if (prevTgToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
     else process.env.TELEGRAM_BOT_TOKEN = prevTgToken;
+    if (prevTgOwner === undefined) delete process.env.TELEGRAM_OWNER_CHAT_ID;
+    else process.env.TELEGRAM_OWNER_CHAT_ID = prevTgOwner;
+  }
+});
+
+test('Poză Pollinations la Gemini 429, video compus MP4 pe Telegram, coduri exacte la eșec, cota Bau 50% + Pauză, și reîncercare o dată la Gemini 503', async () => {
+  const origFetch = globalThis.fetch;
+  const origSendVideo = telegramManager.sendVideoMessage.bind(telegramManager);
+  const origSendText = telegramManager.sendTextMessage.bind(telegramManager);
+  const prevG = process.env.GEMINI_API_KEY;
+  const prevG1 = process.env.GEMINI_API_KEY_1;
+  const prevG2 = process.env.GEMINI_API_KEY_2;
+  const prevKeys = process.env.GEMINI_API_KEYS;
+  const prevHf = process.env.HF_TOKEN;
+  const prevHfKey = process.env.HUGGINGFACE_API_KEY;
+  const prevOpenAi = process.env.OPENAI_API_KEY;
+  const prevTgOwner = process.env.TELEGRAM_OWNER_CHAT_ID;
+
+  try {
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.GEMINI_API_KEY_1;
+    delete process.env.GEMINI_API_KEY_2;
+    delete process.env.HF_TOKEN;
+    delete process.env.HUGGINGFACE_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    process.env.GEMINI_API_KEYS = 'AIzaSyFakeMediaKeyA_123456';
+    resetAllProviderCooldownsForTest();
+
+    // 1. Gemini Imagen dă 429 -> Pollinations imagine fără cheie întoarce poză JPEG reală (>512B)
+    const realJpeg = await sharp({
+      create: { width: 256, height: 256, channels: 3, background: { r: 20, g: 120, b: 220 } },
+    })
+      .jpeg({ quality: 95 })
+      .toBuffer();
+
+    __setGeminiClientFactoryForTest(() => ({
+      models: {
+        generateImages: async () => {
+          const err: any = new Error('RESOURCE_EXHAUSTED 429');
+          err.status = 429;
+          throw err;
+        },
+        generateContent: async () => {
+          throw new Error('not used');
+        },
+      },
+    }) as any);
+
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      if (url.includes('image.pollinations.ai/prompt/')) {
+        return new Response(new Uint8Array(realJpeg), {
+          status: 200,
+          headers: { 'Content-Type': 'image/jpeg' },
+        });
+      }
+      return new Response('unexpected', { status: 500 });
+    }) as any;
+
+    const pollImg = await routeImageGeneration({ prompt: 'o pisică în spațiu neon' });
+    assert.equal(pollImg.ok, true);
+    assert.equal(pollImg.providerId, 'pollinations');
+    assert.equal(pollImg.mimetype, 'image/jpeg');
+    assert.ok(pollImg.buffer && pollImg.buffer.length > 100);
+
+    // 2. Atât Gemini (429) cât și Pollinations (402) cad -> mesaj scurt cu codurile exacte
+    resetAllProviderCooldownsForTest();
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      if (url.includes('image.pollinations.ai/prompt/')) {
+        return new Response('payment required', { status: 402 });
+      }
+      return new Response('err', { status: 500 });
+    }) as any;
+
+    const failImg = await routeImageGeneration({ prompt: 'un robot pe lună' });
+    assert.equal(failImg.ok, false);
+    assert.ok(failImg.error?.includes('Poză negenerată'));
+    assert.ok(failImg.error?.includes('429'));
+    assert.ok(failImg.error?.includes('402'));
+
+    // 3. Video compus MP4 (etichetat "video compus") + trimitere ca fișier video pe Telegram
+    const mp4Clip = await generateWhatsAppVideoClip({
+      promptText: 'un apus de soare pe mare',
+      replyText: 'Iată apusul dorit.',
+      aiClient: null,
+      fetchImages: async () => [],
+      fetchImageBuffer: async () => {
+        throw new Error('nu se folosește');
+      },
+      generateAiFrameBuffers: async () => [{ buffer: realJpeg, engine: 'Pollinations Image (fără cheie)' }],
+      speechGeneratorFn: async (_text, tempDir) => {
+        const audioPath = path.join(tempDir, 'tone.mp3');
+        execFileSync('ffmpeg', [
+          '-y',
+          '-f', 'lavfi',
+          '-i', 'anullsrc=r=44100:cl=mono',
+          '-t', '2',
+          '-c:a', 'libmp3lame',
+          '-b:a', '64k',
+          audioPath,
+        ], { stdio: 'ignore' });
+        return { filePath: audioPath, engine: 'Test TTS' };
+      },
+    });
+    assert.equal(mp4Clip.composed, true);
+    assert.equal(mp4Clip.mimetype, 'video/mp4');
+    assert.ok(mp4Clip.engine.toLowerCase().includes('video compus'));
+    assert.ok(mp4Clip.buffer.subarray(4, 8).toString('ascii') === 'ftyp');
+
+    // Eșec video compus spune exact ce a picat și cu ce cod
+    await assert.rejects(
+      () =>
+        generateWhatsAppVideoClip({
+          promptText: 'test eșec',
+          replyText: 'test',
+          aiClient: null,
+          fetchImages: async () => [],
+          fetchImageBuffer: async () => {
+            throw new Error('fail');
+          },
+          generateAiFrameBuffers: async () => {
+            throw new Error('Poză negenerată: Gemini 429, Pollinations 402');
+          },
+          speechGeneratorFn: async () => {
+            throw new Error('Google TTS HTTP 429');
+          },
+        }),
+      (err: any) => {
+        const msg = String(err?.message || '');
+        assert.ok(msg.includes('video compus') || msg.includes('Video compus'));
+        assert.ok(msg.includes('voce TTS eșuată'));
+        assert.ok(msg.includes('Google TTS HTTP 429'));
+        assert.ok(msg.includes('imagini eșuate'));
+        assert.ok(msg.includes('402'));
+        return true;
+      }
+    );
+
+    // Telegram trimite video-ul real cu sendVideoMessage când onChatReply returnează video
+    let sentVideoBytes = 0;
+    let sentVideoCaption = '';
+    const sentTexts: string[] = [];
+    let bauInstructionCalledOnPause = 0;
+    process.env.TELEGRAM_OWNER_CHAT_ID = '999000111';
+    telegramManager.sendVideoMessage = async (_chatId, buf, caption) => {
+      sentVideoBytes = buf.length;
+      sentVideoCaption = caption || '';
+      return true;
+    };
+    telegramManager.sendTextMessage = async (_chatId, txt) => {
+      sentTexts.push(txt);
+      return true;
+    };
+    telegramManager.configureForTest({
+      ownerChatId: '999000111',
+      enabled: true,
+      hooks: {
+        onChatReply: async () => ({
+          text: 'Iată clipul!',
+          modelUsed: mp4Clip.engine,
+          durationMs: 12,
+          video: { buffer: mp4Clip.buffer, mimetype: 'video/mp4', caption: `video compus: ${mp4Clip.engine}` },
+        }),
+        onStopCommand: async () => 'ok',
+        onStartCommand: async () => 'ok',
+        onStatusCommand: async () => 'ok',
+        onTeamCommand: async () => 'ok',
+        onVerdictCommand: async () => 'ok',
+        onSummaryCommand: async () => 'ok',
+        onApproveCycle: async () => ({ ok: true, message: 'ok' }),
+        onRejectCycle: async () => ({ ok: true, message: 'ok' }),
+        isBauEnabled: () => false,
+        onBauInstruction: async () => {
+          bauInstructionCalledOnPause += 1;
+          return { ok: true, message: 'ok' };
+        },
+      },
+    });
+
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        chat: { id: 999000111, type: 'private' },
+        from: { id: 999000111, first_name: 'Alexandru' },
+        text: 'Fa un video',
+      },
+    });
+    assert.equal(sentVideoBytes, mp4Clip.buffer.length);
+    assert.ok(sentVideoCaption.includes('video compus'));
+
+    // 4. Prompt lung pe Telegram când Bau este pe Pauză -> NU pornește ciclu Bau (0 apeluri AI)
+    const longPrompt =
+      'Aceasta este o instrucțiune lungă pentru Bau trimisă pe Telegram.\n'.repeat(4) +
+      'Te rog să verifici toate erorile și să pregătești o propunere sigură pentru Catedră.';
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        chat: { id: 999000111, type: 'private' },
+        from: { id: 999000111, first_name: 'Alexandru' },
+        text: longPrompt,
+      },
+    });
+    assert.equal(bauInstructionCalledOnPause, 0);
+    assert.ok(sentTexts.some((t) => t.toLowerCase().includes('pauz')));
+
+    // 5. Cota Bau = jumătate din bugetul zilnic + 0 apeluri AI pe Pauză
+    assert.equal(getBauDailyBudgetCap(10), 5);
+    assert.equal(getBauDailyBudgetCap(5), 2);
+    resetBauStateForTest();
+    clearClassroomDiscussionsForTest();
+    await startBauAutonomy('Alexandru');
+    let usedHalf = 5;
+    let dateHalf = '2026-12-18';
+    let probeCallsAtHalf = 0;
+    const halfRes = await runBauAutonomousCycle({
+      checkSubsystems: async () => ({
+        whatsapp: { ok: true, status: 'OK', needsReconnect: false },
+        telegram: { ok: true, status: 'OK', configured: true },
+        database: { ok: true, status: 'OK', latencyMs: 2 },
+        tunnel: { ok: true, status: 'OK', autoStart: true },
+      }),
+      recordAutoRepair: () => {},
+      repairWhatsAppSocket: async () => ({ ok: true, detail: 'OK' }),
+      repairDatabasePool: async () => ({ ok: true, detail: 'OK' }),
+      repairTunnel: async () => ({ ok: true, detail: 'OK' }),
+      clearExpiredAiCooldowns: () => 0,
+      forceAiProbe: true,
+      probeAiWithFailover: async () => {
+        probeCallsAtHalf += 1;
+        return { ok: true, modelUsed: 'Gemini', attemptedCalls: 1 };
+      },
+      runCodeChecks: async () => ({
+        hasFailed: false,
+        hasUnverified: false,
+        results: [{ check: 'tsc --noEmit', passed: true, status: 'OK', output: 'ok' }],
+      }),
+      getRecentLogsBlob: () => 'curat',
+      getKnownConfiguredAiNames: () => ['Google Gemini'],
+      getBudgetUsed: () => usedHalf,
+      setBudgetUsed: (n) => {
+        usedHalf = n;
+      },
+      getBudgetDate: () => dateHalf,
+      setBudgetDate: (d) => {
+        dateHalf = d;
+      },
+      getBudgetLimit: () => 10,
+      getTodayKey: () => '2026-12-18',
+      persistSetting: async () => ({ dbOk: true }),
+      logAction: () => {},
+    });
+    assert.equal(probeCallsAtHalf, 0);
+    assert.equal(usedHalf, 5);
+    assert.equal(halfRes.state.errorCode, 'COTA_BAU_ATINSA');
+
+    // Pauză -> 0 apeluri AI
+    await pauseBauAutonomy('Alexandru');
+    let probeCallsOnPause = 0;
+    await runBauAutonomousCycle({
+      checkSubsystems: async () => ({
+        whatsapp: { ok: true, status: 'OK', needsReconnect: false },
+        telegram: { ok: true, status: 'OK', configured: true },
+        database: { ok: true, status: 'OK', latencyMs: 2 },
+        tunnel: { ok: true, status: 'OK', autoStart: true },
+      }),
+      recordAutoRepair: () => {},
+      repairWhatsAppSocket: async () => ({ ok: true, detail: 'OK' }),
+      repairDatabasePool: async () => ({ ok: true, detail: 'OK' }),
+      repairTunnel: async () => ({ ok: true, detail: 'OK' }),
+      clearExpiredAiCooldowns: () => 0,
+      forceAiProbe: true,
+      probeAiWithFailover: async () => {
+        probeCallsOnPause += 1;
+        return { ok: true, modelUsed: 'Gemini', attemptedCalls: 1 };
+      },
+      runCodeChecks: async () => ({ hasFailed: false, hasUnverified: false, results: [] }),
+      getRecentLogsBlob: () => '',
+      getKnownConfiguredAiNames: () => ['Google Gemini'],
+      getBudgetUsed: () => 0,
+      setBudgetUsed: () => {},
+      getBudgetDate: () => '2026-12-18',
+      setBudgetDate: () => {},
+      getBudgetLimit: () => 10,
+      getTodayKey: () => '2026-12-18',
+      persistSetting: async () => ({ dbOk: true }),
+      logAction: () => {},
+    });
+    assert.equal(probeCallsOnPause, 0);
+
+    // 6. Reîncercare o dată la Gemini HTTP 503 pe alt model înainte de a renunța
+    resetAllProviderCooldownsForTest();
+    setGemini503RetryDelayMsForTest(5);
+    process.env.GEMINI_API_KEYS = 'AIzaSyFake503RetryKey_123456';
+    const triedModels: string[] = [];
+    __setGeminiClientFactoryForTest(() => ({
+      models: {
+        generateContent: async (args: any) => {
+          triedModels.push(String(args?.model));
+          if (triedModels.length === 1) {
+            const err: any = new Error('UNAVAILABLE 503 overloaded');
+            err.status = 503;
+            throw err;
+          }
+          return { text: 'Răspuns OK după retry 503' };
+        },
+      },
+    }) as any);
+
+    const retryRes = await callGeminiSafe(null, ['gemini-3.5-flash-lite', 'gemini-3.8-flash'], new Set(), 'Salut 503');
+    assert.ok(retryRes);
+    assert.equal(retryRes.text, 'Răspuns OK după retry 503');
+    assert.deepEqual(triedModels, ['gemini-3.5-flash-lite', 'gemini-3.8-flash']);
+    assert.ok(getGeminiDiagnostics().some((d) => d.statusCode === 'HTTP 503'));
+    assert.ok(getGeminiDiagnostics().some((d) => d.statusCode === 'HTTP 200'));
+  } finally {
+    setGemini503RetryDelayMsForTest(null);
+    telegramManager.sendVideoMessage = origSendVideo;
+    telegramManager.sendTextMessage = origSendText;
+    telegramManager.configureForTest({ hooks: null, ownerChatId: null, enabled: true });
+    telegramManager.resetAlertStateForTest();
+    globalThis.fetch = origFetch;
+    __setGeminiClientFactoryForTest(null);
+    resetAllProviderCooldownsForTest();
+    resetBauStateForTest();
+    clearClassroomDiscussionsForTest();
+    if (prevG === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevG;
+    if (prevG1 === undefined) delete process.env.GEMINI_API_KEY_1;
+    else process.env.GEMINI_API_KEY_1 = prevG1;
+    if (prevG2 === undefined) delete process.env.GEMINI_API_KEY_2;
+    else process.env.GEMINI_API_KEY_2 = prevG2;
+    if (prevKeys === undefined) delete process.env.GEMINI_API_KEYS;
+    else process.env.GEMINI_API_KEYS = prevKeys;
+    if (prevHf === undefined) delete process.env.HF_TOKEN;
+    else process.env.HF_TOKEN = prevHf;
+    if (prevHfKey === undefined) delete process.env.HUGGINGFACE_API_KEY;
+    else process.env.HUGGINGFACE_API_KEY = prevHfKey;
+    if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prevOpenAi;
     if (prevTgOwner === undefined) delete process.env.TELEGRAM_OWNER_CHAT_ID;
     else process.env.TELEGRAM_OWNER_CHAT_ID = prevTgOwner;
   }

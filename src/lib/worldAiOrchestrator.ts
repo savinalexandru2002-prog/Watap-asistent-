@@ -74,6 +74,12 @@ export function __setGeminiClientFactoryForTest(factory: GeminiClientFactory | n
       new GoogleGenAI({ apiKey, httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } }));
 }
 
+let gemini503RetryDelayMs: number = 2000;
+
+export function setGemini503RetryDelayMsForTest(ms: number | null): void {
+  gemini503RetryDelayMs = ms === null ? 2000 : Math.max(0, Math.min(10_000, ms));
+}
+
 const providerVerificationMap = new Map<
   string,
   { passed: boolean; testedAt: string; error?: string; errorCode?: string; statusCode?: string }
@@ -1283,9 +1289,13 @@ export async function callGeminiSafe(
   let lastFailureCode = '';
   let budgetReached = false;
 
-  for (const { client, key, keyLabel } of clientEntries) {
+  let retriedAfter503 = false;
+
+  for (let clientIdx = 0; clientIdx < clientEntries.length; clientIdx++) {
+    const { client, key, keyLabel } = clientEntries[clientIdx];
     if (budgetReached) break;
-    for (const modelId of list) {
+    for (let modelIdx = 0; modelIdx < list.length; modelIdx++) {
+      const modelId = list[modelIdx];
       if (!tryReserveBudgetCall(attemptCounter, 1)) {
         budgetReached = true;
         break;
@@ -1316,7 +1326,7 @@ export async function callGeminiSafe(
           lastFailureSummary = `${modelId}: HTTP 429`;
           diagBatch.push({ keyLabel, model: modelId, statusCode: 'HTTP 429', testedAt: new Date().toISOString() });
           if (key) setGeminiKeyCooldown(key, 60_000);
-          break; // try next key immediately
+          break; // try next key immediately without delay
         }
         if (statusNum === 401 || statusNum === 403 || msg.includes('401') || msg.includes('403') || msg.includes('API_KEY_INVALID')) {
           lastFailureCode = statusNum === 403 || msg.includes('403') ? 'HTTP 403' : 'HTTP 401';
@@ -1324,6 +1334,34 @@ export async function callGeminiSafe(
           diagBatch.push({ keyLabel, model: modelId, statusCode: lastFailureCode, testedAt: new Date().toISOString() });
           if (key) setGeminiKeyCooldown(key, 5 * 60_000);
           break; // try next key immediately
+        }
+        if (
+          statusNum === 503 ||
+          msg.includes('503') ||
+          msg.toUpperCase().includes('UNAVAILABLE') ||
+          msg.toLowerCase().includes('overloaded')
+        ) {
+          lastFailureCode = 'HTTP 503';
+          lastFailureSummary = `${modelId}: HTTP 503`;
+          diagBatch.push({ keyLabel, model: modelId, statusCode: 'HTTP 503', testedAt: new Date().toISOString() });
+          if (!retriedAfter503) {
+            retriedAfter503 = true;
+            if (gemini503RetryDelayMs > 0) {
+              await new Promise((r) => setTimeout(r, gemini503RetryDelayMs));
+            }
+            const hasAnotherModel = modelIdx < list.length - 1;
+            const hasAnotherKey = clientIdx < clientEntries.length - 1;
+            if (hasAnotherModel) {
+              continue; // try next model after short delay
+            }
+            if (hasAnotherKey) {
+              break; // try next key after short delay
+            }
+            // Only one key + one model: retry once on the same slot
+            modelIdx -= 1;
+            continue;
+          }
+          continue;
         }
         if (
           statusNum === 404 ||
@@ -3422,9 +3460,29 @@ function looksLikeRealImageBuffer(buf: Buffer): { valid: boolean; mimetype: stri
   return { valid: false, mimetype: 'application/octet-stream' };
 }
 
+function formatShortImageProviderName(providerId: string): string {
+  switch (providerId) {
+    case 'gemini-imagen':
+    case 'gemini':
+      return 'Gemini';
+    case 'pollinations':
+      return 'Pollinations';
+    case 'huggingface':
+      return 'HuggingFace';
+    case 'openai':
+      return 'OpenAI';
+    default:
+      return providerId;
+  }
+}
+
 /**
- * Generează imagine EXCLUSIV cu AI de generare imagine configurate și care răspund real
- * (Hugging Face FLUX / OpenAI Images / Gemini Imagen). Nu pretinde niciodată că un fallback local e AI de imagine.
+ * Generează imagine reală cu failover:
+ * 1. Gemini Imagen (dacă cheia configurată suportă și răspunde)
+ * 2. Hugging Face FLUX.1-schnell (dacă e configurat HF_TOKEN / HUGGINGFACE_API_KEY)
+ * 3. OpenAI Images DALL-E 3 (dacă e configurat OPENAI_API_KEY)
+ * 4. Pollinations Image fără cheie (image.pollinations.ai)
+ * Dacă toate cad, returnează ok: false cu codurile exacte de eroare.
  */
 export async function routeImageGeneration(params: {
   prompt: string;
@@ -3438,7 +3496,73 @@ export async function routeImageGeneration(params: {
   const geminiKeys = getAllGeminiKeys();
   const attemptsLog: Array<{ providerId: string; status?: number; error?: string }> = [];
 
-  // 1. Hugging Face FLUX.1-schnell
+  // 1. Gemini Imagen (întâi dacă răspunde; pe 503 o reîncercare scurtă pe altă cheie)
+  const gemEntries: Array<{ client: GoogleGenAI; key?: string }> = [];
+  for (const k of geminiKeys) {
+    if (!isGeminiKeyInCooldown(k)) gemEntries.push({ client: geminiClientFactory(k), key: k });
+  }
+  if (gemEntries.length === 0 && params.ai) gemEntries.push({ client: params.ai });
+
+  let geminiRetried503 = false;
+  for (let i = 0; i < gemEntries.length; i++) {
+    const { client, key } = gemEntries[i];
+    try {
+      const imgFn = (client.models as any)?.generateImages;
+      if (typeof imgFn === 'function') {
+        const out = await imgFn.call(client.models, {
+          model: 'imagen-3.0-generate-002',
+          prompt: params.prompt.slice(0, 1000),
+          config: { numberOfImages: 1, outputMimeType: 'image/jpeg' },
+        });
+        const b64 = out?.generatedImages?.[0]?.image?.imageBytes;
+        if (typeof b64 === 'string' && b64.length > 100) {
+          const buf = Buffer.from(b64, 'base64');
+          const check = looksLikeRealImageBuffer(buf);
+          if (check.valid) {
+            markProviderTestResult('gemini', true);
+            return {
+              ok: true,
+              buffer: buf,
+              mimetype: check.mimetype,
+              modelUsed: 'Google Imagen 3',
+              providerId: 'gemini',
+              attemptsLog,
+            };
+          }
+        }
+        attemptsLog.push({ providerId: 'gemini-imagen', error: 'răspuns invalid' });
+      }
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      const statusNum = Number(err?.status || err?.code || 0) || (
+        msg.includes('429') ? 429 :
+        msg.includes('503') ? 503 :
+        msg.includes('403') ? 403 :
+        msg.includes('401') ? 401 :
+        msg.includes('404') ? 404 :
+        0
+      );
+      if (statusNum === 429 && key) {
+        setGeminiKeyCooldown(key, 60_000);
+      }
+      attemptsLog.push({
+        providerId: 'gemini-imagen',
+        status: statusNum || undefined,
+        error: statusNum ? `HTTP ${statusNum}` : sanitizeProviderError(msg || 'Imagen indisponibil fără billing/tier'),
+      });
+      if (statusNum === 503 && !geminiRetried503) {
+        geminiRetried503 = true;
+        if (gemini503RetryDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, gemini503RetryDelayMs));
+        }
+        if (i === gemEntries.length - 1) {
+          i -= 1; // retry once on same key if no other key exists
+        }
+      }
+    }
+  }
+
+  // 2. Hugging Face FLUX.1-schnell (dacă există HF_TOKEN / HUGGINGFACE_API_KEY)
   if (hfToken && !isProviderInCooldown('huggingface')) {
     try {
       const res = await fetch('https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell', {
@@ -3467,7 +3591,7 @@ export async function routeImageGeneration(params: {
             attemptsLog,
           };
         }
-        attemptsLog.push({ providerId: 'huggingface', status: res.status, error: 'Răspuns invalid (nu este imagine)' });
+        attemptsLog.push({ providerId: 'huggingface', status: res.status, error: 'răspuns invalid' });
       } else {
         const errCode = `HTTP ${res.status}`;
         if (res.status === 429 || res.status === 401 || res.status === 403) {
@@ -3480,7 +3604,7 @@ export async function routeImageGeneration(params: {
     }
   }
 
-  // 2. OpenAI Images (dacă există OPENAI_API_KEY)
+  // 3. OpenAI Images (dacă există OPENAI_API_KEY)
   if (process.env.OPENAI_API_KEY && !isProviderInCooldown('openai')) {
     try {
       const res = await fetch('https://api.openai.com/v1/images/generations', {
@@ -3516,7 +3640,7 @@ export async function routeImageGeneration(params: {
             };
           }
         }
-        attemptsLog.push({ providerId: 'openai', status: res.status, error: 'Imagine lipsă în răspuns' });
+        attemptsLog.push({ providerId: 'openai', status: res.status, error: 'imagine lipsă' });
       } else {
         attemptsLog.push({ providerId: 'openai', status: res.status, error: `HTTP ${res.status}` });
       }
@@ -3525,45 +3649,33 @@ export async function routeImageGeneration(params: {
     }
   }
 
-  // 3. Gemini Imagen (doar dacă cheia gratuită suportă generateImages; fără fallback fals)
-  const gemClients: GoogleGenAI[] = [];
-  for (const k of geminiKeys) {
-    if (!isGeminiKeyInCooldown(k)) gemClients.push(geminiClientFactory(k));
-  }
-  if (gemClients.length === 0 && params.ai) gemClients.push(params.ai);
-
-  for (const client of gemClients) {
-    try {
-      const imgFn = (client.models as any)?.generateImages;
-      if (typeof imgFn === 'function') {
-        const out = await imgFn.call(client.models, {
-          model: 'imagen-3.0-generate-002',
-          prompt: params.prompt.slice(0, 1000),
-          config: { numberOfImages: 1, outputMimeType: 'image/jpeg' },
-        });
-        const b64 = out?.generatedImages?.[0]?.image?.imageBytes;
-        if (typeof b64 === 'string' && b64.length > 100) {
-          const buf = Buffer.from(b64, 'base64');
-          const check = looksLikeRealImageBuffer(buf);
-          if (check.valid) {
-            return {
-              ok: true,
-              buffer: buf,
-              mimetype: check.mimetype,
-              modelUsed: 'Google Imagen 3',
-              providerId: 'gemini',
-              attemptsLog,
-            };
-          }
-        }
+  // 4. Pollinations Image fără cheie (fallback real gratuit, fără billing)
+  try {
+    const cleanPrompt = params.prompt.replace(/\s+/g, ' ').trim().slice(0, 600);
+    const pollUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(cleanPrompt)}?width=${width}&height=${height}&nologo=true`;
+    const res = await fetch(pollUrl, {
+      method: 'GET',
+      signal: AbortSignal.timeout(25_000),
+    });
+    if (res.ok) {
+      const buf = Buffer.from(await res.arrayBuffer());
+      const check = looksLikeRealImageBuffer(buf);
+      if (check.valid) {
+        return {
+          ok: true,
+          buffer: buf,
+          mimetype: check.mimetype,
+          modelUsed: 'Pollinations Image (fără cheie)',
+          providerId: 'pollinations',
+          attemptsLog,
+        };
       }
-    } catch (err: any) {
-      attemptsLog.push({
-        providerId: 'gemini-imagen',
-        status: Number(err?.status || err?.code || 0) || undefined,
-        error: sanitizeProviderError(err?.message || 'Imagen indisponibil fără billing/tier'),
-      });
+      attemptsLog.push({ providerId: 'pollinations', status: res.status, error: 'răspuns invalid' });
+    } else {
+      attemptsLog.push({ providerId: 'pollinations', status: res.status, error: `HTTP ${res.status}` });
     }
+  } catch (err: any) {
+    attemptsLog.push({ providerId: 'pollinations', error: sanitizeProviderError(err?.message || 'timeout') });
   }
 
   return {
@@ -3571,8 +3683,10 @@ export async function routeImageGeneration(params: {
     buffer: null,
     error:
       attemptsLog.length > 0
-        ? attemptsLog.map((a) => `${a.providerId}: ${a.error || a.status || 'eșuat'}`).join('; ')
-        : 'Niciun AI de generare imagini configurat (adaugă HF_TOKEN/HUGGINGFACE_API_KEY sau OPENAI_API_KEY în Secrets).',
+        ? `Poză negenerată: ${attemptsLog
+            .map((a) => `${formatShortImageProviderName(a.providerId)} ${a.status ? a.status : a.error || 'eșuat'}`)
+            .join(', ')}`
+        : 'Poză negenerată: niciun motor de imagine disponibil.',
     attemptsLog,
   };
 }

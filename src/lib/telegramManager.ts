@@ -46,6 +46,7 @@ export interface TelegramMediaReplyResult {
   durationMs: number;
   voiceNote?: { buffer: Buffer; mimetype: string } | null;
   photo?: { buffer: Buffer; mimetype: string; caption?: string } | null;
+  video?: { buffer: Buffer; mimetype: string; caption?: string } | null;
 }
 
 export interface TelegramHooks {
@@ -81,6 +82,7 @@ export interface TelegramHooks {
   onStartCommand: (senderName: string) => Promise<string>;
   onBauStartCommand?: (senderName: string) => Promise<string>;
   onBauPauseCommand?: (senderName: string) => Promise<string>;
+  isBauEnabled?: () => boolean;
   onBauInstruction?: (params: {
     instruction: string;
     senderName: string;
@@ -1325,8 +1327,26 @@ class TelegramManager {
       }
     }
 
-    // Long prompt from owner on Telegram -> automatically handled directly by Bau (with "Am luat, lucrez.")
+    // Long prompt from owner on Telegram -> automatically handled directly by Bau (ONLY when Bau is not paused)
     if (this.hooks.onBauInstruction && isLongBauPrompt(text)) {
+      if (this.hooks.isBauEnabled && !this.hooks.isBauEnabled()) {
+        const pausedMsg = '⏸️ Bau este pe PAUZĂ — nu a pornit niciun ciclu autonom și nu a făcut apeluri AI. Trimite /bau_start pentru a reporni autonomia.';
+        await this.sendTextMessage(chatId, pausedMsg);
+        this.addLog({
+          timestamp: new Date().toISOString(),
+          chatId: maskChatId(chatId) || 'owner',
+          senderName,
+          username,
+          isOwner,
+          direction: 'in',
+          action: 'command',
+          incomingText: `[Prompt lung oprit de Pauză Bau — ${text.length} caractere]`,
+          replyText: pausedMsg,
+          reason: 'Bau este pe Pauză — zero apeluri AI declanșate.',
+        });
+        return;
+      }
+
       const t0 = Date.now();
       await this.sendTextMessage(chatId, 'Am luat, lucrez.');
       const res = await this.hooks.onBauInstruction({
@@ -1367,12 +1387,21 @@ class TelegramManager {
 
     // Normal chat message from owner: single AI call, short & warm Romanian Alexia style
     const aiRes = await this.hooks.onChatReply({ text, senderName, chatId, isOwner });
-    await this.sendTextMessage(chatId, aiRes.text);
+    if (aiRes.video) {
+      const sentVid = await this.sendVideoMessage(chatId, aiRes.video.buffer, aiRes.video.caption || aiRes.text);
+      if (!sentVid) {
+        await this.sendTextMessage(chatId, `${aiRes.text}\n(ℹ️ Nu am putut încărca fișierul video pe Telegram.)`);
+      }
+    } else if (aiRes.photo) {
+      const sentPhoto = await this.sendPhotoMessage(chatId, aiRes.photo.buffer, aiRes.photo.caption || aiRes.text);
+      if (!sentPhoto) {
+        await this.sendTextMessage(chatId, `${aiRes.text}\n(ℹ️ Nu am putut încărca poza pe Telegram.)`);
+      }
+    } else {
+      await this.sendTextMessage(chatId, aiRes.text);
+    }
     if (aiRes.voiceNote) {
       await this.sendVoiceMessage(chatId, aiRes.voiceNote.buffer);
-    }
-    if (aiRes.photo) {
-      await this.sendPhotoMessage(chatId, aiRes.photo.buffer, aiRes.photo.caption);
     }
     this.addLog({
       timestamp: new Date().toISOString(),
@@ -1463,6 +1492,27 @@ class TelegramManager {
         method: 'POST',
         body: form,
         signal: AbortSignal.timeout(15_000),
+      });
+      const json: any = await res.json().catch(() => null);
+      return Boolean(res.ok && json?.ok);
+    } catch {
+      return false;
+    }
+  }
+
+  public async sendVideoMessage(chatId: string, videoBuffer: Buffer, caption?: string): Promise<boolean> {
+    const token = this.getToken();
+    if (!token || !this.enabledByAdmin) return false;
+    try {
+      const form = new FormData();
+      form.append('chat_id', chatId);
+      form.append('video', new Blob([new Uint8Array(videoBuffer)], { type: 'video/mp4' }), 'alexia_video_compus.mp4');
+      form.append('supports_streaming', 'true');
+      if (caption) form.append('caption', caption.slice(0, 900));
+      const res = await fetch(`https://api.telegram.org/bot${token}/sendVideo`, {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(30_000),
       });
       const json: any = await res.json().catch(() => null);
       return Boolean(res.ok && json?.ok);

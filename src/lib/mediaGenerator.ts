@@ -22,6 +22,7 @@ export interface GeneratedVideoResult {
   width: number;
   height: number;
   engine: string;
+  composed: true;
 }
 
 function execBinary(bin: string, args: string[], timeoutMs: number = 45000): Promise<{ stdout: string; stderr: string }> {
@@ -78,6 +79,7 @@ async function generateRawSpeechFile(
   _aiClient: GoogleGenAI | null
 ): Promise<{ filePath: string; engine: string }> {
   const mp3Path = path.join(tempDir, 'speech.mp3');
+  const ttsErrors: string[] = [];
 
   // 1. Real configured AI TTS (OpenAI tts-1 when OPENAI_API_KEY is configured)
   if (process.env.OPENAI_API_KEY) {
@@ -102,9 +104,12 @@ async function generateRawSpeechFile(
           fs.writeFileSync(mp3Path, buf);
           return { filePath: mp3Path, engine: 'OpenAI TTS-1' };
         }
+        ttsErrors.push('OpenAI TTS răspuns gol');
+      } else {
+        ttsErrors.push(`OpenAI TTS HTTP ${res.status}`);
       }
-    } catch {
-      // fall through to Google TTS check
+    } catch (err: any) {
+      ttsErrors.push(`OpenAI TTS ${err?.message || 'timeout'}`);
     }
   }
 
@@ -121,14 +126,16 @@ async function generateRawSpeechFile(
       signal: AbortSignal.timeout(12000),
     });
     if (!res.ok) {
-      throw new Error(`TTS HTTP ${res.status}`);
+      const prefix = ttsErrors.length > 0 ? `${ttsErrors.join(', ')}, ` : '';
+      throw new Error(`${prefix}Google TTS HTTP ${res.status}`);
     }
     const buf = Buffer.from(await res.arrayBuffer());
     if (buf.length > 0) mp3Parts.push(buf);
   }
 
   if (mp3Parts.length === 0) {
-    throw new Error('Niciun motor TTS disponibil nu a returnat audio real.');
+    const prefix = ttsErrors.length > 0 ? `${ttsErrors.join(', ')}, ` : '';
+    throw new Error(`${prefix}niciun motor TTS nu a returnat audio real`);
   }
 
   if (mp3Parts.length === 1) {
@@ -243,8 +250,8 @@ function extractVideoTopic(promptText: string): string {
 }
 
 /**
- * Generates a real H.264 + AAC MP4 Video clip with spoken Romanian voiceover and real visual frames.
- * Fails honestly if neither real TTS nor real visuals could be produced (never fabricates fake silent/AI video).
+ * Generates an honest H.264 + AAC MP4 "video compus" from real generated photos + TTS voiceover.
+ * Fails honestly with the exact component(s) and HTTP/error code(s) that failed.
  */
 export async function generateWhatsAppVideoClip(options: {
   promptText: string;
@@ -253,6 +260,8 @@ export async function generateWhatsAppVideoClip(options: {
   fetchImages: (query: string) => Promise<string[]>;
   fetchImageBuffer: (url: string, allowFallback?: boolean) => Promise<Buffer>;
   generateAiFrameBuffers?: (scenePrompts: string[]) => Promise<Array<{ buffer: Buffer; engine: string }>>;
+  speechGeneratorFn?: (cleanText: string, tempDir: string) => Promise<{ filePath: string; engine: string }>;
+  onImageError?: (err: string) => void;
   scenePrompts?: string[];
   allowFallbackVisuals?: boolean;
 }): Promise<GeneratedVideoResult> {
@@ -263,6 +272,8 @@ export async function generateWhatsAppVideoClip(options: {
     fetchImages,
     fetchImageBuffer,
     generateAiFrameBuffers,
+    speechGeneratorFn,
+    onImageError,
     scenePrompts,
     allowFallbackVisuals = false,
   } = options;
@@ -278,14 +289,37 @@ export async function generateWhatsAppVideoClip(options: {
 
     const effectiveScenes = Array.isArray(scenePrompts) && scenePrompts.length > 0 ? scenePrompts : [searchTopic, topic];
 
-    // Run real Speech TTS + AI Image Generation + Web Image discovery in parallel
-    const [speechResult, aiFrames, fetchedUrls] = await Promise.all([
-      generateRawSpeechFile(cleanSpeech, tempDir, aiClient),
-      generateAiFrameBuffers ? generateAiFrameBuffers(effectiveScenes.slice(0, 3)).catch(() => []) : Promise.resolve([]),
-      fetchImages(searchTopic).catch(() => [] as string[]),
+    let capturedImageError = '';
+    const recordImgErr = (msg: string) => {
+      if (msg && !capturedImageError) capturedImageError = msg;
+      onImageError?.(msg);
+    };
+
+    // Run real Speech TTS + AI Image Generation + Web Image discovery in parallel and collect ALL exact errors
+    const [speechSettled, aiFramesSettled, fetchedUrlsSettled] = await Promise.allSettled([
+      speechGeneratorFn
+        ? speechGeneratorFn(cleanSpeech, tempDir)
+        : generateRawSpeechFile(cleanSpeech, tempDir, aiClient),
+      generateAiFrameBuffers ? generateAiFrameBuffers(effectiveScenes.slice(0, 3)) : Promise.resolve([]),
+      fetchImages(searchTopic),
     ]);
 
-    const audioDuration = Math.max(4, Math.min(45, await probeDurationSeconds(speechResult.filePath, 5)));
+    const speechResult = speechSettled.status === 'fulfilled' ? speechSettled.value : null;
+    const speechError =
+      speechSettled.status === 'rejected'
+        ? String(speechSettled.reason?.message || speechSettled.reason || 'TTS eșuat')
+        : '';
+
+    const aiFrames = aiFramesSettled.status === 'fulfilled' ? aiFramesSettled.value : [];
+    if (aiFramesSettled.status === 'rejected') {
+      recordImgErr(String(aiFramesSettled.reason?.message || aiFramesSettled.reason || 'generare imagini eșuată'));
+    }
+
+    const fetchedUrls = fetchedUrlsSettled.status === 'fulfilled' ? fetchedUrlsSettled.value : [];
+    if (fetchedUrlsSettled.status === 'rejected' && !capturedImageError) {
+      recordImgErr(String(fetchedUrlsSettled.reason?.message || fetchedUrlsSettled.reason || 'imagini web eșuate'));
+    }
+
     const framePaths: string[] = [];
     let visualEngine = '';
 
@@ -303,7 +337,9 @@ export async function generateWhatsAppVideoClip(options: {
         fs.writeFileSync(framePath, frameBuf);
         framePaths.push(framePath);
         if (!visualEngine) visualEngine = item.engine;
-      } catch {}
+      } catch (imgErr: any) {
+        recordImgErr(`decodare imagine eșuată (${imgErr?.message || 'format invalid'})`);
+      }
     }
 
     // 2. Supplement with real verified web frames if needed
@@ -322,14 +358,13 @@ export async function generateWhatsAppVideoClip(options: {
         fs.writeFileSync(framePath, frameBuf);
         framePaths.push(framePath);
         if (!visualEngine) visualEngine = 'Web Visuals';
-      } catch {}
+      } catch (webErr: any) {
+        if (!capturedImageError) recordImgErr(`imagine web eșuată (${webErr?.message || 'HTTP error'})`);
+      }
     }
 
-    // 3. Only use local fallback frames if explicitly opted-in; otherwise fail honestly
-    if (framePaths.length === 0) {
-      if (!allowFallbackVisuals) {
-        throw new Error('Niciun AI de generare imagini sau sursă vizuală reală nu a răspuns pentru a compune clipul video.');
-      }
+    // 3. Only use local fallback frames if explicitly opted-in; otherwise fail honestly with exact codes
+    if (framePaths.length === 0 && allowFallbackVisuals) {
       for (let i = 0; i < 3; i++) {
         const themeForFrame = scenePrompts?.[i] || topic;
         const createdBuf = await createCustomFallbackImageJpeg({
@@ -345,6 +380,19 @@ export async function generateWhatsAppVideoClip(options: {
       }
       visualEngine = 'Card Vizual Local';
     }
+
+    const failures: string[] = [];
+    if (!speechResult) {
+      failures.push(`voce TTS eșuată (${speechError || 'eroare necunoscută'})`);
+    }
+    if (framePaths.length === 0) {
+      failures.push(`imagini eșuate (${capturedImageError || 'niciun motor nu a returnat imagini valide'})`);
+    }
+    if (failures.length > 0 || !speechResult) {
+      throw new Error(`Video compus negenerat: ${failures.join('; ')}`);
+    }
+
+    const audioDuration = Math.max(4, Math.min(45, await probeDurationSeconds(speechResult.filePath, 5)));
 
     // Build 320x320 JPEG thumbnail for WhatsApp preview
     const thumbBuf = await sharp(framePaths[0]).resize(320, 320, { fit: 'cover' }).jpeg({ quality: 75 }).toBuffer();
@@ -447,7 +495,8 @@ export async function generateWhatsAppVideoClip(options: {
       seconds: finalSeconds,
       width: 720,
       height: 720,
-      engine: `FFmpeg H.264/AAC + ${speechResult.engine}${visualEngine ? ` + ${visualEngine}` : ''}`,
+      engine: `video compus (FFmpeg H.264/AAC + ${speechResult.engine}${visualEngine ? ` + ${visualEngine}` : ''})`,
+      composed: true,
     };
   } finally {
     try {
