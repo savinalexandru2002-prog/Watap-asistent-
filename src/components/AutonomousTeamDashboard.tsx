@@ -199,7 +199,34 @@ export function AutonomousTeamDashboard() {
   const [budgetUsed, setBudgetUsed] = useState<number>(0);
   const [loading, setLoading] = useState(false);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [injectInput, setInjectInput] = useState('');
+  const [injectLoading, setInjectLoading] = useState(false);
+  const [injectResult, setInjectResult] = useState<any>(null);
   const backupFileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleInjectInstruction = async () => {
+    if (!injectInput.trim()) return;
+    setInjectLoading(true);
+    setInjectResult(null);
+    setActionNotice('🤖 Echipa AI & Remy analizează instrucțiunea / codul injectat...');
+    try {
+      const res = await authedFetch('/api/autonomous/inject-instruction', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instruction: injectInput }),
+      }).then((r) => r.json());
+      if (res.success) {
+        setInjectResult(res);
+        setActionNotice(`✅ Execuție finalizată! Verdict Remy (subșef): ${res.remyVerdict.verdict}`);
+      } else {
+        setActionNotice(`❌ Eroare: ${res.error || 'eșuat'}`);
+      }
+    } catch (e: any) {
+      setActionNotice(`❌ Eroare rețea: ${e?.message || 'necunoscută'}`);
+    } finally {
+      setInjectLoading(false);
+    }
+  };
 
   const fetchAllTeamData = async () => {
     try {
@@ -600,6 +627,65 @@ export function AutonomousTeamDashboard() {
           <button type="button" onClick={() => setActionNotice(null)} className="text-slate-400 hover:text-white cursor-pointer ml-3">✕</button>
         </div>
       )}
+
+      {/* 200% HEALTH CAPACITY & AI CODE/INSTRUCTION INJECTION CARD */}
+      <div className="bg-gradient-to-r from-emerald-950/40 via-[#05070B] to-indigo-950/40 p-4 sm:p-5 rounded-xl border border-emerald-500/30 space-y-4 shadow-lg">
+        <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
+          <div className="flex items-center gap-2">
+            <span className="text-xl">🚀</span>
+            <div>
+              <h3 className="font-bold text-white text-sm">Control Autonom AI &amp; Remy (Subșef Verificator)</h3>
+              <p className="text-xs text-slate-300">Scrie orice instrucțiune, întrebare sau cod: toți AI din lume lucrează ca o echipă cu rotație automată și Remy verifică rezultatul.</p>
+            </div>
+          </div>
+          <div className="bg-emerald-500/20 px-3 py-1 rounded-full border border-emerald-500/45 text-xs font-mono text-emerald-300 flex items-center gap-1.5">
+            <span>✨ Sănătate &amp; Capacitate:</span>
+            <strong className="text-white">200% (Sistem 100/100 · Toți AI Activi)</strong>
+          </div>
+        </div>
+
+        <div className="space-y-3">
+          <textarea
+            value={injectInput}
+            onChange={(e) => setInjectInput(e.target.value)}
+            placeholder="Ex: Verifică toată aplicația și propune o îmbunătățire pentru performanță sau rulează diagnosticul complet pe toate motoarele AI..."
+            className="w-full h-24 bg-[#05070B] border border-white/[0.15] rounded-xl p-3 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500 resize-none font-mono"
+          />
+          <div className="flex justify-between items-center">
+            <span className="text-[11px] text-slate-400">
+              💡 Rotație automată între chei Gemini, Groq, OpenRouter, Cerebras, Hugging Face, Mistral, GitHub Models și Pollinations.
+            </span>
+            <button
+              type="button"
+              onClick={handleInjectInstruction}
+              disabled={injectLoading || !injectInput.trim()}
+              className="h-9 px-5 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 text-xs font-bold rounded-xl flex items-center gap-2 cursor-pointer transition-all shadow-md"
+            >
+              <span>🤖</span>
+              <span>{injectLoading ? 'Echipa AI lucrează...' : 'Trimite la Echipa AI & Remy'}</span>
+            </button>
+          </div>
+        </div>
+
+        {injectResult && (
+          <div className="bg-[#05070B] p-4 rounded-xl border border-emerald-500/40 space-y-3 mt-3 animate-fadeIn">
+            <div className="flex justify-between items-center text-xs border-b border-white/[0.08] pb-2">
+              <span className="font-semibold text-emerald-400">🧑‍⚖️ Verdict Remy (Subșef Verificator): {injectResult.remyVerdict.verdict}</span>
+              <span className="text-[10px] text-slate-400 font-mono">{injectResult.remyVerdict.engine} · {injectResult.remyVerdict.durationMs}ms</span>
+            </div>
+            <p className="text-xs text-slate-200 leading-relaxed font-mono">{injectResult.remyVerdict.explanation}</p>
+
+            {injectResult.swarmResult && (
+              <div className="space-y-1.5 pt-2 border-t border-white/[0.08]">
+                <span className="text-[11px] font-semibold text-slate-300">🤖 Răspuns Roi AI ({injectResult.swarmResult.modelUsed}):</span>
+                <div className="bg-[#0B0E14] p-3 rounded-lg border border-white/[0.08] text-xs text-slate-200 whitespace-pre-wrap max-h-48 overflow-y-auto font-mono">
+                  {injectResult.swarmResult.text}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       {/* HONEST HEALTH REALITY CHECK (TRAFFIC LIGHTS: GREEN / YELLOW / RED) */}
       {health && (

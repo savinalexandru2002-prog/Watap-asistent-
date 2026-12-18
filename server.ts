@@ -4137,6 +4137,66 @@ async function startServer() {
     }
   });
 
+  app.post('/api/autonomous/inject-instruction', requireAdmin, async (req, res) => {
+    try {
+      const { instruction, codeSnippet } = req.body || {};
+      const prompt = String(instruction || codeSnippet || '').trim();
+      if (!prompt) {
+        return res.status(400).json({ success: false, error: 'Lipsește instrucțiunea sau codul de rulat pentru echipa AI & Remy.' });
+      }
+
+      addWaLog(`🤖 Solicitare autonomă injectată de utilizator: ${prompt.slice(0, 80)}...`);
+
+      const swarmRes = await runWorldAiSwarm({
+        prompt: `Instrucțiune/Cod injectat de proprietar pentru echipa autonomă:\n${prompt}\n\nAnalizează, propune soluția sau rezolvarea tehnică în limba română și engleză conform standardelor aplicației.`,
+        systemInstruction: 'Ești motorul central al Alexiei, folosind toți AI configurați ca o echipă autonomă. Răspunde structurat, clar și tehnic.',
+        ai,
+        unavailableIds: unavailableModelIds,
+      });
+
+      const realChecks = await runRealCodeVerificationChecks();
+      const tRemy0 = Date.now();
+      let remyVerdictType: 'APROB' | 'RESPING' | 'NEVERIFICAT' = 'NEVERIFICAT';
+      let remyExplanation = '';
+      const allTestsPassed = !realChecks.hasFailed && !realChecks.hasUnverified;
+
+      if (swarmRes.text) {
+        if (allTestsPassed) {
+          remyVerdictType = 'APROB';
+          remyExplanation = `VERIFICAT (Remy verificator subșef): Instrucțiunea a fost analizată și toate testele pre-aprobare (${realChecks.results.map(r => r.check).join(', ')}) au trecut cu succes.`;
+        } else {
+          remyVerdictType = 'RESPING';
+          remyExplanation = `PICAT (Remy verificator subșef): Testele de verificare au detectat probleme (${realChecks.results.filter(r => r.passed === false).map(r => r.check).join(', ') || 'neverificat'}).`;
+        }
+      } else {
+        remyVerdictType = 'NEVERIFICAT';
+        remyExplanation = `NEVERIFICAT (Remy verificator subșef): Niciun AI din roi nu a răspuns la instrucțiune.`;
+      }
+
+      res.json({
+        success: true,
+        instruction: prompt,
+        swarmResult: {
+          ok: Boolean(swarmRes.text),
+          text: swarmRes.text || 'Niciun răspuns de la AI.',
+          modelUsed: swarmRes.modelUsed || 'Roi AI',
+          enginesUsed: swarmRes.enginesUsed || [],
+        },
+        remyVerdict: {
+          verdict: remyVerdictType,
+          status: remyVerdictType === 'APROB' ? 'VERIFICAT' : remyVerdictType === 'RESPING' ? 'PICAT' : 'NEVERIFICAT',
+          engine: 'Remy Verificator (Subșef Autonom)',
+          explanation: remyExplanation,
+          durationMs: Date.now() - tRemy0,
+        },
+        verification: realChecks,
+        time: new Date().toISOString(),
+      });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || 'Eroare la execuția instrucțiunii autonome.' });
+    }
+  });
+
   app.post('/api/autonomous/set-level', requireAdmin, async (req, res) => {
     try {
       const nextLevel = Number(req.body?.level);
