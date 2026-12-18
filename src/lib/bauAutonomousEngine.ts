@@ -1,9 +1,11 @@
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import {
   addClassroomDiscussion,
+  calculateHonestInjectionChecks,
   containsUnmaskedSecretOrPhone,
   getClassroomDiscussions,
   sanitizeTextForClassroom,
@@ -44,6 +46,14 @@ export interface BauAutonomousState {
   lastCycleSummary: string | null;
   lastMediaCheck: BauMediaTestReport | null;
   lastCommitCheck: BauCommitCheckReport | null;
+  loopActive: boolean;
+  isRunningCycle: boolean;
+  consecutiveFailures: number;
+  currentBackoffMs: number;
+  nextRunAt: string | null;
+  lastBudgetPausedAiAt: string | null;
+  cycleCount: number;
+  deferredDailyCycleDate: string | null;
 }
 
 export interface BauSafetyValidationInput {
@@ -52,14 +62,41 @@ export interface BauSafetyValidationInput {
   description?: string;
   codeContent?: string;
   externalUrl?: string;
+  /** Bare booleans in the same request are IGNORED — must use two-step staged confirmationId. */
   explicitOwnerApproval?: boolean;
+  stagedConfirmationId?: string;
+  consumeStagedConfirmation?: boolean;
   workspaceRoot?: string;
 }
+
+export type BauBlockedCategory =
+  | 'secrets_or_env'
+  | 'whatsapp_session'
+  | 'deletion'
+  | 'database_destructive'
+  | 'unknown_external_code'
+  | 'unsafe_path';
 
 export interface BauSafetyValidationResult {
   allowed: boolean;
   reason?: string;
-  blockedCategory?: 'secrets_or_env' | 'whatsapp_session' | 'deletion' | 'database_destructive' | 'unknown_external_code' | 'unsafe_path';
+  blockedCategory?: BauBlockedCategory;
+  requiresSeparateConfirmation?: boolean;
+  summaryForConfirmation?: string;
+}
+
+export interface StagedProtectedConfirmationRecord {
+  id: string;
+  actionType: BauSafetyValidationInput['actionType'];
+  blockedCategory: BauBlockedCategory;
+  fingerprint: string;
+  summary: string;
+  targetPaths: string[];
+  requestedBy: string;
+  confirmedByOwner: boolean;
+  createdAt: string;
+  confirmedAt: string | null;
+  expiresAtMs: number;
 }
 
 const DEFAULT_BAU_STATE: BauAutonomousState = {
@@ -75,22 +112,268 @@ const DEFAULT_BAU_STATE: BauAutonomousState = {
   lastCycleSummary: null,
   lastMediaCheck: null,
   lastCommitCheck: null,
+  loopActive: false,
+  isRunningCycle: false,
+  consecutiveFailures: 0,
+  currentBackoffMs: 0,
+  nextRunAt: null,
+  lastBudgetPausedAiAt: null,
+  cycleCount: 0,
+  deferredDailyCycleDate: null,
 };
+
+export const BAU_DEFAULT_REST_INTERVAL_MS = 60_000;
+export const BAU_MAX_BACKOFF_MS = 15 * 60_000; // 15 minute maxim
+const STAGED_CONFIRMATION_TTL_MS = 5 * 60_000;
 
 let bauState: BauAutonomousState = { ...DEFAULT_BAU_STATE };
 let isBauCycleRunning = false;
+let bauLoopTimer: ReturnType<typeof setTimeout> | null = null;
+let bauLoopGeneration = 0;
+let bauLoopConfig: { restIntervalMs: number; maxBackoffMs: number } = {
+  restIntervalMs: BAU_DEFAULT_REST_INTERVAL_MS,
+  maxBackoffMs: BAU_MAX_BACKOFF_MS,
+};
+
+const stagedProtectedConfirmations = new Map<string, StagedProtectedConfirmationRecord>();
+
+function computeProtectedActionFingerprint(input: {
+  actionType: BauSafetyValidationInput['actionType'];
+  targetPaths?: string[];
+  description?: string;
+  codeContent?: string;
+  externalUrl?: string;
+}): string {
+  const payload = JSON.stringify({
+    actionType: input.actionType,
+    targetPaths: (input.targetPaths || []).map((p) => String(p).trim()).sort(),
+    description: String(input.description || '').trim(),
+    codeContent: String(input.codeContent || ''),
+    externalUrl: String(input.externalUrl || '').trim(),
+  });
+  return crypto.createHash('sha256').update(payload).digest('hex');
+}
+
+function detectForbiddenZone(input: BauSafetyValidationInput): {
+  blockedCategory?: BauBlockedCategory;
+  reason?: string;
+} {
+  const wsRoot = input.workspaceRoot || process.cwd();
+  const paths = (input.targetPaths || []).filter(Boolean).map((p) => String(p).trim());
+  const textBlob = [input.description || '', input.codeContent || '', input.externalUrl || '', ...paths].join('\n');
+
+  for (const p of paths) {
+    const lower = p.toLowerCase().replace(/\\/g, '/');
+    if (
+      lower === '.env' ||
+      lower.startsWith('.env.') ||
+      lower.includes('/.env') ||
+      lower.includes('secret') ||
+      lower.includes('credentials') ||
+      lower.includes('token')
+    ) {
+      return {
+        blockedCategory: 'secrets_or_env',
+        reason: `Zonă interzisă fără confirmare separată: fișier protejat (.env / secrete / tokenuri: ${p}).`,
+      };
+    }
+    if (lower.includes('baileys_auth') || lower.includes('creds.json')) {
+      return {
+        blockedCategory: 'whatsapp_session',
+        reason: `Zonă interzisă fără confirmare separată: sesiunea WhatsApp (${p}).`,
+      };
+    }
+    const confined = isConfinedSafeWorkspaceFile(wsRoot, p);
+    if (!confined.ok) {
+      return {
+        blockedCategory: 'unsafe_path',
+        reason: confined.reason || `Cale respinsă de protecția workspace: ${p}`,
+      };
+    }
+  }
+
+  if (
+    /(\.env(\.[a-z0-9_-]+)?\b|process\.env\.[A-Z0-9_]+\s*=|GEMINI_API_KEY|TELEGRAM_BOT_TOKEN|GITHUB_TOKEN)/i.test(textBlob) &&
+    (input.actionType === 'apply_patch' || input.actionType === 'propose_feature' || input.actionType === 'custom')
+  ) {
+    return {
+      blockedCategory: 'secrets_or_env',
+      reason: 'Acțiunea vizează variabile .env, chei sau tokenuri — interzis fără confirmare separată.',
+    };
+  }
+
+  if (/baileys_auth|creds\.json/i.test(textBlob) && (input.actionType === 'apply_patch' || input.actionType === 'custom')) {
+    return {
+      blockedCategory: 'whatsapp_session',
+      reason: 'Modificarea/ștergerea sesiunii WhatsApp este interzisă fără confirmare separată.',
+    };
+  }
+
+  if (/\b(rm\s+-rf|unlinkSync|fs\.rmSync|fs\.unlink|unlink\(|rimraf|șterge fișier|sterge fisier|delete file)\b/i.test(textBlob)) {
+    return {
+      blockedCategory: 'deletion',
+      reason: 'Ștergerile de fișiere sunt interzise autonom fără confirmare separată.',
+    };
+  }
+
+  if (/\b(DROP\s+TABLE|DROP\s+DATABASE|TRUNCATE\s+TABLE|DELETE\s+FROM|ALTER\s+TABLE\s+.*\s+DROP)\b/i.test(textBlob)) {
+    return {
+      blockedCategory: 'database_destructive',
+      reason: 'Operațiile distructive pe baza de date sunt interzise fără confirmare separată.',
+    };
+  }
+
+  if (
+    input.externalUrl &&
+    !/^https:\/\/api\.github\.com\/repos\/savinalexandru2002-prog\/Watap-asistent-/i.test(input.externalUrl.trim())
+  ) {
+    return {
+      blockedCategory: 'unknown_external_code',
+      reason: 'Codul sau linkul extern necunoscut necesită confirmare explicită separată.',
+    };
+  }
+
+  if (
+    /\b(curl\s+.*\|\s*(sh|bash)|wget\s+http|npx\s+--yes\s+http|import\s*\(\s*['"]https?:)/i.test(textBlob) ||
+    (/https?:\/\/(github\.com|raw\.githubusercontent\.com|gist\.github\.com)/i.test(textBlob) && input.actionType !== 'check_commits')
+  ) {
+    return {
+      blockedCategory: 'unknown_external_code',
+      reason: 'Codul necunoscut de pe GitHub/internet este blocat fără confirmare explicită separată.',
+    };
+  }
+
+  return {};
+}
+
+export function stageProtectedZoneConfirmation(params: {
+  actionType: BauSafetyValidationInput['actionType'];
+  targetPaths?: string[];
+  description?: string;
+  codeContent?: string;
+  externalUrl?: string;
+  requestedBy: string;
+  workspaceRoot?: string;
+}): {
+  required: boolean;
+  record?: StagedProtectedConfirmationRecord;
+  reason?: string;
+} {
+  const violation = detectForbiddenZone({
+    actionType: params.actionType,
+    targetPaths: params.targetPaths,
+    description: params.description,
+    codeContent: params.codeContent,
+    externalUrl: params.externalUrl,
+    workspaceRoot: params.workspaceRoot,
+  });
+  if (!violation.blockedCategory) {
+    return { required: false };
+  }
+
+  const now = Date.now();
+  for (const [k, rec] of stagedProtectedConfirmations.entries()) {
+    if (rec.expiresAtMs <= now) stagedProtectedConfirmations.delete(k);
+  }
+
+  const id = `confirm-${now.toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+  const cleanPaths = (params.targetPaths || []).filter(Boolean).map((p) => sanitizeTextForClassroom(String(p)));
+  const summary = sanitizeTextForClassroom(
+    `Confirmare separată [${violation.blockedCategory}] pentru ${params.actionType}: căi=${cleanPaths.join(', ') || 'nenominalizate'} | descriere="${String(params.description || '').slice(0, 120)}"`
+  );
+
+  const record: StagedProtectedConfirmationRecord = {
+    id,
+    actionType: params.actionType,
+    blockedCategory: violation.blockedCategory,
+    fingerprint: computeProtectedActionFingerprint(params),
+    summary,
+    targetPaths: cleanPaths,
+    requestedBy: sanitizeTextForClassroom(params.requestedBy || 'Proprietar'),
+    confirmedByOwner: false,
+    createdAt: new Date(now).toISOString(),
+    confirmedAt: null,
+    expiresAtMs: now + STAGED_CONFIRMATION_TTL_MS,
+  };
+  stagedProtectedConfirmations.set(id, record);
+  return { required: true, record, reason: violation.reason };
+}
+
+export function confirmStagedProtectedZoneAction(params: {
+  confirmationId: string;
+  expectedSummary?: string;
+}): { ok: boolean; record?: StagedProtectedConfirmationRecord; error?: string } {
+  const rec = stagedProtectedConfirmations.get(String(params.confirmationId || '').trim());
+  if (!rec) {
+    return { ok: false, error: 'Confirmarea separată nu există sau a fost deja consumată.' };
+  }
+  if (rec.expiresAtMs <= Date.now()) {
+    stagedProtectedConfirmations.delete(rec.id);
+    return { ok: false, error: 'Confirmarea separată a expirat. Solicită un rezumat nou.' };
+  }
+  if (params.expectedSummary !== undefined && String(params.expectedSummary).trim() !== rec.summary) {
+    return { ok: false, error: 'Rezumatul confirmat nu corespunde cu acțiunea pregătită.' };
+  }
+  rec.confirmedByOwner = true;
+  rec.confirmedAt = new Date().toISOString();
+  return { ok: true, record: { ...rec } };
+}
+
+export function getStagedProtectedConfirmation(id: string): StagedProtectedConfirmationRecord | null {
+  const rec = stagedProtectedConfirmations.get(id);
+  if (!rec || rec.expiresAtMs <= Date.now()) return null;
+  return { ...rec };
+}
+
+export function clearStagedProtectedConfirmationsForTest(): void {
+  stagedProtectedConfirmations.clear();
+}
 
 export function getBauStatusSnapshot(): BauAutonomousState {
   return {
     ...bauState,
+    isRunningCycle: isBauCycleRunning,
     lastMediaCheck: bauState.lastMediaCheck ? { ...bauState.lastMediaCheck } : null,
     lastCommitCheck: bauState.lastCommitCheck ? { ...bauState.lastCommitCheck } : null,
   };
 }
 
 export function resetBauStateForTest(): void {
+  bauLoopGeneration += 1;
+  if (bauLoopTimer) {
+    clearTimeout(bauLoopTimer);
+    bauLoopTimer = null;
+  }
   bauState = { ...DEFAULT_BAU_STATE };
   isBauCycleRunning = false;
+  bauLoopConfig = {
+    restIntervalMs: BAU_DEFAULT_REST_INTERVAL_MS,
+    maxBackoffMs: BAU_MAX_BACKOFF_MS,
+  };
+  stagedProtectedConfirmations.clear();
+}
+
+export function stopBauContinuousLoopTimer(): void {
+  bauLoopGeneration += 1;
+  if (bauLoopTimer) {
+    clearTimeout(bauLoopTimer);
+    bauLoopTimer = null;
+  }
+  bauState.loopActive = false;
+  bauState.nextRunAt = null;
+  bauState.currentBackoffMs = 0;
+}
+
+export function getDeferredDailyCycleDate(): string | null {
+  return bauState.deferredDailyCycleDate;
+}
+
+export async function setDeferredDailyCycleDate(dateKey: string | null, persistFn?: PersistBauFn): Promise<void> {
+  bauState = {
+    ...bauState,
+    deferredDailyCycleDate: dateKey,
+  };
+  await persistBauState(persistFn);
 }
 
 export function loadBauStateFromPayload(payload: any): BauAutonomousState {
@@ -128,6 +411,14 @@ export function loadBauStateFromPayload(payload: any): BauAutonomousState {
     lastCycleSummary: payload.lastCycleSummary ? sanitizeTextForClassroom(String(payload.lastCycleSummary)) : null,
     lastMediaCheck: payload.lastMediaCheck && typeof payload.lastMediaCheck === 'object' ? payload.lastMediaCheck : null,
     lastCommitCheck: payload.lastCommitCheck && typeof payload.lastCommitCheck === 'object' ? payload.lastCommitCheck : null,
+    loopActive: Boolean(enabled && payload.loopActive),
+    isRunningCycle: false,
+    consecutiveFailures: Number(payload.consecutiveFailures || 0) || 0,
+    currentBackoffMs: Number(payload.currentBackoffMs || 0) || 0,
+    nextRunAt: payload.nextRunAt ? String(payload.nextRunAt) : null,
+    lastBudgetPausedAiAt: payload.lastBudgetPausedAiAt ? String(payload.lastBudgetPausedAiAt) : null,
+    cycleCount: Number(payload.cycleCount || 0) || 0,
+    deferredDailyCycleDate: payload.deferredDailyCycleDate ? String(payload.deferredDailyCycleDate) : null,
   };
   return getBauStatusSnapshot();
 }
@@ -154,22 +445,28 @@ export async function startBauAutonomy(actor: string, persistFn?: PersistBauFn):
     statusLabel: bauState.lastTestedAt && bauState.status !== 'down' ? 'Activ (Pornit)' : 'Pornit (În verificare)',
     lastActionAt: nowIso,
     lastUpdatedBy: sanitizeTextForClassroom(actor || 'Proprietar'),
-    lastResult: 'Autonomia Bau a fost pornită.',
+    lastResult: 'Autonomia Bau a fost pornită (mod continuu activ).',
+    consecutiveFailures: 0,
+    currentBackoffMs: 0,
   };
   const dbOk = await persistBauState(persistFn);
   return { state: getBauStatusSnapshot(), dbOk };
 }
 
 export async function pauseBauAutonomy(actor: string, persistFn?: PersistBauFn): Promise<{ state: BauAutonomousState; dbOk: boolean }> {
+  stopBauContinuousLoopTimer();
   const nowIso = new Date().toISOString();
   bauState = {
     ...bauState,
     enabled: false,
+    loopActive: false,
+    nextRunAt: null,
+    currentBackoffMs: 0,
     status: 'paused',
     statusLabel: 'Pauză (Oprit)',
     lastActionAt: nowIso,
     lastUpdatedBy: sanitizeTextForClassroom(actor || 'Proprietar'),
-    lastResult: 'Autonomia Bau este pe Pauză. Răspunsurile WhatsApp și Telegram continuă normal.',
+    lastResult: 'Autonomia Bau este pe Pauză. Răspunsurile WhatsApp, Telegram și alertele continuă normal.',
   };
   const dbOk = await persistBauState(persistFn);
   return { state: getBauStatusSnapshot(), dbOk };
@@ -178,113 +475,34 @@ export async function pauseBauAutonomy(actor: string, persistFn?: PersistBauFn):
 /**
  * Deterministic safety guard for Bau autonomous tasks and code proposals.
  * Blocks secrets, .env, baileys_auth, deletions, destructive DB actions,
- * and unknown external code unless explicitly approved separately.
+ * and unknown external code. A bare `explicitOwnerApproval: true` in the same
+ * request body CANNOT bypass forbidden zones; requires a distinct staged & confirmed flow.
  */
 export function validateBauActionSafety(input: BauSafetyValidationInput): BauSafetyValidationResult {
-  const wsRoot = input.workspaceRoot || process.cwd();
-  const explicit = Boolean(input.explicitOwnerApproval);
-  const paths = (input.targetPaths || []).filter(Boolean).map((p) => String(p).trim());
-  const textBlob = [input.description || '', input.codeContent || '', input.externalUrl || '', ...paths].join('\n');
+  const violation = detectForbiddenZone(input);
+  if (!violation.blockedCategory) {
+    return { allowed: true };
+  }
 
-  if (!explicit) {
-    // 1. Secrets / .env / tokens
-    for (const p of paths) {
-      const lower = p.toLowerCase().replace(/\\/g, '/');
-      if (
-        lower === '.env' ||
-        lower.startsWith('.env.') ||
-        lower.includes('/.env') ||
-        lower.includes('secret') ||
-        lower.includes('credentials') ||
-        lower.includes('token')
-      ) {
-        return {
-          allowed: false,
-          blockedCategory: 'secrets_or_env',
-          reason: `Zonă interzisă fără aprobare separată: fișier protejat (.env / secrete / tokenuri: ${p}).`,
-        };
+  // Only allow bypass if backed by a verified, non-expired, owner-confirmed staged confirmation ID matching the exact payload
+  const confId = String(input.stagedConfirmationId || '').trim();
+  if (confId) {
+    const rec = stagedProtectedConfirmations.get(confId);
+    const expectedFp = computeProtectedActionFingerprint(input);
+    if (rec && rec.confirmedByOwner && rec.expiresAtMs > Date.now() && rec.fingerprint === expectedFp) {
+      if (input.consumeStagedConfirmation !== false) {
+        stagedProtectedConfirmations.delete(confId);
       }
-      if (lower.includes('baileys_auth') || lower.includes('creds.json')) {
-        return {
-          allowed: false,
-          blockedCategory: 'whatsapp_session',
-          reason: `Zonă interzisă fără aprobare separată: sesiunea WhatsApp (${p}).`,
-        };
-      }
-      const confined = isConfinedSafeWorkspaceFile(wsRoot, p);
-      if (!confined.ok) {
-        return {
-          allowed: false,
-          blockedCategory: 'unsafe_path',
-          reason: confined.reason || `Cale respinsă de protecția workspace: ${p}`,
-        };
-      }
-    }
-
-    if (
-      /(\.env(\.[a-z0-9_-]+)?\b|process\.env\.[A-Z0-9_]+\s*=|GEMINI_API_KEY|TELEGRAM_BOT_TOKEN|GITHUB_TOKEN)/i.test(textBlob) &&
-      (input.actionType === 'apply_patch' || input.actionType === 'propose_feature' || input.actionType === 'custom')
-    ) {
-      return {
-        allowed: false,
-        blockedCategory: 'secrets_or_env',
-        reason: 'Acțiunea vizează variabile .env, chei sau tokenuri — interzis fără aprobare separată.',
-      };
-    }
-
-    if (/baileys_auth|creds\.json/i.test(textBlob) && (input.actionType === 'apply_patch' || input.actionType === 'custom')) {
-      return {
-        allowed: false,
-        blockedCategory: 'whatsapp_session',
-        reason: 'Modificarea/ștergerea sesiunii WhatsApp este interzisă fără aprobare separată.',
-      };
-    }
-
-    // 2. Deletions
-    if (
-      /\b(rm\s+-rf|unlinkSync|fs\.rmSync|fs\.unlink|unlink\(|rimraf|șterge fișier|sterge fisier|delete file)\b/i.test(textBlob)
-    ) {
-      return {
-        allowed: false,
-        blockedCategory: 'deletion',
-        reason: 'Ștergerile de fișiere sunt interzise autonom fără aprobare separată.',
-      };
-    }
-
-    // 3. Destructive DB operations
-    if (/\b(DROP\s+TABLE|DROP\s+DATABASE|TRUNCATE\s+TABLE|DELETE\s+FROM|ALTER\s+TABLE\s+.*\s+DROP)\b/i.test(textBlob)) {
-      return {
-        allowed: false,
-        blockedCategory: 'database_destructive',
-        reason: 'Operațiile distructive pe baza de date sunt interzise fără aprobare separată.',
-      };
-    }
-
-    // 4. Unknown external code / GitHub foreign URLs / curl|bash
-    if (
-      input.externalUrl &&
-      !/^https:\/\/api\.github\.com\/repos\/savinalexandru2002-prog\/Watap-asistent-/i.test(input.externalUrl.trim())
-    ) {
-      return {
-        allowed: false,
-        blockedCategory: 'unknown_external_code',
-        reason: 'Codul sau linkul extern necunoscut necesită aprobare explicită separată.',
-      };
-    }
-    if (
-      /\b(curl\s+.*\|\s*(sh|bash)|wget\s+http|npx\s+--yes\s+http|import\s*\(\s*['"]https?:)/i.test(textBlob) ||
-      (/https?:\/\/(github\.com|raw\.githubusercontent\.com|gist\.github\.com)/i.test(textBlob) &&
-        input.actionType !== 'check_commits')
-    ) {
-      return {
-        allowed: false,
-        blockedCategory: 'unknown_external_code',
-        reason: 'Codul necunoscut de pe GitHub/internet este blocat fără aprobare explicită.',
-      };
+      return { allowed: true };
     }
   }
 
-  return { allowed: true };
+  return {
+    allowed: false,
+    blockedCategory: violation.blockedCategory,
+    requiresSeparateConfirmation: true,
+    reason: violation.reason,
+  };
 }
 
 export interface BauSubsystemSnapshot {
@@ -292,6 +510,17 @@ export interface BauSubsystemSnapshot {
   telegram: { ok: boolean; status: string; configured: boolean };
   database: { ok: boolean; status: string; latencyMs: number | null };
   tunnel: { ok: boolean; status: string; autoStart: boolean; error?: string | null };
+}
+
+export interface BauCodeProposalCandidate {
+  summary: string;
+  whatChanges: string;
+  why: string;
+  filesTouched: string[];
+  targetFile: string;
+  diffSnippet: string;
+  safePatch: { file: string; find: string; replace: string } | null;
+  riskLevel?: 'low' | 'medium' | 'high';
 }
 
 export interface BauCycleDeps {
@@ -306,6 +535,7 @@ export interface BauCycleDeps {
     status: 'REPAIRED' | 'OPTIMAL' | 'FAILED';
   }) => void;
   checkSubsystems: () => Promise<BauSubsystemSnapshot>;
+  getHonestHealth?: () => Promise<any>;
   repairWhatsAppSocket: () => Promise<{ ok: boolean; detail: string }>;
   repairDatabasePool: () => Promise<{ ok: boolean; detail: string }>;
   repairTunnel: () => Promise<{ ok: boolean; detail: string }>;
@@ -322,6 +552,12 @@ export interface BauCycleDeps {
     opinions: Array<{ sender: string; role: string; text: string }>;
     attemptedCalls: number;
   }>;
+  proposeCodeOrDiagnostic?: (ctx: {
+    problemsFound: string[];
+    diagnosisSummary: string;
+    logsBlob: string;
+  }) => Promise<BauCodeProposalCandidate | null>;
+  checkCommits?: () => Promise<BauCommitCheckReport>;
   runCodeChecks: () => Promise<{
     hasFailed: boolean;
     hasUnverified: boolean;
@@ -342,12 +578,15 @@ export interface BauCycleDeps {
 export interface BauCycleRunResult {
   ok: boolean;
   skipped?: boolean;
+  abortedOnPause?: boolean;
   busy?: boolean;
+  budgetExhausted?: boolean;
+  aiCallsAttemptedInCycle?: number;
+  nonAiChecksCompleted?: boolean;
   reason?: string;
   state: BauAutonomousState;
   problemsFound: string[];
   repairsPerformed: string[];
-  budgetUsed: number;
   proposalCycleId?: string | null;
 }
 
@@ -361,7 +600,7 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
       problemsFound: [],
       repairsPerformed: [],
       budgetUsed: deps.getBudgetUsed(),
-    };
+    } as any;
   }
 
   if (isBauCycleRunning) {
@@ -373,24 +612,47 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
       problemsFound: [],
       repairsPerformed: [],
       budgetUsed: deps.getBudgetUsed(),
-    };
+    } as any;
   }
 
   isBauCycleRunning = true;
+  bauState.isRunningCycle = true;
   const nowIso = new Date().toISOString();
   const todayKey = deps.getTodayKey();
   if (deps.getBudgetDate() !== todayKey) {
     deps.setBudgetDate(todayKey);
     deps.setBudgetUsed(0);
+    bauState.lastBudgetPausedAiAt = null;
   }
 
   const problemsFound: string[] = [];
   const repairsPerformed: string[] = [];
   let proposalCycleId: string | null = null;
+  let aiCallsAttemptedInCycle = 0;
+  let budgetExhausted = false;
+
+  const abortedResult = async (stage: string): Promise<BauCycleRunResult> => {
+    bauState.lastResult = `Oprit sigur pe Pauză înainte de ${stage}.`;
+    bauState.lastActionAt = new Date().toISOString();
+    await persistBauState(deps.persistSetting);
+    return {
+      ok: true,
+      skipped: true,
+      abortedOnPause: true,
+      reason: `Oprit sigur pe Pauză înainte de ${stage}.`,
+      state: getBauStatusSnapshot(),
+      problemsFound,
+      repairsPerformed,
+      aiCallsAttemptedInCycle,
+      nonAiChecksCompleted: false,
+      proposalCycleId,
+    };
+  };
 
   try {
-    // 1. Check subsystems
+    // 1. Check subsystems (non-AI)
     const beforeSub = await deps.checkSubsystems();
+    if (!bauState.enabled) return await abortedResult('reparațiile runtime');
 
     // Clear expired AI cooldowns automatically (safe small runtime repair)
     const clearedCooldowns = deps.clearExpiredAiCooldowns();
@@ -400,6 +662,7 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
 
     // Small runtime auto-repair without modifying code
     if (!beforeSub.whatsapp.ok && beforeSub.whatsapp.needsReconnect) {
+      if (!bauState.enabled) return await abortedResult('reconectarea WhatsApp');
       const waRep = await deps.repairWhatsAppSocket().catch((e) => ({ ok: false, detail: sanitizeProviderError(e?.message || '') }));
       repairsPerformed.push(`WhatsApp: ${waRep.detail}`);
       deps.recordAutoRepair({
@@ -413,6 +676,7 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
     }
 
     if (!beforeSub.database.ok) {
+      if (!bauState.enabled) return await abortedResult('resetarea conexiunii DB');
       const dbRep = await deps.repairDatabasePool().catch((e) => ({ ok: false, detail: sanitizeProviderError(e?.message || '') }));
       repairsPerformed.push(`Bază de date: ${dbRep.detail}`);
       deps.recordAutoRepair({
@@ -426,6 +690,7 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
     }
 
     if (!beforeSub.tunnel.ok && beforeSub.tunnel.autoStart) {
+      if (!bauState.enabled) return await abortedResult('repornirea tunelului');
       const tunRep = await deps.repairTunnel().catch((e) => ({ ok: false, detail: sanitizeProviderError(e?.message || '') }));
       repairsPerformed.push(`Tunel: ${tunRep.detail}`);
       deps.recordAutoRepair({
@@ -453,13 +718,39 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
     if (!afterSub.database.ok) problemsFound.push(`Bază de date: ${afterSub.database.status}`);
     if (!afterSub.tunnel.ok && afterSub.tunnel.autoStart) problemsFound.push(`Tunel: ${afterSub.tunnel.status}`);
 
-    // 2. Check logs (errors + secrets)
+    // 2. Check logs (errors + secrets) - non-AI
     const logsBlob = deps.getRecentLogsBlob() || '';
     if (containsUnmaskedSecretOrPhone(logsBlob)) {
       problemsFound.push('Secrete sau numere nemascate detectate în logurile recente');
     }
 
-    // 3. Check AIs via real failover router (budget counted even on failure!)
+    // 2b. Check new commits (non-AI)
+    let commitReport: BauCommitCheckReport | null = null;
+    if (deps.checkCommits) {
+      commitReport = await deps.checkCommits().catch((e: any) => ({
+        checkedAt: nowIso,
+        ok: false,
+        repo: 'necunoscut',
+        error: sanitizeProviderError(e?.message || 'Eroare verificare commituri'),
+      }));
+      bauState.lastCommitCheck = commitReport;
+      if (!commitReport.ok && commitReport.error) {
+        problemsFound.push(`GitHub commituri: ${commitReport.error}`);
+      }
+    }
+
+    if (!bauState.enabled) return await abortedResult('verificarea testelor și AI');
+
+    // 3. Real code checks (npm test, tsc, vite build, bun) - non-AI
+    const codeChecks = await deps.runCodeChecks();
+    if (codeChecks.hasFailed) {
+      const failedNames = codeChecks.results.filter((r) => r.passed === false).map((r) => r.check).join(', ');
+      problemsFound.push(`Verificări cod picate: ${failedNames}`);
+    }
+
+    if (!bauState.enabled) return await abortedResult('apelurile AI');
+
+    // 4. Check AIs via real failover router ONLY if daily AI budget allows
     let aiProbeResult: {
       ok: boolean;
       modelUsed?: string;
@@ -472,15 +763,18 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
     const currentUsed = deps.getBudgetUsed();
     const limit = deps.getBudgetLimit();
     if (currentUsed >= limit) {
+      budgetExhausted = true;
+      bauState.lastBudgetPausedAiAt = nowIso;
       aiProbeResult = {
         ok: false,
         errorCode: 'BUGET_DEPASIT',
-        error: `Buget zilnic epuizat (${currentUsed}/${limit})`,
+        error: `Buget zilnic AI epuizat (${currentUsed}/${limit}) — verificările non-AI (WA/TG/DB/Tunel/teste/loguri/commituri) continuă normal.`,
         attemptedCalls: 0,
       };
     } else {
       aiProbeResult = await deps.probeAiWithFailover();
       const counted = Math.max(0, Number(aiProbeResult.attemptedCalls || 0));
+      aiCallsAttemptedInCycle += counted;
       if (counted > 0) {
         deps.setBudgetUsed(deps.getBudgetUsed() + counted);
         await deps.persistSetting(
@@ -490,23 +784,28 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
           'autonomous_daily_budget'
         );
       }
-    }
-
-    if (!aiProbeResult.ok) {
-      const code = aiProbeResult.errorCode || extractErrorCodeFromMessage(aiProbeResult.error) || 'AI_INDISPONIBIL';
-      problemsFound.push(`Niciun AI configurat nu a răspuns (${code})`);
-    }
-
-    // 4. Real code checks (npm test, tsc, vite build, bun)
-    const codeChecks = await deps.runCodeChecks();
-    if (codeChecks.hasFailed) {
-      const failedNames = codeChecks.results.filter((r) => r.passed === false).map((r) => r.check).join(', ');
-      problemsFound.push(`Verificări cod picate: ${failedNames}`);
+      if (!aiProbeResult.ok) {
+        const code = aiProbeResult.errorCode || extractErrorCodeFromMessage(aiProbeResult.error) || 'AI_INDISPONIBIL';
+        problemsFound.push(`Niciun AI configurat nu a răspuns (${code})`);
+      }
     }
 
     // 5. Determine honest Bau status (never simulated)
     const testsSummary = codeChecks.results.map((r) => `${r.check}:${r.status}`).join(' · ');
-    if (!aiProbeResult.ok) {
+    bauState.cycleCount = (bauState.cycleCount || 0) + 1;
+
+    if (budgetExhausted) {
+      bauState = {
+        ...bauState,
+        status: 'active',
+        statusLabel: 'Activ (Buget AI epuizat azi · Non-AI OK)',
+        errorCode: 'BUGET_AI_EPUIZAT',
+        lastTestedAt: nowIso,
+        lastResult: `Buget AI zilnic epuizat (${currentUsed}/${limit}). Verificări non-AI completate: WA=${afterSub.whatsapp.ok ? 'OK' : 'Offline'}, DB=${afterSub.database.ok ? 'OK' : 'Offline'}, Teste=${testsSummary}.`,
+        lastActionAt: nowIso,
+        lastCycleSummary: `Buget AI epuizat · Non-AI: ${problemsFound.length > 0 ? problemsFound.join('; ') : 'OK'} | Teste: ${testsSummary}`,
+      };
+    } else if (!aiProbeResult.ok) {
       const errCode = aiProbeResult.errorCode || 'AI_INDISPONIBIL';
       const errMsg = sanitizeTextForClassroom(aiProbeResult.error || 'Niciun AI configurat nu a răspuns prin routerul cu failover.');
       bauState = {
@@ -546,8 +845,32 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
       };
     }
 
-    // 6. If problems exist OR AI fell down: log honest cause in Clasa AI, gather real opinions, create proposal at Catedra (never applied!)
-    if (problemsFound.length > 0) {
+    // 6. Real honest health & checks (never hardcoded 70/40 or fixed true)
+    const honestHealth = deps.getHonestHealth
+      ? await deps.getHonestHealth()
+      : (() => {
+          const waPts = afterSub.whatsapp.ok ? 25 : 0;
+          const dbPts = afterSub.database.ok ? 30 : 0;
+          const aiPts = aiProbeResult.ok ? 15 : 0;
+          const tunPts = afterSub.tunnel.ok ? 20 : 0;
+          const score = waPts + dbPts + aiPts + tunPts;
+          const overallStatus = afterSub.whatsapp.ok && score >= 85 ? 'OPTIMAL' : score >= 50 ? 'DEGRADED' : 'CRITICAL';
+          return {
+            score,
+            overallStatus,
+            subsystems: {
+              whatsapp: { status: afterSub.whatsapp.status, connected: afterSub.whatsapp.ok, points: waPts, max: 25 },
+              database: { status: afterSub.database.status, ok: afterSub.database.ok, latencyMs: afterSub.database.latencyMs, points: dbPts, max: 30 },
+              ai: { status: aiProbeResult.ok ? aiProbeResult.modelUsed || 'OK' : bauState.errorCode || 'Indisponibil', ready: aiProbeResult.ok, configuredCount: deps.getKnownConfiguredAiNames().length, points: aiPts, max: 25 },
+              zrok: { status: afterSub.tunnel.status, isRunning: afterSub.tunnel.ok, url: null, points: tunPts, max: 20 },
+            },
+            reallyConfiguredAis: deps.getKnownConfiguredAiNames(),
+            checkedAt: nowIso,
+          };
+        })();
+
+    // 7. If problems exist OR AI fell down: discuss in Clasa AI & create approvable proposal at Catedra (never auto-applied!)
+    if (problemsFound.length > 0 && bauState.enabled) {
       const causeMsg = sanitizeTextForClassroom(
         `Diagnostic Bau (${bauState.statusLabel}): Cauze reale detectate -> ${problemsFound.join(' | ')}${
           repairsPerformed.length > 0 ? ` · Reparații runtime încercate: ${repairsPerformed.join(' | ')}` : ''
@@ -557,15 +880,16 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
         sender: 'Bau (Orchestrator Autonom)',
         senderRole: 'Bancă Bau · Diagnostic Sistem',
         message: causeMsg,
-        verdict: aiProbeResult.ok ? 'NEVERIFICAT' : 'PICAT',
+        verdict: aiProbeResult.ok && !codeChecks.hasFailed && !codeChecks.hasUnverified ? 'VERIFICAT' : codeChecks.hasFailed || !aiProbeResult.ok ? 'PICAT' : 'NEVERIFICAT',
         proof: testsSummary,
       });
 
       const realOpinions: Array<{ sender: string; role: string; text: string }> = [];
-      if (aiProbeResult.ok && deps.gatherAiOpinions && deps.getBudgetUsed() < deps.getBudgetLimit()) {
+      if (!budgetExhausted && aiProbeResult.ok && deps.gatherAiOpinions && deps.getBudgetUsed() < deps.getBudgetLimit() && bauState.enabled) {
         try {
           const opRes = await deps.gatherAiOpinions(causeMsg);
           if (opRes.attemptedCalls > 0) {
+            aiCallsAttemptedInCycle += opRes.attemptedCalls;
             deps.setBudgetUsed(deps.getBudgetUsed() + opRes.attemptedCalls);
             await deps.persistSetting(
               'autonomous_daily_budget',
@@ -588,21 +912,74 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
         } catch {}
       }
 
+      if (!bauState.enabled) return await abortedResult('crearea propunerii');
+
       if (deps.onProposalCreated) {
+        let codeCandidate: BauCodeProposalCandidate | null = null;
+        if (deps.proposeCodeOrDiagnostic && bauState.enabled) {
+          codeCandidate = await deps
+            .proposeCodeOrDiagnostic({ problemsFound, diagnosisSummary: causeMsg, logsBlob })
+            .catch(() => null);
+        }
+
+        // Validate any proposed safePatch against protected zones
+        let validatedPatch: { file: string; find: string; replace: string } | null = null;
+        let validatedFilesTouched: string[] = [];
+        if (codeCandidate?.safePatch && codeCandidate.safePatch.file) {
+          const patchSafety = validateBauActionSafety({
+            actionType: 'apply_patch',
+            targetPaths: [codeCandidate.safePatch.file, ...(codeCandidate.filesTouched || [])],
+            description: codeCandidate.summary,
+            codeContent: codeCandidate.safePatch.replace,
+            workspaceRoot: deps.workspaceRoot,
+          });
+          if (patchSafety.allowed && isConfinedSafeWorkspaceFile(deps.workspaceRoot || process.cwd(), codeCandidate.safePatch.file).ok) {
+            validatedPatch = codeCandidate.safePatch;
+            validatedFilesTouched = Array.from(
+              new Set([codeCandidate.safePatch.file, ...(codeCandidate.filesTouched || [])].filter((f) =>
+                isConfinedSafeWorkspaceFile(deps.workspaceRoot || process.cwd(), f).ok
+              ))
+            );
+          }
+        }
+
         const proposalId = `bau-${Date.now().toString(36)}`;
         proposalCycleId = proposalId;
         const summaryText = sanitizeTextForClassroom(
-          `Propunere Bau (neaplicată, așteaptă aprobarea lui Alexandru): ${problemsFound.join('; ')}`
+          codeCandidate?.summary ||
+            `Propunere Bau (neaplicată, așteaptă aprobarea lui Alexandru): ${problemsFound.join('; ')}`
         );
-        const diffPreview = [
-          `--- Propunere Bau (${nowIso})`,
-          `+++ Stare: NEVERIFICAT / Așteaptă aprobarea la Catedra lui Alexandru`,
-          `@@ Diagnostic @@`,
-          ...problemsFound.map((p) => `- Problemă: ${sanitizeTextForClassroom(p)}`),
-          ...(realOpinions.length > 0
-            ? realOpinions.map((o) => `+ Opinie ${o.sender}: ${o.text.slice(0, 140)}`)
-            : ['+ Nicio opinie AI suplimentară disponibilă (fără comentarii inventate).']),
-        ].join('\n');
+        const diffPreview = validatedPatch
+          ? sanitizeTextForClassroom(
+              codeCandidate?.diffSnippet ||
+                [
+                  `--- a/${validatedPatch.file}`,
+                  `+++ b/${validatedPatch.file} (neaplicat — așteaptă aprobare + backup + teste + rollback)`,
+                  `@@ Modificare propusă @@`,
+                  ...validatedPatch.find.split('\n').slice(0, 6).map((l) => `- ${l}`),
+                  ...validatedPatch.replace.split('\n').slice(0, 6).map((l) => `+ ${l}`),
+                ].join('\n')
+            )
+          : [
+              `--- Propunere fără modificare aplicată (${nowIso})`,
+              `+++ Stare: NEVERIFICAT / Așteaptă aprobarea la Catedra lui Alexandru`,
+              `@@ Diagnostic Bau @@`,
+              ...problemsFound.map((p) => `- Problemă: ${sanitizeTextForClassroom(p)}`),
+              ...(realOpinions.length > 0
+                ? realOpinions.map((o) => `+ Opinie ${o.sender}: ${o.text.slice(0, 140)}`)
+                : ['+ Nicio opinie AI suplimentară disponibilă (fără comentarii inventate).']),
+            ].join('\n');
+
+        const honestChecks = calculateHonestInjectionChecks({
+          realChecks: codeChecks,
+          enginesUsed: aiProbeResult.modelUsed ? [aiProbeResult.modelUsed] : [],
+          knownConfiguredAis: deps.getKnownConfiguredAiNames(),
+          respondedEngines: aiProbeResult.ok && aiProbeResult.modelUsed ? [aiProbeResult.modelUsed] : [],
+          emittedOutputs: [summaryText, diffPreview, logsBlob, ...realOpinions.map((o) => o.text)],
+          budgetUsedToday: deps.getBudgetUsed(),
+          budgetLimit: deps.getBudgetLimit(),
+          workspaceDir: deps.workspaceRoot,
+        });
 
         deps.onProposalCreated({
           id: proposalId,
@@ -610,22 +987,11 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
           level: 1,
           budgetLimit: deps.getBudgetLimit(),
           budgetUsed: deps.getBudgetUsed(),
-          verification: {
-            score: afterSub.database.ok ? 70 : 40,
-            overallStatus: problemsFound.length > 1 ? 'CRITICAL' : 'DEGRADED',
-            subsystems: {
-              whatsapp: { status: afterSub.whatsapp.status, connected: afterSub.whatsapp.ok, points: afterSub.whatsapp.ok ? 25 : 0, max: 25 },
-              database: { status: afterSub.database.status, ok: afterSub.database.ok, latencyMs: afterSub.database.latencyMs, points: afterSub.database.ok ? 30 : 0, max: 30 },
-              ai: { status: aiProbeResult.ok ? aiProbeResult.modelUsed || 'OK' : bauState.errorCode || 'Căzut', ready: aiProbeResult.ok, configuredCount: deps.getKnownConfiguredAiNames().length, points: aiProbeResult.ok ? 25 : 0, max: 25 },
-              zrok: { status: afterSub.tunnel.status, isRunning: afterSub.tunnel.ok, url: null, points: afterSub.tunnel.ok ? 20 : 10, max: 20 },
-            },
-            reallyConfiguredAis: deps.getKnownConfiguredAiNames(),
-            checkedAt: nowIso,
-          },
+          verification: honestHealth,
           repairs: repairsPerformed.map((r) => ({ subsystem: 'Bau Runtime', attempts: 1, success: true, details: r })),
           teamProposal: {
             proposer: {
-              engine: aiProbeResult.modelUsed || 'Bau Router (Căzut)',
+              engine: aiProbeResult.modelUsed || (budgetExhausted ? 'Bau (Buget AI Epuizat)' : 'Bau Router (Căzut)'),
               role: 'Bau (Orchestrator Autonom)',
               output: summaryText,
               durationMs: 0,
@@ -639,13 +1005,13 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
             },
             langChecker: { engine: 'Română', role: 'Claritate', output: 'Verificat', durationMs: 0 },
             taskSummary: summaryText,
-            whatChanges: summaryText,
-            why: `Probleme reale detectate la pornirea Bau: ${problemsFound.join('; ')}`,
-            filesTouched: [],
-            riskLevel: 'low',
-            targetFile: 'Propunere la Catedră (fără modificare automată pe disc)',
+            whatChanges: sanitizeTextForClassroom(codeCandidate?.whatChanges || summaryText),
+            why: sanitizeTextForClassroom(codeCandidate?.why || `Probleme reale detectate de Bau: ${problemsFound.join('; ')}`),
+            filesTouched: validatedFilesTouched,
+            riskLevel: codeCandidate?.riskLevel || 'low',
+            targetFile: validatedPatch ? validatedPatch.file : 'Propunere fără modificare aplicată (fără patch pe disc)',
             diffSnippet: diffPreview,
-            safePatch: null,
+            safePatch: validatedPatch,
           },
           remyVerdict: {
             engine: 'Remy Verificator (Subșef)',
@@ -657,30 +1023,27 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
               errorCode: bauState.errorCode || 'AȘTEAPTĂ_APROBARE',
               verifiedAt: nowIso,
             },
-            explanation: 'Propunerea Bau nu modifică codul automat. Necesită aprobare explicită de la Catedra lui Alexandru.',
-            checks: {
-              honestHealthPassed: !codeChecks.hasFailed && !codeChecks.hasUnverified,
-              noFakeAisPassed: true,
-              noSecretsInLogsPassed: !containsUnmaskedSecretOrPhone(logsBlob),
-              noBaileysOrEnvInGitPassed: 'NEVERIFICAT',
-              noSwarmAbusePassed: deps.getBudgetUsed() <= deps.getBudgetLimit(),
-            },
+            explanation: validatedPatch
+              ? 'Modificare de cod pregătită cu backup, teste și rollback. Se aplică exclusiv după aprobarea lui Alexandru.'
+              : 'Propunere fără modificare aplicată pe disc. Necesită aprobare explicită de la Catedra lui Alexandru.',
+            checks: honestChecks,
             durationMs: 0,
           },
           testsPassed: !codeChecks.hasFailed && !codeChecks.hasUnverified,
+          realVerificationResults: codeChecks.results.map((r) => ({ check: r.check, passed: r.passed, output: r.output })),
           approvalStatus: 'pending_user_approval',
           applied: false,
           rolledBack: false,
         });
       }
-    } else {
+    } else if (problemsFound.length === 0) {
       addClassroomDiscussion({
         sender: 'Bau (Orchestrator Autonom)',
         senderRole: 'Bancă Bau · Verificare Completă',
         message: sanitizeTextForClassroom(
-          `Verificare completă pe Start OK: WA=${afterSub.whatsapp.ok ? 'OK' : 'Oprit'}, DB=${afterSub.database.ok ? 'OK' : 'Offline'}, AI=${aiProbeResult.modelUsed}, Teste=${testsSummary}.`
+          `Verificare completă pe Start OK: WA=${afterSub.whatsapp.ok ? 'OK' : 'Oprit'}, DB=${afterSub.database.ok ? 'OK' : 'Offline'}, AI=${budgetExhausted ? 'Buget Epuizat' : aiProbeResult.modelUsed}, Teste=${testsSummary}.`
         ),
-        verdict: !codeChecks.hasFailed && !codeChecks.hasUnverified ? 'VERIFICAT' : 'NEVERIFICAT',
+        verdict: !codeChecks.hasFailed && !codeChecks.hasUnverified && !budgetExhausted ? 'VERIFICAT' : 'NEVERIFICAT',
         proof: testsSummary,
       });
     }
@@ -695,15 +1058,122 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
     deps.logAction(sanitizeTextForClassroom(`🤖 [Bau] ${bauState.statusLabel}: ${bauState.lastResult}`));
 
     return {
-      ok: aiProbeResult.ok && !codeChecks.hasFailed,
+      ok: (aiProbeResult.ok || budgetExhausted) && !codeChecks.hasFailed,
+      budgetExhausted,
+      aiCallsAttemptedInCycle,
+      nonAiChecksCompleted: true,
       state: getBauStatusSnapshot(),
       problemsFound,
       repairsPerformed,
-      budgetUsed: deps.getBudgetUsed(),
       proposalCycleId,
     };
   } finally {
     isBauCycleRunning = false;
+    bauState.isRunningCycle = false;
+  }
+}
+
+export function computeNextBauDelayMs(params: {
+  hadError: boolean;
+  consecutiveFailures: number;
+  restIntervalMs?: number;
+  maxBackoffMs?: number;
+}): number {
+  const restMs = Math.max(1, params.restIntervalMs ?? bauLoopConfig.restIntervalMs);
+  const maxMs = Math.max(restMs, params.maxBackoffMs ?? bauLoopConfig.maxBackoffMs);
+  if (!params.hadError || params.consecutiveFailures <= 0) {
+    return restMs;
+  }
+  const exp = Math.min(10, params.consecutiveFailures - 1);
+  return Math.min(maxMs, restMs * Math.pow(2, exp));
+}
+
+/**
+ * Starts the endless Bau autonomous loop while `bauState.enabled === true`.
+ * Runs cycle -> rest pause (60s default) or exponential backoff (up to 15m cap) -> next cycle.
+ * Halts cleanly when `pauseBauAutonomy` sets `enabled = false` or cancels timer.
+ */
+export function startBauContinuousLoop(
+  depsOrFactory: BauCycleDeps | (() => BauCycleDeps),
+  options?: {
+    restIntervalMs?: number;
+    maxBackoffMs?: number;
+    runImmediately?: boolean;
+  }
+): void {
+  if (!bauState.enabled) return;
+
+  stopBauContinuousLoopTimer();
+  const generation = ++bauLoopGeneration;
+  bauLoopConfig = {
+    restIntervalMs: options?.restIntervalMs ?? BAU_DEFAULT_REST_INTERVAL_MS,
+    maxBackoffMs: options?.maxBackoffMs ?? BAU_MAX_BACKOFF_MS,
+  };
+  bauState.loopActive = true;
+
+  const getDeps = (): BauCycleDeps => (typeof depsOrFactory === 'function' ? depsOrFactory() : depsOrFactory);
+
+  const scheduleNext = (delayMs: number) => {
+    if (generation !== bauLoopGeneration || !bauState.enabled) {
+      bauState.loopActive = false;
+      bauState.nextRunAt = null;
+      return;
+    }
+    bauState.nextRunAt = new Date(Date.now() + delayMs).toISOString();
+    bauLoopTimer = setTimeout(() => {
+      void tick();
+    }, delayMs);
+    if (typeof (bauLoopTimer as any)?.unref === 'function') {
+      (bauLoopTimer as any).unref();
+    }
+  };
+
+  const tick = async () => {
+    if (generation !== bauLoopGeneration || !bauState.enabled) {
+      bauState.loopActive = false;
+      bauState.nextRunAt = null;
+      return;
+    }
+
+    const deps = getDeps();
+    let hadError = false;
+    try {
+      const res = await runBauAutonomousCycle(deps);
+      if (generation !== bauLoopGeneration || !bauState.enabled || res.abortedOnPause) {
+        bauState.loopActive = false;
+        bauState.nextRunAt = null;
+        return;
+      }
+      hadError = !res.ok && !res.busy && !res.skipped;
+      if (hadError) {
+        bauState.consecutiveFailures = (bauState.consecutiveFailures || 0) + 1;
+      } else if (!res.busy) {
+        bauState.consecutiveFailures = 0;
+      }
+    } catch (err: any) {
+      hadError = true;
+      bauState.consecutiveFailures = (bauState.consecutiveFailures || 0) + 1;
+      bauState.status = 'down';
+      bauState.statusLabel = 'Eroare Ciclu (Backoff)';
+      bauState.errorCode = extractErrorCodeFromMessage(err?.message) || 'EROARE_CICLU';
+      bauState.lastResult = sanitizeTextForClassroom(`Eroare în ciclul continuu Bau: ${err?.message || 'necunoscută'}`);
+    }
+
+    const nextDelay = computeNextBauDelayMs({
+      hadError,
+      consecutiveFailures: bauState.consecutiveFailures,
+      restIntervalMs: bauLoopConfig.restIntervalMs,
+      maxBackoffMs: bauLoopConfig.maxBackoffMs,
+    });
+    bauState.currentBackoffMs = hadError ? nextDelay : 0;
+    await persistBauState(deps.persistSetting);
+    scheduleNext(nextDelay);
+  };
+
+  if (options?.runImmediately !== false) {
+    void tick();
+  } else {
+    scheduleNext(bauLoopConfig.restIntervalMs);
   }
 }
 

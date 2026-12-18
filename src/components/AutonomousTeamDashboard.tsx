@@ -189,6 +189,14 @@ export interface BauUiState {
   lastResult: string | null;
   lastActionAt: string | null;
   lastUpdatedBy: string | null;
+  loopActive?: boolean;
+  isRunningCycle?: boolean;
+  consecutiveFailures?: number;
+  currentBackoffMs?: number;
+  nextRunAt?: string | null;
+  lastBudgetPausedAiAt?: string | null;
+  cycleCount?: number;
+  deferredDailyCycleDate?: string | null;
   lastMediaCheck?: {
     checkedAt: string;
     photo: { status: string; detail: string };
@@ -214,6 +222,7 @@ export function AutonomousTeamDashboard() {
   const [health, setHealth] = useState<HonestHealthReport | null>(null);
   const [bauState, setBauState] = useState<BauUiState | null>(null);
   const [bauLoading, setBauLoading] = useState(false);
+  const [bauPausing, setBauPausing] = useState(false);
   const [ladder, setLadder] = useState<LadderStep[]>([]);
   const [quotas, setQuotas] = useState<DailyQuotaItem[]>([]);
   const [totalCallsToday, setTotalCallsToday] = useState<number>(0);
@@ -263,12 +272,12 @@ export function AutonomousTeamDashboard() {
   };
 
   const handleBauPause = async () => {
-    setBauLoading(true);
+    setBauPausing(true);
     try {
       const res = await authedFetch('/api/autonomous/bau/pause', { method: 'POST' }).then((r) => r.json());
       if (res.success && res.bau) {
         setBauState(res.bau);
-        setActionNotice('⏸️ Bau a fost pus pe Pauză. Chatul WhatsApp și Telegram continuă normal.');
+        setActionNotice('⏸️ Bau a fost pus pe Pauză. Bucla continuă s-a oprit sigur, iar WhatsApp/Telegram și alertele continuă normal.');
         fetchAllTeamData();
       } else {
         setActionNotice(`❌ Eroare Pauză Bau: ${res.error || 'eșuat'}`);
@@ -276,7 +285,7 @@ export function AutonomousTeamDashboard() {
     } catch {
       setActionNotice('❌ Eroare de rețea la punerea pe pauză a lui Bau.');
     } finally {
-      setBauLoading(false);
+      setBauPausing(false);
     }
   };
 
@@ -901,30 +910,33 @@ export function AutonomousTeamDashboard() {
                   className="h-9 px-3.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 cursor-pointer shadow"
                 >
                   <span>▶️</span>
-                  <span>{bauLoading ? 'Rulez...' : 'Start Bau'}</span>
+                  <span>{bauLoading ? 'Pornește...' : 'Start Bau'}</span>
                 </button>
                 <button
                   type="button"
                   onClick={handleBauPause}
-                  disabled={bauLoading}
+                  disabled={bauPausing}
+                  title="Oprește bucla autonomă Bau oricând (chiar și în timpul unui ciclu)"
                   className="h-9 px-3.5 bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-50 text-amber-200 text-xs font-bold rounded-xl border border-amber-500/40 flex items-center gap-1.5 cursor-pointer"
                 >
                   <span>⏸️</span>
-                  <span>Pauză Bau</span>
+                  <span>{bauPausing ? 'Se oprește...' : 'Pauză Bau'}</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => handleBauTask('test_media')}
-                  disabled={bauLoading}
-                  className="h-9 px-3 bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 text-xs font-semibold rounded-xl border border-white/[0.12] cursor-pointer"
+                  disabled={bauLoading || !bauState?.enabled}
+                  title={bauState?.enabled ? 'Diagnostic media Poze/Video/Audio' : 'Pornește Bau pentru a rula testul media'}
+                  className="h-9 px-3 bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-40 text-slate-200 text-xs font-semibold rounded-xl border border-white/[0.12] cursor-pointer"
                 >
                   🧪 Media
                 </button>
                 <button
                   type="button"
                   onClick={() => handleBauTask('check_commits')}
-                  disabled={bauLoading}
-                  className="h-9 px-3 bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 text-xs font-semibold rounded-xl border border-white/[0.12] cursor-pointer"
+                  disabled={bauLoading || !bauState?.enabled}
+                  title={bauState?.enabled ? 'Verifică commiturile noi GitHub' : 'Pornește Bau pentru a verifica commiturile'}
+                  className="h-9 px-3 bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-40 text-slate-200 text-xs font-semibold rounded-xl border border-white/[0.12] cursor-pointer"
                 >
                   🐙 Commituri
                 </button>
@@ -996,9 +1008,13 @@ export function AutonomousTeamDashboard() {
 
             {cycle?.teamProposal && (
               <div className="bg-[#05070B] p-4 rounded-xl border border-white/[0.08] space-y-2 text-xs">
-                <div className="flex justify-between items-center text-slate-300 font-semibold">
-                  <span>📌 Propunerea curentă de la Echipa AI: {cycle.teamProposal.targetFile || 'Sistem'}</span>
-                  <span className="font-mono text-emerald-400">Risc: {cycle.teamProposal.riskLevel || 'low'}</span>
+                <div className="flex flex-wrap justify-between items-center gap-2 text-slate-300 font-semibold">
+                  <span>
+                    📌 Propunere Catedră: {cycle.teamProposal.safePatch ? `📝 Patch cod (${cycle.teamProposal.safePatch.file})` : cycle.teamProposal.targetFile || 'Propunere fără modificare aplicată'}
+                  </span>
+                  <span className="font-mono text-emerald-400">
+                    {cycle.applied ? 'Aplicat' : 'Neaplicat'} · Risc: {cycle.teamProposal.riskLevel || 'low'}
+                  </span>
                 </div>
                 <p className="text-slate-200 leading-relaxed font-mono">{cycle.teamProposal.taskSummary || cycle.teamProposal.proposer?.output}</p>
                 {cycle.teamProposal.diffSnippet && (
@@ -1074,6 +1090,24 @@ export function AutonomousTeamDashboard() {
                     <p className="text-[10px] text-slate-400 font-mono truncate">
                       Motor AI: {bauState?.lastModelUsed || (bStatus === 'down' ? 'Niciun AI activ' : 'Așteaptă Start')}
                     </p>
+                    {bauState?.enabled && (
+                      <div className="text-[10px] font-mono text-slate-400 flex flex-wrap justify-between gap-1">
+                        <span>
+                          {bauState.isRunningCycle
+                            ? '⚡ Ciclu activ acum'
+                            : bauState.currentBackoffMs && bauState.currentBackoffMs > 0
+                            ? `⏳ Backoff ${Math.round(bauState.currentBackoffMs / 1000)}s (erori: ${bauState.consecutiveFailures || 0})`
+                            : bauState.loopActive
+                            ? `♻️ Continuu (ciclu #${bauState.cycleCount || 0})`
+                            : '♻️ Pornit'}
+                        </span>
+                        {bauState.nextRunAt && (
+                          <span>
+                            Următor: {new Date(bauState.nextRunAt).toLocaleTimeString('ro-RO', { timeZone: 'Europe/Bucharest', hour12: false })}
+                          </span>
+                        )}
+                      </div>
+                    )}
                     <div className="pt-2 border-t border-white/[0.08] flex justify-between items-center text-[10px] font-mono text-slate-400">
                       <span>Cod: <strong className={bStatus === 'down' ? 'text-red-400' : 'text-slate-300'}>{bauState?.errorCode || 'OK'}</strong></span>
                       <span>

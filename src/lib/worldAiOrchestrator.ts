@@ -538,6 +538,7 @@ interface OpenAICallOutcome {
   text: string | null;
   status?: number;
   error?: string;
+  attemptedCalls?: number;
 }
 
 async function callOpenAICompatibleDetailed(
@@ -708,8 +709,10 @@ export async function callPollinationsDirectDetailed(
   const fullPrompt = systemInstruction ? `${systemInstruction}\n\n${prompt}` : prompt;
   let lastStatus: number | undefined;
   let lastError: string | undefined;
+  let totalAttempts = 0;
 
   const tryOpenAiPost = async (modelName: string, timeoutMs: number = 5000): Promise<OpenAICallOutcome> => {
+    totalAttempts += 1;
     try {
       const res = await fetch('https://text.pollinations.ai/openai', {
         method: 'POST',
@@ -721,15 +724,16 @@ export async function callPollinationsDirectDetailed(
         const json: any = await res.json().catch(() => null);
         const text = json?.choices?.[0]?.message?.content || json?.text || (typeof json === 'string' ? json : null);
         if (text && typeof text === 'string' && text.trim()) {
-          return { text: text.trim(), status: res.status };
+          return { text: text.trim(), status: res.status, attemptedCalls: totalAttempts };
         }
-        return { text: null, status: res.status || 502, error: 'Pollinations răspuns gol' };
+        return { text: null, status: res.status || 502, error: 'Pollinations răspuns gol', attemptedCalls: totalAttempts };
       }
       const errBody = await res.text().catch(() => '');
       return {
         text: null,
         status: res.status,
         error: `HTTP ${res.status}${errBody ? ` (${sanitizeProviderError(errBody).slice(0, 70)})` : ''}`,
+        attemptedCalls: totalAttempts,
       };
     } catch (err: any) {
       const msg = String(err?.message || err);
@@ -737,6 +741,7 @@ export async function callPollinationsDirectDetailed(
       return {
         text: null,
         error: isTimeout ? 'timeout' : sanitizeProviderError(msg),
+        attemptedCalls: totalAttempts,
       };
     }
   };
@@ -744,7 +749,7 @@ export async function callPollinationsDirectDetailed(
   // 1. Primary OpenAI-compatible POST candidate
   const primaryOut = await tryOpenAiPost('openai', 5000);
   if (primaryOut.text) {
-    return primaryOut;
+    return { ...primaryOut, attemptedCalls: Math.max(1, totalAttempts) };
   }
   if (primaryOut.status !== undefined) lastStatus = primaryOut.status;
   if (primaryOut.error) lastError = primaryOut.error;
@@ -757,7 +762,7 @@ export async function callPollinationsDirectDetailed(
     for (const altModel of postCandidates) {
       const altOut = await tryOpenAiPost(altModel, 4000);
       if (altOut.text) {
-        return altOut;
+        return { ...altOut, attemptedCalls: Math.max(1, totalAttempts) };
       }
       if (altOut.status !== undefined) {
         lastStatus = altOut.status;
@@ -778,6 +783,7 @@ export async function callPollinationsDirectDetailed(
   const encoded = encodeURIComponent(fullPrompt);
 
   for (const getModel of effectiveGetModels) {
+    totalAttempts += 1;
     try {
       const getRes = await fetch(
         `https://text.pollinations.ai/${encoded}?model=${encodeURIComponent(getModel)}`,
@@ -795,7 +801,7 @@ export async function callPollinationsDirectDetailed(
           !rawText.includes('"status":400') &&
           !rawText.includes('402')
         ) {
-          return { text: rawText.trim(), status: getRes.status };
+          return { text: rawText.trim(), status: getRes.status, attemptedCalls: Math.max(1, totalAttempts) };
         }
       } else {
         if (lastStatus === undefined) {
@@ -820,6 +826,7 @@ export async function callPollinationsDirectDetailed(
     text: null,
     status: lastStatus,
     error: `Pollinations endpoint indisponibil (${lastError || (lastStatus ? `HTTP ${lastStatus}` : 'timeout')})`,
+    attemptedCalls: Math.max(1, totalAttempts),
   };
 }
 
@@ -838,6 +845,7 @@ export async function ensurePollinationsProbed(force: boolean = false): Promise<
       text: existing.passed ? 'OK' : null,
       status: existing.errorCode?.startsWith('HTTP ') ? Number(existing.errorCode.slice(5)) : existing.passed ? 200 : undefined,
       error: existing.error,
+      attemptedCalls: 0,
     };
   }
   if (pollinationsProbeInFlight) return pollinationsProbeInFlight;
@@ -868,7 +876,7 @@ export async function callOpenSourcePollinationsDetailed(
 ): Promise<OpenAICallOutcome> {
   if (process.env.OLLAMA_HOST?.trim()) {
     const ollama = await callOllamaApi(prompt, systemInstruction);
-    if (ollama) return { text: ollama, status: 200 };
+    if (ollama) return { text: ollama, status: 200, attemptedCalls: 1 };
   }
 
   const poll = await callPollinationsDirectDetailed(prompt, systemInstruction);
@@ -1463,8 +1471,8 @@ async function invokeSingleWorldProvider(
     }
 
     if (provider === 'opensource') {
-      bump(1);
       const openOut = await callOpenSourcePollinationsDetailed(prompt, systemInstruction);
+      bump(Math.max(1, openOut.attemptedCalls || 1));
       if (openOut.text) {
         return {
           text: openOut.text,
@@ -1626,28 +1634,36 @@ export async function runWorldAiSwarm(params: {
 
   if (!compactMode) {
     const tOpen = Date.now();
-    swarmAttemptCounter.count += 1;
     councilTasks.push(
       Promise.race([
-        callOpenSourcePollinations(
+        callOpenSourcePollinationsDetailed(
           prompt,
           'Răspunde scurt și la obiect în limba română (maxim 2-3 fraze) cu un punct de vedere practic.'
         )
-          .then((txt) =>
-            txt
+          .then((out) => {
+            swarmAttemptCounter.count += Math.max(1, out.attemptedCalls || 1);
+            return out.text
               ? {
                   providerId: 'opensource',
                   providerName: 'Open-Weight Collective',
                   role: 'Redundanță Open-Source',
                   modelUsed: 'Pollinations Open Endpoint',
-                  text: txt,
+                  text: out.text,
                   durationMs: Date.now() - tOpen,
                   direct: true,
                 }
-              : null
-          )
-          .catch(() => null),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 4500)),
+              : null;
+          })
+          .catch(() => {
+            swarmAttemptCounter.count += 1;
+            return null;
+          }),
+        new Promise<null>((resolve) =>
+          setTimeout(() => {
+            swarmAttemptCounter.count += 1;
+            resolve(null);
+          }, 4500)
+        ),
       ])
     );
   }
@@ -1663,8 +1679,9 @@ export async function runWorldAiSwarm(params: {
     swarmAttemptCounter.count += Math.max(1, ghEmergency.diagnostics?.length || 1);
     let fallbackEmergency = ghEmergency.text;
     if (!fallbackEmergency) {
-      swarmAttemptCounter.count += 1;
-      fallbackEmergency = await callOpenSourcePollinations(prompt, systemInstruction);
+      const openEmerg = await callOpenSourcePollinationsDetailed(prompt, systemInstruction);
+      swarmAttemptCounter.count += Math.max(1, openEmerg.attemptedCalls || 1);
+      fallbackEmergency = openEmerg.text;
     }
     attemptedCalls = Math.max(attemptedCalls, swarmAttemptCounter.count);
     if (fallbackEmergency) {
@@ -2140,6 +2157,7 @@ export async function runSingleAiReply(params: {
           modelUsed: 'Pollinations Text (Fără cheie)',
           status: out.status,
           error: out.error,
+          attemptedCalls: Math.max(1, out.attemptedCalls || 1),
         };
       },
     },

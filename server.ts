@@ -133,15 +133,21 @@ import {
 } from './src/lib/autonomousInjectionEngine.ts';
 import {
   getBauStatusSnapshot,
+  getDeferredDailyCycleDate,
   loadBauStateFromPayload,
   startBauAutonomy,
+  startBauContinuousLoop,
   pauseBauAutonomy,
   runBauAutonomousCycle,
+  setDeferredDailyCycleDate,
   validateBauActionSafety,
-  runBauMediaPipelineDiagnostic,
   runBauCommitVerification,
   BauCycleDeps,
 } from './src/lib/bauAutonomousEngine.ts';
+import {
+  registerBauAndStatusRoutes,
+  resumeBauLoopOnStartupIfEnabled,
+} from './src/lib/bauRouteHandlers.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -4065,9 +4071,11 @@ setInterval(async () => {
         await persistSettingWithLocalFallback('daily_auto_backup', JSON.stringify(snap), snap, 'daily_auto_backup');
       }
       if (getBauStatusSnapshot().enabled) {
+        await setDeferredDailyCycleDate(null, persistSettingWithLocalFallback);
         await runAutonomousDailyCycle(false).catch(() => {});
       } else {
-        addWaLog('⏸️ Ciclul autonom 08:00 amânat deoarece Bau este pe Pauză (WhatsApp/Telegram continuă normal).');
+        await setDeferredDailyCycleDate(dateStr, persistSettingWithLocalFallback);
+        addWaLog('⏸️ Ciclul autonom 08:00 amânat deoarece Bau este pe Pauză (se va rula la Start dacă e aceeași zi; WhatsApp/Telegram/alerte continuă).');
       }
     }
   } catch {}
@@ -4217,6 +4225,7 @@ async function startServer() {
           },
         };
       },
+      getHonestHealth: () => getHonestSystemHealth(),
       repairWhatsAppSocket: async () => {
         initWhatsAppSocket().catch(() => {});
         await new Promise((r) => setTimeout(r, 600));
@@ -4280,6 +4289,91 @@ async function startServer() {
           attemptedCalls: Math.max(0, Number(swarm.attemptedCalls || 0)),
         };
       },
+      proposeCodeOrDiagnostic: async ({ problemsFound, diagnosisSummary }) => {
+        if (autonomousBudgetUsedToday >= autonomousDailyBudgetLimit) {
+          return {
+            summary: `Propunere fără modificare aplicată (buget AI epuizat): ${problemsFound.join('; ')}`,
+            whatChanges: diagnosisSummary,
+            why: 'Buget AI zilnic epuizat; verificare non-AI completă.',
+            filesTouched: [],
+            targetFile: 'Propunere fără modificare aplicată',
+            diffSnippet: 'Propunere fără modificare aplicată (buget AI epuizat azi).',
+            safePatch: null,
+          };
+        }
+        try {
+          const res = await runSingleAiReply({
+            prompt: `Probleme detectate de Bau:\n${diagnosisSummary}\nReturnează JSON strict: {"summary":"...","whatChanges":"...","why":"...","safePatch":{"file":"src/...","find":"...","replace":"..."} sau null}. Dacă nu există modificare de cod exactă, pune safePatch: null.`,
+            systemInstruction: 'Ești inginerul Bau. Nu atinge .env, baileys_auth, parole sau ștergeri. Răspunde scurt JSON.',
+            ai,
+            unavailableIds: unavailableModelIds,
+          });
+          autonomousBudgetUsedToday += Math.max(1, Number(res.attemptedCalls || 1));
+          const todayK = getBucharestDateKey();
+          await persistSettingWithLocalFallback(
+            'autonomous_daily_budget',
+            JSON.stringify({ dateKey: todayK, used: autonomousBudgetUsedToday }),
+            { dateKey: todayK, used: autonomousBudgetUsedToday },
+            'autonomous_daily_budget'
+          );
+
+          const jsonMatch = res.text?.match(/\{[\s\S]*\}/);
+          if (jsonMatch) {
+            const parsed = JSON.parse(jsonMatch[0]);
+            let validPatch: { file: string; find: string; replace: string } | null = null;
+            if (
+              parsed?.safePatch &&
+              typeof parsed.safePatch.file === 'string' &&
+              typeof parsed.safePatch.find === 'string' &&
+              typeof parsed.safePatch.replace === 'string' &&
+              parsed.safePatch.find.length > 0
+            ) {
+              const pCheck = isConfinedSafeWorkspaceFile(__dirname, parsed.safePatch.file);
+              const sCheck = validateBauActionSafety({
+                actionType: 'apply_patch',
+                targetPaths: [parsed.safePatch.file],
+                codeContent: parsed.safePatch.replace,
+                workspaceRoot: __dirname,
+              });
+              if (pCheck.ok && pCheck.absPath && sCheck.allowed && fs.existsSync(pCheck.absPath)) {
+                const disk = fs.readFileSync(pCheck.absPath, 'utf8');
+                if (disk.includes(parsed.safePatch.find)) {
+                  validPatch = {
+                    file: parsed.safePatch.file,
+                    find: parsed.safePatch.find,
+                    replace: parsed.safePatch.replace,
+                  };
+                }
+              }
+            }
+            return {
+              summary: String(parsed.summary || problemsFound.join('; ')).slice(0, 180),
+              whatChanges: String(parsed.whatChanges || parsed.summary || diagnosisSummary).slice(0, 300),
+              why: String(parsed.why || diagnosisSummary).slice(0, 260),
+              filesTouched: validPatch ? [validPatch.file] : [],
+              targetFile: validPatch ? validPatch.file : 'Propunere fără modificare aplicată',
+              diffSnippet: validPatch
+                ? [
+                    `--- a/${validPatch.file}`,
+                    `+++ b/${validPatch.file} (propunere Bau neaplicată)`,
+                    ...validPatch.find.split('\n').slice(0, 6).map((l) => `- ${l}`),
+                    ...validPatch.replace.split('\n').slice(0, 6).map((l) => `+ ${l}`),
+                  ].join('\n')
+                : 'Propunere fără modificare aplicată (fără patch pe disc).',
+              safePatch: validPatch,
+            };
+          }
+        } catch {}
+        return null;
+      },
+      checkCommits: async () => {
+        const repoSlug = process.env.GITHUB_REPO || 'savinalexandru2002-prog/Watap-asistent-';
+        return await runBauCommitVerification({
+          checkGithub: () => checkLatestGithubRepoCommit(repoSlug, getAllGitHubTokens()),
+          workspaceRoot: __dirname,
+          persistSetting: persistSettingWithLocalFallback,
+        });
+      },
       runCodeChecks: async () => await runRealCodeVerificationChecks(),
       getRecentLogsBlob: () => [
         ...waState.logs.slice(0, 30),
@@ -4303,178 +4397,45 @@ async function startServer() {
     };
   }
 
-  // Autonomous Team & Remy Endpoints
-  app.get('/api/autonomous/status', requireAdmin, async (req, res) => {
-    try {
-      const health = await getHonestSystemHealth();
-      res.json({
-        success: true,
-        level: autonomousCurrentLevel,
-        budgetLimit: autonomousDailyBudgetLimit,
-        budgetUsed: autonomousBudgetUsedToday,
-        consecutiveGoodDays,
-        lastKnownGithubSha,
-        pendingGithubUpdate,
-        trackingStartedAt: autonomousTrackingStartedAt,
-        lastRollbackAt: autonomousLastRollbackAt,
-        health,
-        bau: getBauStatusSnapshot(),
-        latestCycle: latestAutonomousCycle,
-        history: autonomousCyclesHistory,
-        dailyJournal: dailyJournal.slice(0, 30),
-        repairHistory: autoHealHistory.slice(0, 25),
-        unsyncedDbKeys: getUnsyncedSettingKeys(),
-        providers: getWorldAiProvidersStatus(),
-        classroomDiscussions: getClassroomDiscussions(),
-      });
-    } catch (e: any) {
-      res.status(500).json({ success: false, error: e?.message || 'Eroare preluare stare echipă autonomă.' });
-    }
-  });
-
-  app.post('/api/autonomous/bau/start', requireAdmin, async (_req, res) => {
-    try {
-      const started = await startBauAutonomy('Alexandru (Catedră)', persistSettingWithLocalFallback);
-      const cycleResult = await runBauAutonomousCycle(buildBauCycleDeps());
-      res.json({
-        success: true,
-        dbOk: started.dbOk,
-        bau: cycleResult.state,
-        problemsFound: cycleResult.problemsFound,
-        repairsPerformed: cycleResult.repairsPerformed,
-        proposalCycleId: cycleResult.proposalCycleId || null,
-      });
-    } catch (e: any) {
-      res.status(500).json({ success: false, error: sanitizeProviderError(e?.message || 'Eroare la pornirea Bau.') });
-    }
-  });
-
-  app.post('/api/autonomous/bau/pause', requireAdmin, async (_req, res) => {
-    try {
-      const paused = await pauseBauAutonomy('Alexandru (Catedră)', persistSettingWithLocalFallback);
-      addWaLog('⏸️ Bau și autonomia clasei au fost puse pe Pauză de proprietar (WhatsApp/Telegram continuă normal).');
-      res.json({
-        success: true,
-        dbOk: paused.dbOk,
-        bau: paused.state,
-      });
-    } catch (e: any) {
-      res.status(500).json({ success: false, error: sanitizeProviderError(e?.message || 'Eroare la punerea pe pauză a lui Bau.') });
-    }
-  });
-
-  app.post('/api/autonomous/bau/task', requireAdmin, async (req, res) => {
-    try {
-      const taskType = (req.body?.taskType || 'verify_all') as 'verify_all' | 'test_media' | 'check_commits' | 'propose_feature';
-      const safety = validateBauActionSafety({
-        actionType: taskType,
-        targetPaths: Array.isArray(req.body?.targetPaths) ? req.body.targetPaths : [],
-        description: String(req.body?.description || ''),
-        codeContent: String(req.body?.codeContent || ''),
-        externalUrl: req.body?.externalUrl ? String(req.body.externalUrl) : undefined,
-        explicitOwnerApproval: Boolean(req.body?.explicitOwnerApproval),
-        workspaceRoot: __dirname,
-      });
-      if (!safety.allowed) {
-        return res.status(403).json({
-          success: false,
-          blockedCategory: safety.blockedCategory,
-          error: safety.reason || 'Zonă interzisă fără aprobare separată.',
-        });
-      }
-
-      if (taskType === 'test_media') {
-        const providers = getWorldAiProvidersStatus();
-        const mediaReport = await runBauMediaPipelineDiagnostic({
-          hasVisionProvider: () => providers.some((p) => p.isDirectKeyConfigured && p.capabilities?.includes('vision')),
-          hasSpeechConfigured: () => Boolean(process.env.OPENAI_API_KEY?.trim()),
-          persistSetting: persistSettingWithLocalFallback,
-        });
-        addClassroomDiscussion({
-          sender: 'Bau (Orchestrator Autonom)',
-          senderRole: 'Diagnostic Media Poze/Video/Audio',
-          message: `Test media real: Foto=${mediaReport.photo.status}, Video=${mediaReport.video.status}, Audio=${mediaReport.audio.status}.`,
-          verdict: 'VERIFICAT',
-        });
-        await persistSettingWithLocalFallback('autonomous_classroom_discussions', JSON.stringify(getClassroomDiscussions()), getClassroomDiscussions(), 'autonomous_classroom_discussions');
-        return res.json({ success: true, taskType, mediaReport, bau: getBauStatusSnapshot() });
-      }
-
-      if (taskType === 'check_commits') {
-        const repoSlug = process.env.GITHUB_REPO || 'savinalexandru2002-prog/Watap-asistent-';
-        const commitReport = await runBauCommitVerification({
-          checkGithub: () => checkLatestGithubRepoCommit(repoSlug, getAllGitHubTokens()),
-          workspaceRoot: __dirname,
-          persistSetting: persistSettingWithLocalFallback,
-        });
-        return res.json({ success: true, taskType, commitReport, bau: getBauStatusSnapshot() });
-      }
-
-      if (taskType === 'propose_feature') {
-        const deps = buildBauCycleDeps();
-        const desc = sanitizeTextForClassroom(String(req.body?.description || 'Funcție nouă solicitată pentru Alexia'));
-        if (deps.onProposalCreated) {
-          deps.onProposalCreated({
-            id: `bau-feat-${Date.now().toString(36)}`,
-            runAt: new Date().toISOString(),
-            level: autonomousCurrentLevel,
-            budgetLimit: autonomousDailyBudgetLimit,
-            budgetUsed: autonomousBudgetUsedToday,
-            verification: await getHonestSystemHealth(),
-            repairs: [],
-            teamProposal: {
-              proposer: { engine: getBauStatusSnapshot().lastModelUsed || 'Bau Orchestrator', role: 'Propunere Funcție Nouă', output: desc, durationMs: 0 },
-              reviewer: { engine: 'Remy Verificator', role: 'Verificator Intern', output: 'NEVERIFICAT până la aprobare și aplicare cu teste.', durationMs: 0 },
-              safetyChecker: { engine: 'Bau Safety Guard', role: 'Confinement', output: 'Validat în workspace sigur (zone interzise protejate).', durationMs: 0 },
-              langChecker: { engine: 'Română', role: 'Claritate', output: 'Verificat', durationMs: 0 },
-              taskSummary: `Propunere funcție nouă (${desc.slice(0, 120)}) — neaplicată`,
-              whatChanges: desc,
-              why: 'Solicitare sigură prin Bau (necesită aprobare la Catedră + backup + teste + rollback).',
-              filesTouched: Array.isArray(req.body?.targetPaths) ? req.body.targetPaths : [],
-              riskLevel: 'low',
-              targetFile: (Array.isArray(req.body?.targetPaths) && req.body.targetPaths[0]) || 'Propunere la Catedră',
-              diffSnippet: 'Așteaptă aprobarea explicită a lui Alexandru înainte de orice scriere pe disc.',
-              safePatch: null,
-            },
-            remyVerdict: {
-              engine: 'Remy Verificator (Subșef)',
-              verdict: 'NEVERIFICAT',
-              status: 'NEVERIFICAT',
-              isRealMuse: false,
-              proof: { testsRun: [], errorCode: 'AȘTEAPTĂ_APROBARE', verifiedAt: new Date().toISOString() },
-              explanation: 'Nicio modificare de cod nu se aplică fără aprobare, backup, teste reale și rollback automat.',
-              checks: {
-                honestHealthPassed: 'NEVERIFICAT',
-                noFakeAisPassed: true,
-                noSecretsInLogsPassed: true,
-                noBaileysOrEnvInGitPassed: 'NEVERIFICAT',
-                noSwarmAbusePassed: autonomousBudgetUsedToday <= autonomousDailyBudgetLimit,
-              },
-              durationMs: 0,
-            },
-            testsPassed: true,
-            approvalStatus: 'pending_user_approval',
-            applied: false,
-            rolledBack: false,
-          });
-        }
-        return res.json({ success: true, taskType, bau: getBauStatusSnapshot(), cycle: latestAutonomousCycle });
-      }
-
-      const cycleResult = await runBauAutonomousCycle(buildBauCycleDeps());
-      res.json({
-        success: cycleResult.ok,
-        skipped: cycleResult.skipped,
-        busy: cycleResult.busy,
-        reason: cycleResult.reason,
-        bau: cycleResult.state,
-        problemsFound: cycleResult.problemsFound,
-        repairsPerformed: cycleResult.repairsPerformed,
-        proposalCycleId: cycleResult.proposalCycleId || null,
-      });
-    } catch (e: any) {
-      res.status(500).json({ success: false, error: sanitizeProviderError(e?.message || 'Eroare sarcină Bau.') });
-    }
+  // Autonomous Team, Bau & Remy Endpoints (shared real route handler module)
+  registerBauAndStatusRoutes(app, requireAdmin, {
+    getBauCycleDeps: buildBauCycleDeps,
+    persistSetting: persistSettingWithLocalFallback,
+    logAction: (msg) => addWaLog(msg),
+    getHonestSystemHealth,
+    getProvidersStatus: getWorldAiProvidersStatus,
+    getAllGitHubTokens,
+    checkLatestGithubCommit: checkLatestGithubRepoCommit,
+    runCodeChecks: runRealCodeVerificationChecks,
+    getTodayKey: () => getBucharestDateKey(),
+    runDeferredDailyCycle: () => runAutonomousDailyCycle(false),
+    getStatusExtras: async () => ({
+      level: autonomousCurrentLevel,
+      budgetLimit: autonomousDailyBudgetLimit,
+      budgetUsed: autonomousBudgetUsedToday,
+      consecutiveGoodDays,
+      lastKnownGithubSha,
+      pendingGithubUpdate,
+      trackingStartedAt: autonomousTrackingStartedAt,
+      lastRollbackAt: autonomousLastRollbackAt,
+      history: autonomousCyclesHistory,
+      dailyJournal: dailyJournal.slice(0, 30),
+      repairHistory: autoHealHistory.slice(0, 25),
+      unsyncedDbKeys: getUnsyncedSettingKeys(),
+    }),
+    onProposalCreated: (cycleObj) => {
+      latestAutonomousCycle = cycleObj;
+      autonomousCyclesHistory.unshift(cycleObj);
+      if (autonomousCyclesHistory.length > 50) autonomousCyclesHistory.pop();
+      void persistSettingWithLocalFallback('autonomous_daily_cycle', JSON.stringify(cycleObj), cycleObj, 'autonomous_daily_cycle');
+      void persistSettingWithLocalFallback('autonomous_cycles_history', JSON.stringify(autonomousCyclesHistory), autonomousCyclesHistory, 'autonomous_cycles_history');
+    },
+    getLatestCycle: () => latestAutonomousCycle,
+    getLevel: () => autonomousCurrentLevel,
+    getBudgetLimit: () => autonomousDailyBudgetLimit,
+    getBudgetUsed: () => autonomousBudgetUsedToday,
+    hasSpeechConfigured: () => Boolean(process.env.OPENAI_API_KEY?.trim()),
+    workspaceRoot: __dirname,
   });
 
   app.get('/api/github/status', requireAdmin, async (_req, res) => {
@@ -7323,7 +7284,14 @@ Text de tradus:
     console.log(`Server running on http://localhost:${port}`);
     // Warm up DB pool once before concurrent subsystem DB reads to avoid cold-start timeout thundering herd
     await warmDbPoolOnce().catch(() => {});
-    loadAutonomousPersistedState().catch(() => {});
+    await loadAutonomousPersistedState().catch(() => {});
+    await resumeBauLoopOnStartupIfEnabled({
+      getBauCycleDeps: buildBauCycleDeps,
+      getTodayKey: () => getBucharestDateKey(),
+      runDeferredDailyCycle: () => runAutonomousDailyCycle(false),
+      persistSetting: persistSettingWithLocalFallback,
+      logAction: (msg) => addWaLog(msg),
+    }).catch(() => {});
     initWhatsAppSocket().catch(() => {});
     autoStartZrokIfConfigured(Number(port)).catch(() => {});
     watchdogTimerStarted = true;
@@ -7576,14 +7544,20 @@ Text de tradus:
         },
         onBauStartCommand: async (senderName) => {
           const started = await startBauAutonomy(`Telegram (${senderName})`, persistSettingWithLocalFallback);
+          const todayKey = getBucharestDateKey();
+          if (getDeferredDailyCycleDate() === todayKey) {
+            await setDeferredDailyCycleDate(null, persistSettingWithLocalFallback);
+            await runAutonomousDailyCycle(false).catch(() => {});
+          }
           const cycleResult = await runBauAutonomousCycle(buildBauCycleDeps()).catch(() => null);
+          startBauContinuousLoop(buildBauCycleDeps, { runImmediately: false });
           const st = cycleResult?.state || started.state;
-          return `▶️ Bau PORNIT (${st.statusLabel}).${cycleResult?.problemsFound?.length ? ` Probleme găsite: ${cycleResult.problemsFound.join('; ')}` : ' Verificare pornită fără probleme critice.'}`;
+          return `▶️ Bau PORNIT continuu (${st.statusLabel}).${cycleResult?.problemsFound?.length ? ` Probleme găsite: ${cycleResult.problemsFound.join('; ')}` : ' Verificare pornită fără probleme critice.'}`;
         },
         onBauPauseCommand: async (senderName) => {
           const paused = await pauseBauAutonomy(`Telegram (${senderName})`, persistSettingWithLocalFallback);
-          addWaLog('⏸️ Bau a fost pus pe Pauză din Telegram (/bau_pauza). WhatsApp/Telegram continuă normal.');
-          return `⏸️ Bau a fost pus pe PAUZĂ (${paused.state.statusLabel}). Răspunsurile WhatsApp și Telegram continuă normal.`;
+          addWaLog('⏸️ Bau a fost pus pe Pauză din Telegram (/bau_pauza). WhatsApp/Telegram și alertele continuă normal.');
+          return `⏸️ Bau a fost pus pe PAUZĂ (${paused.state.statusLabel}). Răspunsurile WhatsApp, Telegram și alertele continuă normal.`;
         },
         onStageRewriteCode: async ({ filePath, codeContent }) => {
           const safety = validateTelegramCodeWriteSafety(__dirname, filePath, codeContent);
