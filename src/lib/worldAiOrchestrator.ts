@@ -707,16 +707,89 @@ async function discoverValidPollinationsModels(): Promise<{ models: string[]; ca
   }
 }
 
+export interface BudgetAttemptTracker {
+  count: number;
+  limit?: number;
+}
+
+function canSpendBudget(tracker: BudgetAttemptTracker | undefined, needed: number = 1): boolean {
+  if (!tracker || typeof tracker.limit !== 'number') return true;
+  return tracker.count + needed <= Math.max(0, Math.floor(tracker.limit));
+}
+
+function tryReserveBudgetCall(tracker: BudgetAttemptTracker | undefined, needed: number = 1): boolean {
+  if (!canSpendBudget(tracker, needed)) return false;
+  if (tracker) tracker.count += needed;
+  return true;
+}
+
+export function getFreshPollinationsNegativeCache(): {
+  passed: boolean;
+  testedAt: string;
+  error?: string;
+  errorCode?: string;
+  statusCode?: string;
+} | null {
+  const existing = providerVerificationMap.get('opensource');
+  if (!existing || existing.passed || !existing.testedAt) return null;
+  const ageMs = Date.now() - new Date(existing.testedAt).getTime();
+  if (ageMs >= 0 && ageMs < POLLINATIONS_NEGATIVE_CACHE_MS) {
+    return existing;
+  }
+  return null;
+}
+
 export async function callPollinationsDirectDetailed(
   prompt: string,
-  systemInstruction?: string
+  systemInstruction?: string,
+  options?: {
+    budget?: BudgetAttemptTracker;
+    maxBudgetCalls?: number;
+    bypassNegativeCache?: boolean;
+  }
 ): Promise<OpenAICallOutcome> {
+  if (!options?.bypassNegativeCache) {
+    const neg = getFreshPollinationsNegativeCache();
+    if (neg) {
+      const codeStr = neg.errorCode || neg.statusCode || '';
+      const statusMatch = codeStr.match(/\b(\d{3})\b/);
+      return {
+        text: null,
+        status: statusMatch ? Number(statusMatch[1]) : undefined,
+        error: neg.error || `Pollinations în cache negativ (${codeStr || 'eroare recentă'}, 5m)`,
+        attemptedCalls: 0,
+      };
+    }
+  }
+
+  const localTracker: BudgetAttemptTracker | undefined = options?.budget
+    ? options.budget
+    : typeof options?.maxBudgetCalls === 'number'
+    ? { count: 0, limit: Math.max(0, Math.floor(options.maxBudgetCalls)) }
+    : undefined;
+
+  if (localTracker && !canSpendBudget(localTracker, 1)) {
+    return {
+      text: null,
+      error: 'Buget AI atins (Pollinations oprit la plafon)',
+      attemptedCalls: 0,
+    };
+  }
+
   const fullPrompt = systemInstruction ? `${systemInstruction}\n\n${prompt}` : prompt;
   let lastStatus: number | undefined;
   let lastError: string | undefined;
   let totalAttempts = 0;
 
   const tryOpenAiPost = async (modelName: string, timeoutMs: number = 5000): Promise<OpenAICallOutcome> => {
+    if (!tryReserveBudgetCall(localTracker, 1)) {
+      return {
+        text: null,
+        status: lastStatus,
+        error: lastError || 'Buget AI atins (Pollinations oprit la plafon)',
+        attemptedCalls: totalAttempts,
+      };
+    }
     totalAttempts += 1;
     try {
       const res = await fetch('https://text.pollinations.ai/openai', {
@@ -754,37 +827,43 @@ export async function callPollinationsDirectDetailed(
   // 1. Primary OpenAI-compatible POST candidate
   const primaryOut = await tryOpenAiPost('openai', 5000);
   if (primaryOut.text) {
-    return { ...primaryOut, attemptedCalls: Math.max(1, totalAttempts) };
+    return { ...primaryOut, attemptedCalls: totalAttempts };
   }
   if (primaryOut.status !== undefined) lastStatus = primaryOut.status;
   if (primaryOut.error) lastError = primaryOut.error;
 
-  // If alias 'openai' returned HTTP 400 (model invalid), HTTP 402 (quota/limit), or timeout, query public /models catalog once and count it
+  // If alias 'openai' returned HTTP 400 (model invalid), HTTP 402 (quota/limit), or timeout, query public /models catalog once (if budget permits)
   let catalogModels: string[] = [];
   let catalogChecked = false;
-  if (primaryOut.status === 400 || primaryOut.status === 402 || primaryOut.error?.includes('timeout') || !primaryOut.text) {
-    const cat = await discoverValidPollinationsModels();
-    catalogModels = cat.models;
-    catalogChecked = true;
-    totalAttempts += cat.callsMade;
-    const postCandidates = primaryOut.error?.includes('timeout') ? catalogModels.slice(0, 1) : catalogModels;
-    for (const altModel of postCandidates) {
-      const altOut = await tryOpenAiPost(altModel, 4000);
-      if (altOut.text) {
-        return { ...altOut, attemptedCalls: Math.max(1, totalAttempts) };
-      }
-      if (altOut.status !== undefined) {
-        lastStatus = altOut.status;
-      }
-      if (altOut.error) {
-        lastError = altOut.error;
+  if (
+    canSpendBudget(localTracker, 1) &&
+    (primaryOut.status === 400 || primaryOut.status === 402 || primaryOut.error?.includes('timeout') || !primaryOut.text)
+  ) {
+    if (tryReserveBudgetCall(localTracker, 1)) {
+      const cat = await discoverValidPollinationsModels();
+      catalogModels = cat.models;
+      catalogChecked = true;
+      totalAttempts += cat.callsMade;
+      const postCandidates = primaryOut.error?.includes('timeout') ? catalogModels.slice(0, 1) : catalogModels;
+      for (const altModel of postCandidates) {
+        if (!canSpendBudget(localTracker, 1)) break;
+        const altOut = await tryOpenAiPost(altModel, 4000);
+        if (altOut.text) {
+          return { ...altOut, attemptedCalls: totalAttempts };
+        }
+        if (altOut.status !== undefined) {
+          lastStatus = altOut.status;
+        }
+        if (altOut.error) {
+          lastError = altOut.error;
+        }
       }
     }
   }
 
   // 2. Last reserve GET endpoint — use catalog model(s), NEVER hardcoded 'openai'
   let getModelsToTry = catalogModels;
-  if (!catalogChecked) {
+  if (!catalogChecked && canSpendBudget(localTracker, 1) && tryReserveBudgetCall(localTracker, 1)) {
     const cat = await discoverValidPollinationsModels().catch(() => ({ models: [], callsMade: 0 }));
     getModelsToTry = cat.models;
     totalAttempts += cat.callsMade;
@@ -794,6 +873,7 @@ export async function callPollinationsDirectDetailed(
   const encoded = encodeURIComponent(fullPrompt);
 
   for (const getModel of effectiveGetModels) {
+    if (!tryReserveBudgetCall(localTracker, 1)) break;
     totalAttempts += 1;
     try {
       const getRes = await fetch(
@@ -812,7 +892,7 @@ export async function callPollinationsDirectDetailed(
           !rawText.includes('"status":400') &&
           !rawText.includes('402')
         ) {
-          return { text: rawText.trim(), status: getRes.status, attemptedCalls: Math.max(1, totalAttempts) };
+          return { text: rawText.trim(), status: getRes.status, attemptedCalls: totalAttempts };
         }
       } else {
         if (lastStatus === undefined) {
@@ -837,7 +917,7 @@ export async function callPollinationsDirectDetailed(
     text: null,
     status: lastStatus,
     error: `Pollinations endpoint indisponibil (${lastError || (lastStatus ? `HTTP ${lastStatus}` : 'timeout')})`,
-    attemptedCalls: Math.max(1, totalAttempts),
+    attemptedCalls: totalAttempts,
   };
 }
 
@@ -870,7 +950,7 @@ export async function ensurePollinationsProbed(force: boolean = false): Promise<
   if (pollinationsProbeInFlight) return pollinationsProbeInFlight;
   pollinationsProbeInFlight = (async () => {
     try {
-      const out = await callPollinationsDirectDetailed('Spune doar OK.');
+      const out = await callPollinationsDirectDetailed('Spune doar OK.', undefined, { bypassNegativeCache: true });
       if (out.text) {
         markProviderTestResult('opensource', true, undefined, `HTTP ${out.status || 200}`);
       } else {
@@ -891,17 +971,24 @@ export async function ensurePollinationsProbed(force: boolean = false): Promise<
 
 export async function callOpenSourcePollinationsDetailed(
   prompt: string,
-  systemInstruction?: string
+  systemInstruction?: string,
+  options?: { budget?: BudgetAttemptTracker; maxBudgetCalls?: number }
 ): Promise<OpenAICallOutcome> {
   if (process.env.OLLAMA_HOST?.trim()) {
-    const ollama = await callOllamaApi(prompt, systemInstruction);
-    if (ollama) return { text: ollama, status: 200, attemptedCalls: 1 };
+    if (canSpendBudget(options?.budget, 1) && (options?.maxBudgetCalls === undefined || options.maxBudgetCalls >= 1)) {
+      if (tryReserveBudgetCall(options?.budget, 1)) {
+        const ollama = await callOllamaApi(prompt, systemInstruction);
+        if (ollama) return { text: ollama, status: 200, attemptedCalls: 1 };
+      }
+    } else {
+      return { text: null, error: 'Buget AI atins (Ollama/Pollinations oprit)', attemptedCalls: 0 };
+    }
   }
 
-  const poll = await callPollinationsDirectDetailed(prompt, systemInstruction);
+  const poll = await callPollinationsDirectDetailed(prompt, systemInstruction, options);
   if (poll.text) {
     markProviderTestResult('opensource', true, undefined, `HTTP ${poll.status || 200}`);
-  } else {
+  } else if ((poll.attemptedCalls || 0) > 0) {
     const code = poll.status ? `HTTP ${poll.status}` : poll.error?.toLowerCase().includes('timeout') ? 'timeout' : extractErrorCodeFromMessage(poll.error) || 'eșuat';
     markProviderTestResult('opensource', false, poll.error || code, code);
   }
@@ -910,9 +997,10 @@ export async function callOpenSourcePollinationsDetailed(
 
 async function callOpenSourcePollinations(
   prompt: string,
-  systemInstruction?: string
+  systemInstruction?: string,
+  options?: { budget?: BudgetAttemptTracker; maxBudgetCalls?: number }
 ): Promise<string | null> {
-  const out = await callOpenSourcePollinationsDetailed(prompt, systemInstruction);
+  const out = await callOpenSourcePollinationsDetailed(prompt, systemInstruction, options);
   return out.text;
 }
 
@@ -966,17 +1054,29 @@ export function getAllGeminiKeys(): string[] {
 export async function callGitHubModelsDirectOnly(
   prompt: string,
   systemInstruction?: string,
-  preferredModel: string = 'openai/gpt-4o-mini'
+  preferredModel: string = 'openai/gpt-4o-mini',
+  options?: { budget?: BudgetAttemptTracker; maxBudgetCalls?: number }
 ): Promise<{
   text: string | null;
   modelUsed?: string;
   errorCode?: string;
   diagnostics?: GithubModelDiagnosticEntry[];
+  attemptedCalls?: number;
 }> {
   const tokens = getAllGitHubTokens();
   if (tokens.length === 0) {
     lastGithubDiagnostics = [];
-    return { text: null, errorCode: 'neconfigurat', diagnostics: [] };
+    return { text: null, errorCode: 'neconfigurat', diagnostics: [], attemptedCalls: 0 };
+  }
+
+  const localBudget: BudgetAttemptTracker | undefined = options?.budget
+    ? options.budget
+    : typeof options?.maxBudgetCalls === 'number'
+    ? { count: 0, limit: Math.max(0, Math.floor(options.maxBudgetCalls)) }
+    : undefined;
+
+  if (localBudget && !canSpendBudget(localBudget, 1)) {
+    return { text: null, errorCode: 'BUGET_DEPASIT', diagnostics: [], attemptedCalls: 0 };
   }
 
   const rawBare = preferredModel.includes('/') ? preferredModel.split('/').slice(1).join('/') : preferredModel;
@@ -1013,15 +1113,20 @@ export async function callGitHubModelsDirectOnly(
 
   const diagnostics: GithubModelDiagnosticEntry[] = [];
   let lastCode = 'error';
+  let budgetHit = false;
 
-  for (let tokenIdx = 0; tokenIdx < tokens.length; tokenIdx++) {
+  for (let tokenIdx = 0; tokenIdx < tokens.length && !budgetHit; tokenIdx++) {
     const token = tokens[tokenIdx];
     const tokenLabel = `Token #${tokenIdx + 1}`;
     let tokenDead = false;
 
     for (const cfg of endpointConfigs) {
-      if (tokenDead) break;
+      if (tokenDead || budgetHit) break;
       for (const m of cfg.models) {
+        if (!tryReserveBudgetCall(localBudget, 1)) {
+          budgetHit = true;
+          break;
+        }
         const out = await callOpenAICompatibleDetailed(
           cfg.endpoint,
           token,
@@ -1041,7 +1146,7 @@ export async function callGitHubModelsDirectOnly(
 
         if (out.text) {
           lastGithubDiagnostics = diagnostics.slice(-20);
-          return { text: out.text, modelUsed: `github/${m}`, diagnostics: lastGithubDiagnostics };
+          return { text: out.text, modelUsed: `github/${m}`, diagnostics: lastGithubDiagnostics, attemptedCalls: diagnostics.length };
         }
 
         const status = out.status;
@@ -1058,7 +1163,7 @@ export async function callGitHubModelsDirectOnly(
   }
 
   lastGithubDiagnostics = diagnostics.slice(-20);
-  return { text: null, errorCode: lastCode, diagnostics: lastGithubDiagnostics };
+  return { text: null, errorCode: lastCode, diagnostics: lastGithubDiagnostics, attemptedCalls: diagnostics.length };
 }
 
 export async function callGitHubModelsApi(
@@ -1079,27 +1184,27 @@ export async function callGeminiSafe(
   unavailableIds: Set<string>,
   prompt: string,
   systemInstruction?: string,
-  attemptCounter?: { count: number }
+  attemptCounter?: BudgetAttemptTracker
 ): Promise<{ text: string; modelId: string } | null> {
-  const bump = (n: number = 1) => {
-    if (attemptCounter) attemptCounter.count += n;
-  };
   const keys = getAllGeminiKeys();
   const allInCooldown = keys.length > 0 && keys.every((k) => isGeminiKeyInCooldown(k));
   if (allInCooldown) {
     markProviderTestResult('gemini', false, 'Toate cheile Gemini sunt în cooldown temporar (HTTP 429)', 'HTTP 429');
-    const ghDirect = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'gpt-4o');
-    bump(Math.max(1, ghDirect.diagnostics?.length || 1));
-    if (ghDirect.text) {
-      markProviderTestResult('github', true);
-      return { text: ghDirect.text, modelId: 'github/models-failover (Quota Limit Protected)' };
+    if (canSpendBudget(attemptCounter, 1)) {
+      const ghDirect = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'gpt-4o', { budget: attemptCounter });
+      if (ghDirect.text) {
+        markProviderTestResult('github', true);
+        return { text: ghDirect.text, modelId: 'github/models-failover (Quota Limit Protected)' };
+      }
     }
-    bump(1);
-    const openRes = await callOpenSourcePollinations(prompt, systemInstruction);
-    if (openRes) {
-      markProviderTestResult('opensource', true);
-      return { text: openRes, modelId: 'opensource/pollinations-failover' };
+    if (canSpendBudget(attemptCounter, 1)) {
+      const openRes = await callOpenSourcePollinations(prompt, systemInstruction, { budget: attemptCounter });
+      if (openRes) {
+        markProviderTestResult('opensource', true);
+        return { text: openRes, modelId: 'opensource/pollinations-failover' };
+      }
     }
+    return null;
   }
 
   const clientEntries: { client: GoogleGenAI; key?: string; keyLabel: string }[] = [];
@@ -1124,10 +1229,15 @@ export async function callGeminiSafe(
   const diagBatch: GeminiModelDiagnosticEntry[] = [];
   let lastFailureSummary = '';
   let lastFailureCode = '';
+  let budgetReached = false;
 
   for (const { client, key, keyLabel } of clientEntries) {
+    if (budgetReached) break;
     for (const modelId of list) {
-      bump(1);
+      if (!tryReserveBudgetCall(attemptCounter, 1)) {
+        budgetReached = true;
+        break;
+      }
       try {
         const res = await client.models.generateContent({
           model: modelId,
@@ -1191,23 +1301,25 @@ export async function callGeminiSafe(
     markProviderTestResult(
       'gemini',
       false,
-      lastFailureSummary || 'Gemini nu a returnat răspuns',
+      lastFailureSummary || (budgetReached ? 'Buget atins înainte de finalizarea failoverului Gemini' : 'Gemini nu a returnat răspuns'),
       lastFailureCode || 'eșuat'
     );
   }
 
-  const ghFallbackDirect = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'gpt-4o');
-  bump(Math.max(1, ghFallbackDirect.diagnostics?.length || 1));
-  if (ghFallbackDirect.text) {
-    markProviderTestResult('github', true);
-    return { text: ghFallbackDirect.text, modelId: 'github/models-failover' };
+  if (canSpendBudget(attemptCounter, 1)) {
+    const ghFallbackDirect = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'gpt-4o', { budget: attemptCounter });
+    if (ghFallbackDirect.text) {
+      markProviderTestResult('github', true);
+      return { text: ghFallbackDirect.text, modelId: 'github/models-failover' };
+    }
   }
 
-  bump(1);
-  const openFallback = await callOpenSourcePollinations(prompt, systemInstruction);
-  if (openFallback) {
-    markProviderTestResult('opensource', true);
-    return { text: openFallback, modelId: 'opensource/pollinations-failover' };
+  if (canSpendBudget(attemptCounter, 1)) {
+    const openFallback = await callOpenSourcePollinations(prompt, systemInstruction, { budget: attemptCounter });
+    if (openFallback) {
+      markProviderTestResult('opensource', true);
+      return { text: openFallback, modelId: 'opensource/pollinations-failover' };
+    }
   }
 
   return null;
@@ -1219,19 +1331,20 @@ async function invokeSingleWorldProvider(
   systemInstruction: string | undefined,
   ai: GoogleGenAI | null,
   unavailableIds: Set<string>,
-  attemptCounter?: { count: number }
+  attemptCounter?: BudgetAttemptTracker
 ): Promise<{ text: string; modelUsed: string; direct: boolean } | null> {
-  const bump = (n: number = 1) => {
-    if (attemptCounter) attemptCounter.count += n;
-  };
   const openRouterKey = process.env.OPENROUTER_API_KEY;
   const isDynamicDiscovered = provider.startsWith('net:') || provider.includes('/');
   const dynamicSlug = provider.startsWith('net:') ? provider.slice(4) : provider;
 
+  if (!canSpendBudget(attemptCounter, 1)) {
+    return null;
+  }
+
   try {
     if (isDynamicDiscovered) {
       if (openRouterKey && dynamicSlug.includes('/')) {
-        bump(1);
+        if (!tryReserveBudgetCall(attemptCounter, 1)) return null;
         const text = await callOpenAICompatible(
           'https://openrouter.ai/api/v1/chat/completions',
           openRouterKey,
@@ -1265,6 +1378,7 @@ async function invokeSingleWorldProvider(
     }
 
     if (provider === 'openai' && process.env.OPENAI_API_KEY) {
+      if (!tryReserveBudgetCall(attemptCounter, 1)) return null;
       const out = await callOpenAICompatibleDetailed(
         'https://api.openai.com/v1/chat/completions',
         process.env.OPENAI_API_KEY,
@@ -1282,6 +1396,7 @@ async function invokeSingleWorldProvider(
     }
 
     if (provider === 'claude' && process.env.ANTHROPIC_API_KEY) {
+      if (!tryReserveBudgetCall(attemptCounter, 1)) return null;
       const out = await callAnthropicDirectDetailed(process.env.ANTHROPIC_API_KEY, prompt, systemInstruction);
       if (out.text) {
         markProviderTestResult('claude', true);
@@ -1293,6 +1408,7 @@ async function invokeSingleWorldProvider(
     }
 
     if (provider === 'deepseek' && process.env.DEEPSEEK_API_KEY) {
+      if (!tryReserveBudgetCall(attemptCounter, 1)) return null;
       const out = await callOpenAICompatibleDetailed(
         'https://api.deepseek.com/chat/completions',
         process.env.DEEPSEEK_API_KEY,
@@ -1310,6 +1426,7 @@ async function invokeSingleWorldProvider(
     }
 
     if (provider === 'groq' && process.env.GROQ_API_KEY) {
+      if (!tryReserveBudgetCall(attemptCounter, 1)) return null;
       const out = await callOpenAICompatibleDetailed(
         'https://api.groq.com/openai/v1/chat/completions',
         process.env.GROQ_API_KEY,
@@ -1327,6 +1444,7 @@ async function invokeSingleWorldProvider(
     }
 
     if (provider === 'cerebras' && process.env.CEREBRAS_API_KEY) {
+      if (!tryReserveBudgetCall(attemptCounter, 1)) return null;
       const out = await callOpenAICompatibleDetailed(
         'https://api.cerebras.ai/v1/chat/completions',
         process.env.CEREBRAS_API_KEY,
@@ -1346,6 +1464,7 @@ async function invokeSingleWorldProvider(
     if (provider === 'huggingface') {
       const hfToken = process.env.HUGGINGFACE_API_KEY || process.env.HF_TOKEN;
       if (hfToken) {
+        if (!tryReserveBudgetCall(attemptCounter, 1)) return null;
         const out = await callOpenAICompatibleDetailed(
           'https://router.huggingface.co/v1/chat/completions',
           hfToken,
@@ -1366,6 +1485,7 @@ async function invokeSingleWorldProvider(
     }
 
     if (provider === 'mistral' && process.env.MISTRAL_API_KEY) {
+      if (!tryReserveBudgetCall(attemptCounter, 1)) return null;
       const out = await callOpenAICompatibleDetailed(
         'https://api.mistral.ai/v1/chat/completions',
         process.env.MISTRAL_API_KEY,
@@ -1383,6 +1503,7 @@ async function invokeSingleWorldProvider(
     }
 
     if (provider === 'xai' && process.env.XAI_API_KEY) {
+      if (!tryReserveBudgetCall(attemptCounter, 1)) return null;
       const out = await callOpenAICompatibleDetailed(
         'https://api.x.ai/v1/chat/completions',
         process.env.XAI_API_KEY,
@@ -1400,6 +1521,7 @@ async function invokeSingleWorldProvider(
     }
 
     if (provider === 'perplexity' && process.env.PERPLEXITY_API_KEY) {
+      if (!tryReserveBudgetCall(attemptCounter, 1)) return null;
       const out = await callOpenAICompatibleDetailed(
         'https://api.perplexity.ai/chat/completions',
         process.env.PERPLEXITY_API_KEY,
@@ -1430,6 +1552,7 @@ async function invokeSingleWorldProvider(
       };
       const orModel = orModelMap[provider];
       if (orModel) {
+        if (!tryReserveBudgetCall(attemptCounter, 1)) return null;
         const out = await callOpenAICompatibleDetailed(
           'https://openrouter.ai/api/v1/chat/completions',
           openRouterKey,
@@ -1449,6 +1572,7 @@ async function invokeSingleWorldProvider(
     }
 
     if (provider === 'openrouter' && openRouterKey) {
+      if (!tryReserveBudgetCall(attemptCounter, 1)) return null;
       const out = await callOpenAICompatibleDetailed(
         'https://openrouter.ai/api/v1/chat/completions',
         openRouterKey,
@@ -1467,18 +1591,19 @@ async function invokeSingleWorldProvider(
     }
 
     if (provider === 'github' && getAllGitHubTokens().length > 0) {
-      const gh = await callGitHubModelsDirectOnly(prompt, systemInstruction);
-      bump(Math.max(1, gh.diagnostics?.length || 1));
+      const gh = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'openai/gpt-4o-mini', { budget: attemptCounter });
       if (gh.text) {
         markProviderTestResult('github', true);
         return { text: gh.text, modelUsed: gh.modelUsed || 'GitHub Models AI', direct: true };
       }
-      markProviderTestResult('github', false, gh.errorCode || 'Tokenurile GitHub Models nu au răspuns', gh.errorCode);
+      if ((gh.attemptedCalls || 0) > 0) {
+        markProviderTestResult('github', false, gh.errorCode || 'Tokenurile GitHub Models nu au răspuns', gh.errorCode);
+      }
       return null;
     }
 
     if (provider === 'ollama') {
-      bump(1);
+      if (!tryReserveBudgetCall(attemptCounter, 1)) return null;
       const ol = await callOllamaApiDetailed(prompt, systemInstruction);
       if (ol.text) {
         markProviderTestResult('ollama', true);
@@ -1490,8 +1615,7 @@ async function invokeSingleWorldProvider(
     }
 
     if (provider === 'opensource') {
-      const openOut = await callOpenSourcePollinationsDetailed(prompt, systemInstruction);
-      bump(Math.max(1, openOut.attemptedCalls || 1));
+      const openOut = await callOpenSourcePollinationsDetailed(prompt, systemInstruction, { budget: attemptCounter });
       if (openOut.text) {
         return {
           text: openOut.text,
@@ -1505,6 +1629,7 @@ async function invokeSingleWorldProvider(
     if (provider === 'muse') {
       const museKey = process.env.MUSE_API_KEY || process.env.META_MUSE_TOKEN;
       if (museKey) {
+        if (!tryReserveBudgetCall(attemptCounter, 1)) return null;
         const out = await callOpenAICompatibleDetailed(
           'https://api.muse.ai/v1/chat/completions',
           museKey,
@@ -1583,7 +1708,10 @@ export async function runWorldAiSwarm(params: {
   ];
 
   const councilTaskFactories: Array<() => Promise<CouncilOpinion | null>> = [];
-  const swarmAttemptCounter = { count: 0 };
+  const swarmAttemptCounter: BudgetAttemptTracker = {
+    count: 0,
+    limit: typeof maxBudgetCalls === 'number' ? Math.max(0, Math.floor(maxBudgetCalls)) : undefined,
+  };
 
   for (const ext of directCandidates.filter((c) => c.configured)) {
     councilTaskFactories.push(() => {
@@ -1657,11 +1785,11 @@ export async function runWorldAiSwarm(params: {
       return Promise.race([
         callOpenSourcePollinationsDetailed(
           prompt,
-          'Răspunde scurt și la obiect în limba română (maxim 2-3 fraze) cu un punct de vedere practic.'
+          'Răspunde scurt și la obiect în limba română (maxim 2-3 fraze) cu un punct de vedere practic.',
+          { budget: swarmAttemptCounter }
         )
-          .then((out) => {
-            swarmAttemptCounter.count += Math.max(1, out.attemptedCalls || 1);
-            return out.text
+          .then((out) =>
+            out.text
               ? {
                   providerId: 'opensource',
                   providerName: 'Open-Weight Collective',
@@ -1671,17 +1799,11 @@ export async function runWorldAiSwarm(params: {
                   durationMs: Date.now() - tOpen,
                   direct: true,
                 }
-              : null;
-          })
-          .catch(() => {
-            swarmAttemptCounter.count += 1;
-            return null;
-          }),
+              : null
+          )
+          .catch(() => null),
         new Promise<null>((resolve) =>
-          setTimeout(() => {
-            swarmAttemptCounter.count += 1;
-            resolve(null);
-          }, 4500)
+          setTimeout(() => resolve(null), 4500)
         ),
       ]);
     });
@@ -1705,24 +1827,21 @@ export async function runWorldAiSwarm(params: {
   const councilTasks = selectedFactories.map((fn) => fn());
 
   const settled = await Promise.allSettled(councilTasks);
-  let attemptedCalls = Math.max(councilTasks.length, swarmAttemptCounter.count);
+  let attemptedCalls = swarmAttemptCounter.count;
   const opinions: CouncilOpinion[] = settled
     .map((r) => (r.status === 'fulfilled' ? r.value : null))
     .filter((x): x is CouncilOpinion => Boolean(x && x.text));
 
   if (opinions.length === 0) {
-    const canEmergencyCall = typeof maxBudgetCalls !== 'number' || swarmAttemptCounter.count < maxBudgetCalls;
     let fallbackEmergency: string | null = null;
-    if (canEmergencyCall) {
-      const ghEmergency = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'gpt-4o');
-      swarmAttemptCounter.count += Math.max(1, ghEmergency.diagnostics?.length || 1);
+    if (canSpendBudget(swarmAttemptCounter, 1)) {
+      const ghEmergency = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'gpt-4o', { budget: swarmAttemptCounter });
       fallbackEmergency = ghEmergency.text;
-      if (!fallbackEmergency && (typeof maxBudgetCalls !== 'number' || swarmAttemptCounter.count < maxBudgetCalls)) {
-        const openEmerg = await callOpenSourcePollinationsDetailed(prompt, systemInstruction);
-        swarmAttemptCounter.count += Math.max(1, openEmerg.attemptedCalls || 1);
+      if (!fallbackEmergency && canSpendBudget(swarmAttemptCounter, 1)) {
+        const openEmerg = await callOpenSourcePollinationsDetailed(prompt, systemInstruction, { budget: swarmAttemptCounter });
         fallbackEmergency = openEmerg.text;
       }
-      attemptedCalls = Math.max(attemptedCalls, swarmAttemptCounter.count);
+      attemptedCalls = swarmAttemptCounter.count;
     }
     if (fallbackEmergency) {
       return {
@@ -1735,7 +1854,7 @@ export async function runWorldAiSwarm(params: {
       };
     }
     const failErr: any = new Error('Niciun motor AI nu este disponibil momentan pentru a genera un răspuns.');
-    failErr.attemptedCalls = Math.max(1, attemptedCalls);
+    failErr.attemptedCalls = Math.max(0, attemptedCalls);
     throw failErr;
   }
 
@@ -1752,7 +1871,7 @@ export async function runWorldAiSwarm(params: {
   }
 
   // Synthesize consensus answer combining all gathered AI opinions only when budget allows
-  const canSynthesize = typeof maxBudgetCalls !== 'number' || attemptedCalls < maxBudgetCalls;
+  const canSynthesize = canSpendBudget(swarmAttemptCounter, 1);
   const synthesisInput = opinions
     .map((op, i) => `[${i + 1}. ${op.providerName} · ${op.role}]: ${op.text}`)
     .join('\n\n');
@@ -1771,7 +1890,7 @@ export async function runWorldAiSwarm(params: {
       synthSys,
       swarmAttemptCounter
     );
-    attemptedCalls = Math.max(attemptedCalls + 1, swarmAttemptCounter.count);
+    attemptedCalls = swarmAttemptCounter.count;
     finalText = synthRes?.text || opinions[0].text;
   }
   const enginesUsed = opinions.map((o) => o.providerName);
@@ -1790,7 +1909,7 @@ export async function runWorldAiSwarm(params: {
 export interface RotationCandidate {
   id: string;
   configured: boolean;
-  execute: () => Promise<{ text: string | null; modelUsed: string; status?: number; error?: string; attemptedCalls?: number }>;
+  execute: (remainingBudgetCalls?: number) => Promise<{ text: string | null; modelUsed: string; status?: number; error?: string; attemptedCalls?: number }>;
 }
 
 /**
@@ -1800,7 +1919,8 @@ export interface RotationCandidate {
  */
 export async function executeAiRotationChain(
   candidates: RotationCandidate[],
-  cooldownDurationMs: number = 60_000
+  cooldownDurationMs: number = 60_000,
+  maxBudgetCalls?: number
 ): Promise<{
   ok: true;
   text: string;
@@ -1816,7 +1936,18 @@ export async function executeAiRotationChain(
   let lastAttemptsLog: Array<{ providerId: string; status?: number; error?: string }> = [];
   let totalAttemptedCalls = 0;
 
+  if (typeof maxBudgetCalls === 'number' && maxBudgetCalls <= 0) {
+    return {
+      ok: false,
+      attemptedCalls: 0,
+      attemptsLog: [{ providerId: 'budget', error: 'Buget AI epuizat la plafon' }],
+    };
+  }
+
   for (let attempt = 1; attempt <= 2; attempt++) {
+    if (typeof maxBudgetCalls === 'number' && totalAttemptedCalls >= maxBudgetCalls) {
+      break;
+    }
     if (attempt === 2) {
       await new Promise((r) => setTimeout(r, 1000));
       for (const [id, entry] of providerCooldownMap.entries()) {
@@ -1828,6 +1959,9 @@ export async function executeAiRotationChain(
     const attemptsLog: Array<{ providerId: string; status?: number; error?: string }> = [];
 
     for (const cand of candidates) {
+      if (typeof maxBudgetCalls === 'number' && totalAttemptedCalls >= maxBudgetCalls) {
+        break;
+      }
       if (!cand.configured) continue;
       if (isProviderInCooldown(cand.id)) {
         const info = getProviderCooldownInfo(cand.id);
@@ -1838,9 +1972,16 @@ export async function executeAiRotationChain(
         continue;
       }
 
+      const remainingBudget =
+        typeof maxBudgetCalls === 'number' ? Math.max(0, Math.floor(maxBudgetCalls) - totalAttemptedCalls) : undefined;
+      if (typeof remainingBudget === 'number' && remainingBudget <= 0) {
+        break;
+      }
+
       try {
-        const out = await cand.execute();
-        totalAttemptedCalls += Math.max(1, Number(out.attemptedCalls || 1));
+        const out = await cand.execute(remainingBudget);
+        const callCount = Math.max(0, Number(out.attemptedCalls ?? 1));
+        totalAttemptedCalls += callCount;
         if (out.text && out.text.trim()) {
           markProviderTestResult(cand.id, true);
           return {
@@ -1853,11 +1994,17 @@ export async function executeAiRotationChain(
           };
         }
 
+        const errText = sanitizeProviderError(out.error || (out.status ? `HTTP ${out.status}` : 'fără răspuns'));
+        if (callCount === 0) {
+          // Skipped due to fresh negative cache or budget cap — keep original cached timestamp untouched
+          attemptsLog.push({ providerId: cand.id, status: out.status, error: errText });
+          continue;
+        }
+
         const codeNum = out.status;
-        const errText = sanitizeProviderError(out.error || (codeNum ? `HTTP ${codeNum}` : 'fără răspuns'));
         const isTimeout = errText.toLowerCase().includes('timeout');
         const explicitCode = codeNum ? `HTTP ${codeNum}` : isTimeout ? 'timeout' : extractErrorCodeFromMessage(errText);
-        const isCooldownCode = codeNum === 429 || codeNum === 401 || codeNum === 403 || codeNum === 404 || isTimeout;
+        const isCooldownCode = codeNum === 429 || codeNum === 401 || codeNum === 403 || codeNum === 404 || (cand.id === 'opensource' && codeNum === 400) || isTimeout;
         if (isCooldownCode) {
           const blockMs = codeNum === 401 || codeNum === 403 ? 5 * 60_000 : cooldownDurationMs;
           setProviderCooldown(cand.id, explicitCode || 'timeout', errText, blockMs);
@@ -1865,7 +2012,8 @@ export async function executeAiRotationChain(
         markProviderTestResult(cand.id, false, errText, explicitCode);
         attemptsLog.push({ providerId: cand.id, status: codeNum, error: errText });
       } catch (err: any) {
-        totalAttemptedCalls += Math.max(1, Number(err?.attemptedCalls || 1));
+        const errCallCount = Math.max(0, Number(err?.attemptedCalls ?? 1));
+        totalAttemptedCalls += errCallCount;
         const msg = sanitizeProviderError(err?.message || String(err));
         const codeMatch = msg.match(/\b(400|401|402|403|429|404)\b/);
         const extractedCode = codeMatch ? `HTTP ${codeMatch[1]}` : (msg.toLowerCase().includes('timeout') ? 'timeout' : 'eșuat');
@@ -1879,7 +2027,9 @@ export async function executeAiRotationChain(
           const blockMs = extractedCode === 'HTTP 401' || extractedCode === 'HTTP 403' ? 5 * 60_000 : cooldownDurationMs;
           setProviderCooldown(cand.id, extractedCode, msg, blockMs);
         }
-        markProviderTestResult(cand.id, false, msg, extractedCode);
+        if (errCallCount > 0) {
+          markProviderTestResult(cand.id, false, msg, extractedCode);
+        }
         attemptsLog.push({ providerId: cand.id, error: msg });
       }
     }
@@ -1901,15 +2051,19 @@ export async function runSingleAiReply(params: {
   systemInstruction?: string;
   ai: GoogleGenAI | null;
   unavailableIds: Set<string>;
+  maxBudgetCalls?: number;
 }): Promise<WorldAiResult> {
   const start = Date.now();
-  const { prompt, systemInstruction, ai, unavailableIds } = params;
+  const { prompt, systemInstruction, ai, unavailableIds, maxBudgetCalls } = params;
 
   const candidates: RotationCandidate[] = [
     {
       id: 'gemini',
       configured: getAllGeminiKeys().length > 0 || Boolean(ai),
-      execute: async () => {
+      execute: async (remainingBudget) => {
+        if (typeof remainingBudget === 'number' && remainingBudget <= 0) {
+          return { text: null, modelUsed: 'gemini', error: 'Buget epuizat', attemptedCalls: 0 };
+        }
         const keys = getAllGeminiKeys();
         const clientEntries: { client: GoogleGenAI; key?: string; keyLabel: string }[] = [];
         if (keys.length > 0) {
@@ -1935,6 +2089,7 @@ export async function runSingleAiReply(params: {
             error: anyInCooldown
               ? 'Toate cheile Gemini sunt în cooldown temporar (429)'
               : 'Gemini neconfigurat (lipsesc cheile API)',
+            attemptedCalls: 0,
           };
         }
 
@@ -1946,7 +2101,9 @@ export async function runSingleAiReply(params: {
         let gemAttempts = 0;
 
         for (const { client, key, keyLabel } of clientEntries) {
+          if (typeof remainingBudget === 'number' && gemAttempts >= remainingBudget) break;
           for (const modelId of modelsToTry) {
+            if (typeof remainingBudget === 'number' && gemAttempts >= remainingBudget) break;
             gemAttempts++;
             try {
               const res = await client.models.generateContent({
@@ -2008,17 +2165,17 @@ export async function runSingleAiReply(params: {
         if (diagBatch.length > 0) {
           lastGeminiDiagnostics = [...lastGeminiDiagnostics, ...diagBatch].slice(-20);
         }
-        return { text: null, modelUsed: lastModelFailed, status: lastStatus, error: lastError, attemptedCalls: Math.max(1, gemAttempts) };
+        return { text: null, modelUsed: lastModelFailed, status: lastStatus, error: lastError, attemptedCalls: gemAttempts };
       },
     },
     {
       id: 'github',
       configured: getAllGitHubTokens().length > 0,
-      execute: async () => {
-        const gh = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'gpt-4o');
-        const ghAttempts = Math.max(1, gh.diagnostics?.length || 1);
+      execute: async (remainingBudget) => {
+        const gh = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'gpt-4o', { maxBudgetCalls: remainingBudget });
+        const ghAttempts = Math.max(0, gh.attemptedCalls ?? gh.diagnostics?.length ?? 0);
         if (gh.text) {
-          return { text: gh.text, modelUsed: gh.modelUsed || 'GitHub Models AI', attemptedCalls: ghAttempts };
+          return { text: gh.text, modelUsed: gh.modelUsed || 'GitHub Models AI', attemptedCalls: Math.max(1, ghAttempts) };
         }
         const statusNum = gh.errorCode?.startsWith('HTTP ') ? Number(gh.errorCode.slice(5)) : undefined;
         return {
@@ -2193,14 +2350,14 @@ export async function runSingleAiReply(params: {
     {
       id: 'opensource',
       configured: true,
-      execute: async () => {
-        const out = await callPollinationsDirectDetailed(prompt, systemInstruction);
+      execute: async (remainingBudget) => {
+        const out = await callPollinationsDirectDetailed(prompt, systemInstruction, { maxBudgetCalls: remainingBudget });
         return {
           text: out.text,
           modelUsed: 'Pollinations Text (Fără cheie)',
           status: out.status,
           error: out.error,
-          attemptedCalls: Math.max(1, out.attemptedCalls || 1),
+          attemptedCalls: out.attemptedCalls ?? 0,
         };
       },
     },
@@ -2209,7 +2366,7 @@ export async function runSingleAiReply(params: {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const res = await Promise.race([
-      executeAiRotationChain(candidates, 90_000),
+      executeAiRotationChain(candidates, 90_000, maxBudgetCalls),
       new Promise<null>((resolve) => {
         timer = setTimeout(() => resolve(null), 90_000);
       }),
@@ -2221,7 +2378,7 @@ export async function runSingleAiReply(params: {
           ? res.attemptsLog.map((a) => `${a.providerId}: ${a.error || a.status || 'eșuat'}`).join('; ')
           : 'timeout global 90s';
       const err: any = new Error(`Motorul AI este indisponibil momentan (${sanitizeProviderError(summaryErr)}).`);
-      err.attemptedCalls = Math.max(1, res?.attemptedCalls || 1);
+      err.attemptedCalls = Math.max(0, res?.attemptedCalls ?? 0);
       throw err;
     }
 

@@ -53,6 +53,7 @@ import {
   routeAudioTranscription,
   routeImageGeneration,
   runSingleAiReply,
+  getFreshPollinationsNegativeCache,
 } from '../src/lib/worldAiOrchestrator.ts';
 import {
   analyzePhotoBuffer,
@@ -3425,5 +3426,189 @@ test('Rute reale Bau HTTP (registerBauAndStatusRoutes): owner-only, Pauză respi
     if (fs.existsSync(confinedAbs)) fs.unlinkSync(confinedAbs);
     if (fs.existsSync(tmpDir)) fs.rmSync(tmpDir, { recursive: true, force: true });
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('Plafon dur buget: probă cu attemptedCalls peste rezervă nu depășește limita, opinii cu failover intern oprite, propunere oprită la limită și Pollinations cu cache negativ proaspăt nu repetă încercările', async () => {
+  resetBauStateForTest();
+  clearClassroomDiscussionsForTest();
+  resetAllProviderCooldownsForTest();
+
+  const origFetch = globalThis.fetch;
+  const prevG = process.env.GEMINI_API_KEY;
+  const prevG1 = process.env.GEMINI_API_KEY_1;
+  const prevG2 = process.env.GEMINI_API_KEY_2;
+  const prevKeys = process.env.GEMINI_API_KEYS;
+  const prevGh = process.env.GITHUB_TOKEN;
+  const prevGhs = process.env.GITHUB_TOKENS;
+
+  try {
+    // 1. Probă cu attemptedCalls mai mare decât rezerva rămasă NU depășește budgetLimit
+    await startBauAutonomy('Alexandru (Catedră)');
+    let budgetUsed = 3;
+    let budgetDate = '2026-12-18';
+    const budgetLimit = 4; // Rezerva rămasă este 1
+    let observedProbeMaxBudget = -1;
+
+    await runBauAutonomousCycle({
+      checkSubsystems: async () => ({
+        whatsapp: { ok: true, status: 'Conectat', needsReconnect: false },
+        telegram: { ok: true, status: 'OK', configured: true },
+        database: { ok: true, status: 'OK', latencyMs: 3 },
+        tunnel: { ok: true, status: 'Activ', autoStart: true },
+      }),
+      recordAutoRepair: () => {},
+      repairWhatsAppSocket: async () => ({ ok: true, detail: 'OK' }),
+      repairDatabasePool: async () => ({ ok: true, detail: 'OK' }),
+      repairTunnel: async () => ({ ok: true, detail: 'OK' }),
+      clearExpiredAiCooldowns: () => 0,
+      forceAiProbe: true,
+      probeAiWithFailover: async (maxBudgetCalls) => {
+        observedProbeMaxBudget = maxBudgetCalls ?? -1;
+        // Chiar dacă un router/apel întoarce attemptedCalls: 6 peste rezerva de 1, Bau plafonează la budgetLimit (4)
+        return { ok: false, errorCode: 'HTTP 429', error: 'failover multi', attemptedCalls: 6 };
+      },
+      runCodeChecks: async () => ({
+        hasFailed: false,
+        hasUnverified: false,
+        results: [{ check: 'tsc --noEmit', passed: true, status: 'OK', output: 'ok' }],
+      }),
+      getRecentLogsBlob: () => 'Curat',
+      getKnownConfiguredAiNames: () => ['Google Gemini'],
+      getBudgetUsed: () => budgetUsed,
+      setBudgetUsed: (n) => {
+        budgetUsed = n;
+      },
+      getBudgetDate: () => budgetDate,
+      setBudgetDate: (d) => {
+        budgetDate = d;
+      },
+      getBudgetLimit: () => budgetLimit,
+      getTodayKey: () => '2026-12-18',
+      persistSetting: async () => ({ dbOk: true }),
+      logAction: () => {},
+    });
+
+    assert.equal(observedProbeMaxBudget, 1);
+    assert.equal(budgetUsed, 4);
+    assert.ok(budgetUsed <= budgetLimit);
+
+    // 2. Opinii în roi (runWorldAiSwarm) cu failover intern (2 chei Gemini + GitHub + Pollinations) oprite STRICT la maxBudgetCalls
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.GEMINI_API_KEY_1;
+    delete process.env.GEMINI_API_KEY_2;
+    process.env.GEMINI_API_KEYS = 'AIzaSyFakeLimitKeyA_123456,AIzaSyFakeLimitKeyB_654321';
+    process.env.GITHUB_TOKEN = 'ghp_FakeLimitToken1234567890';
+    delete process.env.GITHUB_TOKENS;
+    resetAllProviderCooldownsForTest();
+
+    let geminiSdkCalls = 0;
+    __setGeminiClientFactoryForTest(() => ({
+      models: {
+        generateContent: async () => {
+          geminiSdkCalls += 1;
+          const err: any = new Error('Quota exhausted 429');
+          err.status = 429;
+          throw err;
+        },
+      },
+    }) as any);
+
+    let networkFetchCalls = 0;
+    globalThis.fetch = (async () => {
+      networkFetchCalls += 1;
+      return new Response('Rate limited', { status: 429 });
+    }) as any;
+
+    let swarmFailedCalls = -1;
+    try {
+      await runWorldAiSwarm({
+        prompt: 'Opinii în plafon dur',
+        ai: null,
+        unavailableIds: new Set(),
+        maxBudgetCalls: 2,
+      });
+    } catch (e: any) {
+      swarmFailedCalls = Number(e?.attemptedCalls ?? -1);
+    }
+    const totalSwarmNetworkAndSdk = geminiSdkCalls + networkFetchCalls;
+    assert.ok(totalSwarmNetworkAndSdk <= 2, `Așteptat <= 2 apeluri reale în roi cu plafon 2, dar au fost ${totalSwarmNetworkAndSdk}`);
+    assert.ok(swarmFailedCalls >= 0 && swarmFailedCalls <= 2);
+
+    // 3. Propunere / runSingleAiReply cu mai multe încercări (2 chei Gemini x 2 modele + GitHub + Pollinations) oprită STRICT la maxBudgetCalls = 2
+    resetAllProviderCooldownsForTest();
+    geminiSdkCalls = 0;
+    networkFetchCalls = 0;
+    let replyErrCalls = -1;
+    try {
+      await runSingleAiReply({
+        prompt: 'Propunere în plafon dur 2',
+        ai: null,
+        unavailableIds: new Set(),
+        maxBudgetCalls: 2,
+      });
+    } catch (e: any) {
+      replyErrCalls = Number(e?.attemptedCalls ?? -1);
+    }
+    assert.equal(geminiSdkCalls + networkFetchCalls, 2);
+    assert.equal(replyErrCalls, 2);
+
+    // 4. Pollinations HTTP 400 -> cache negativ de 5 minute: nu repetă încercările pe calea de răspuns și nu blochează Gemini
+    resetAllProviderCooldownsForTest();
+    let pollFetchCount = 0;
+    globalThis.fetch = (async (input: any) => {
+      pollFetchCount += 1;
+      const url = String(input);
+      if (url.endsWith('/models')) {
+        return new Response(JSON.stringify([{ name: 'openai-fast' }]), { status: 200 });
+      }
+      return new Response('Invalid model or alias', { status: 400 });
+    }) as any;
+
+    const firstPoll = await callOpenSourcePollinationsDetailed('Primul test 400');
+    assert.equal(firstPoll.text, null);
+    assert.equal(firstPoll.status, 400);
+    assert.ok(pollFetchCount >= 2);
+    assert.ok(getFreshPollinationsNegativeCache());
+
+    // A doua invocare pe calea de răspuns imediat după 400 -> ZERO cereri fetch către Pollinations!
+    pollFetchCount = 0;
+    const secondPoll = await callOpenSourcePollinationsDetailed('Al doilea apel în fereastra de 5 minute');
+    assert.equal(secondPoll.text, null);
+    assert.equal(secondPoll.attemptedCalls, 0);
+    assert.equal(pollFetchCount, 0);
+
+    // Chiar și prin runSingleAiReply când Gemini e în cooldown, Pollinations NU repetă fetch-urile în cei 5m și păstrează HTTP 400 + timestamp
+    delete process.env.GEMINI_API_KEYS;
+    delete process.env.GITHUB_TOKEN;
+    try {
+      await runSingleAiReply({
+        prompt: 'Răspuns fără a arde Pollinations din cache negativ',
+        ai: null,
+        unavailableIds: new Set(),
+      });
+    } catch {}
+    assert.equal(pollFetchCount, 0);
+    const pollStatus = getWorldAiProvidersStatus().find((p) => p.id === 'opensource');
+    assert.equal(pollStatus?.errorCode, 'HTTP 400');
+    assert.ok(pollStatus?.lastVerifiedAt);
+  } finally {
+    globalThis.fetch = origFetch;
+    __setGeminiClientFactoryForTest(null);
+    resetAllProviderCooldownsForTest();
+    resetBauStateForTest();
+    clearClassroomDiscussionsForTest();
+    if (prevG === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevG;
+    if (prevG1 === undefined) delete process.env.GEMINI_API_KEY_1;
+    else process.env.GEMINI_API_KEY_1 = prevG1;
+    if (prevG2 === undefined) delete process.env.GEMINI_API_KEY_2;
+    else process.env.GEMINI_API_KEY_2 = prevG2;
+    if (prevKeys === undefined) delete process.env.GEMINI_API_KEYS;
+    else process.env.GEMINI_API_KEYS = prevKeys;
+    if (prevGh === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = prevGh;
+    if (prevGhs === undefined) delete process.env.GITHUB_TOKENS;
+    else process.env.GITHUB_TOKENS = prevGhs;
   }
 });

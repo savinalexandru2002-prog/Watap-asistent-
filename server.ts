@@ -4247,18 +4247,19 @@ async function startServer() {
         return { ok: Boolean(snap?.isRunning), detail: snap?.isRunning ? 'Tunel repornit.' : 'Tunelul nu a pornit.' };
       },
       clearExpiredAiCooldowns: () => clearExpiredProviderCooldowns(),
-      probeAiWithFailover: async () => {
+      probeAiWithFailover: async (maxBudgetCalls?: number) => {
         try {
           const res = await runSingleAiReply({
             prompt: 'Verificare sănătate router AI: răspunde scurt cu OK.',
             systemInstruction: 'Răspunde strict cu OK.',
             ai,
             unavailableIds: unavailableModelIds,
+            maxBudgetCalls,
           });
           return {
             ok: Boolean(res.text),
             modelUsed: res.modelUsed,
-            attemptedCalls: Math.max(1, Number(res.attemptedCalls || 1)),
+            attemptedCalls: Math.max(0, Number(res.attemptedCalls ?? 1)),
             replyText: res.text,
           };
         } catch (err: any) {
@@ -4267,7 +4268,7 @@ async function startServer() {
             ok: false,
             errorCode: extractErrorCodeFromMessage(msg) || 'TOȚI_AI_EȘUAT',
             error: msg,
-            attemptedCalls: Math.max(1, Number(err?.attemptedCalls || 1)),
+            attemptedCalls: Math.max(0, Number(err?.attemptedCalls ?? 1)),
           };
         }
       },
@@ -4303,8 +4304,8 @@ async function startServer() {
           attemptedCalls: Math.max(0, Number(swarm.attemptedCalls || 0)),
         };
       },
-      proposeCodeOrDiagnostic: async ({ problemsFound, diagnosisSummary }) => {
-        if (autonomousBudgetUsedToday > autonomousDailyBudgetLimit) {
+      proposeCodeOrDiagnostic: async ({ problemsFound, diagnosisSummary, maxBudgetCalls }) => {
+        if ((typeof maxBudgetCalls === 'number' && maxBudgetCalls <= 0) || autonomousBudgetUsedToday > autonomousDailyBudgetLimit) {
           return {
             summary: `Propunere fără modificare aplicată (buget AI epuizat): ${problemsFound.join('; ')}`,
             whatChanges: diagnosisSummary,
@@ -4322,8 +4323,9 @@ async function startServer() {
             systemInstruction: 'Ești inginerul Bau. Nu atinge .env, baileys_auth, parole sau ștergeri. Răspunde scurt JSON.',
             ai,
             unavailableIds: unavailableModelIds,
+            maxBudgetCalls,
           });
-          const usedCalls = Math.max(1, Number(res.attemptedCalls || 1));
+          const usedCalls = Math.max(0, Number(res.attemptedCalls ?? 1));
 
           const jsonMatch = res.text?.match(/\{[\s\S]*\}/);
           if (jsonMatch) {

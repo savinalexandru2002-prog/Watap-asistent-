@@ -580,7 +580,7 @@ export interface BauCycleDeps {
   repairDatabasePool: () => Promise<{ ok: boolean; detail: string }>;
   repairTunnel: () => Promise<{ ok: boolean; detail: string }>;
   clearExpiredAiCooldowns: () => number;
-  probeAiWithFailover: () => Promise<{
+  probeAiWithFailover: (maxBudgetCalls?: number) => Promise<{
     ok: boolean;
     modelUsed?: string;
     errorCode?: string;
@@ -597,6 +597,7 @@ export interface BauCycleDeps {
     problemsFound: string[];
     diagnosisSummary: string;
     logsBlob: string;
+    maxBudgetCalls?: number;
   }) => Promise<BauCodeProposalCandidate | null>;
   checkCommits?: () => Promise<BauCommitCheckReport>;
   getCodeChangeSignature?: () => Promise<string> | string;
@@ -905,19 +906,25 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
         attemptedCalls: 0,
       };
     } else {
-      // Reserve 1 slot BEFORE invoking AI probe so parallel/unexpected usage cannot slip past cap unchecked
-      deps.setBudgetUsed(currentUsed + 1);
+      const remainingForProbe = Math.max(0, limit - currentUsed);
+      // Reserve 1 slot BEFORE invoking AI probe AND pass remaining hard ceiling into router
+      deps.setBudgetUsed(Math.min(limit, currentUsed + 1));
       await persistBudgetNow();
 
-      aiProbeResult = await deps.probeAiWithFailover();
-      const counted = Math.max(0, Number(aiProbeResult.attemptedCalls || 0));
-      aiCallsAttemptedInCycle += counted;
-      deps.setBudgetUsed(currentUsed + counted);
+      aiProbeResult = await deps.probeAiWithFailover(remainingForProbe);
+      const rawCounted = Math.max(0, Number(aiProbeResult.attemptedCalls || 0));
+      const finalAfterProbe = Math.min(limit, currentUsed + rawCounted);
+      aiCallsAttemptedInCycle += Math.max(0, finalAfterProbe - currentUsed);
+      deps.setBudgetUsed(finalAfterProbe);
       await persistBudgetNow();
 
       if (aiProbeResult.ok) {
         bauState.lastSuccessfulAiAt = new Date().toISOString();
       } else {
+        if (finalAfterProbe >= limit) {
+          budgetExhausted = true;
+          bauState.lastBudgetPausedAiAt = nowIso;
+        }
         const code = aiProbeResult.errorCode || extractErrorCodeFromMessage(aiProbeResult.error) || 'AI_INDISPONIBIL';
         problemsFound.push(`Niciun AI configurat nu a răspuns (${code})`);
       }
@@ -1047,13 +1054,14 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
             maxOpinionsBudget,
             Math.max(1, deps.getKnownConfiguredAiNames().length || 1)
           );
-          deps.setBudgetUsed(usedBeforeOpinions + estimatedOpinionCalls);
+          deps.setBudgetUsed(Math.min(limit, usedBeforeOpinions + estimatedOpinionCalls));
           await persistBudgetNow();
           try {
             const opRes = await deps.gatherAiOpinions(causeMsg, maxOpinionsBudget);
-            const opActual = Math.max(0, Number(opRes.attemptedCalls || 0));
-            aiCallsAttemptedInCycle += opActual;
-            deps.setBudgetUsed(usedBeforeOpinions + opActual);
+            const opActualRaw = Math.max(0, Number(opRes.attemptedCalls || 0));
+            const finalAfterOp = Math.min(limit, usedBeforeOpinions + Math.min(maxOpinionsBudget, opActualRaw));
+            aiCallsAttemptedInCycle += Math.max(0, finalAfterOp - usedBeforeOpinions);
+            deps.setBudgetUsed(finalAfterOp);
             await persistBudgetNow();
 
             for (const op of opRes.opinions || []) {
@@ -1067,9 +1075,10 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
                 verdict: 'NEVERIFICAT',
               });
             }
-          } catch {
-            // Release unused reservation on failure (assume at most maxOpinionsBudget attempted)
-            deps.setBudgetUsed(usedBeforeOpinions + Math.min(1, estimatedOpinionCalls));
+          } catch (opErr: any) {
+            const errCalls = Math.max(0, Number(opErr?.attemptedCalls ?? Math.min(1, estimatedOpinionCalls)));
+            const finalAfterErr = Math.min(limit, usedBeforeOpinions + Math.min(maxOpinionsBudget, errCalls));
+            deps.setBudgetUsed(finalAfterErr);
             await persistBudgetNow();
           }
         }
@@ -1079,21 +1088,30 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
         if (deps.onProposalCreated) {
           let codeCandidate: BauCodeProposalCandidate | null = null;
           const usedBeforeProp = deps.getBudgetUsed();
-          if (deps.proposeCodeOrDiagnostic && bauState.enabled && usedBeforeProp + 1 <= limit) {
-            // Reserve 1 slot BEFORE invoking proposeCodeOrDiagnostic
-            deps.setBudgetUsed(usedBeforeProp + 1);
+          const remainingForProp = Math.max(0, limit - usedBeforeProp);
+          if (deps.proposeCodeOrDiagnostic && bauState.enabled && remainingForProp >= 1) {
+            // Reserve 1 slot BEFORE invoking proposeCodeOrDiagnostic AND pass remaining ceiling
+            deps.setBudgetUsed(Math.min(limit, usedBeforeProp + 1));
             await persistBudgetNow();
             try {
-              codeCandidate = await deps.proposeCodeOrDiagnostic({ problemsFound, diagnosisSummary: causeMsg, logsBlob });
-              const propActual =
+              codeCandidate = await deps.proposeCodeOrDiagnostic({
+                problemsFound,
+                diagnosisSummary: causeMsg,
+                logsBlob,
+                maxBudgetCalls: remainingForProp,
+              });
+              const propActualRaw =
                 typeof codeCandidate?.attemptedCalls === 'number'
                   ? Math.max(0, codeCandidate.attemptedCalls)
                   : Math.max(0, deps.getBudgetUsed() - usedBeforeProp);
-              aiCallsAttemptedInCycle += propActual;
-              deps.setBudgetUsed(usedBeforeProp + propActual);
+              const finalAfterProp = Math.min(limit, usedBeforeProp + Math.min(remainingForProp, propActualRaw));
+              aiCallsAttemptedInCycle += Math.max(0, finalAfterProp - usedBeforeProp);
+              deps.setBudgetUsed(finalAfterProp);
               await persistBudgetNow();
-            } catch {
-              deps.setBudgetUsed(usedBeforeProp);
+            } catch (propErr: any) {
+              const errCalls = Math.max(0, Number(propErr?.attemptedCalls ?? 0));
+              const finalAfterPropErr = Math.min(limit, usedBeforeProp + Math.min(remainingForProp, errCalls));
+              deps.setBudgetUsed(finalAfterPropErr);
               await persistBudgetNow();
               codeCandidate = null;
             }
