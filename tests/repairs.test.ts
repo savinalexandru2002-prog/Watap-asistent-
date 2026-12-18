@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
+import express from 'express';
 
 import {
   normalizePhoneClient,
@@ -98,6 +100,7 @@ import {
   clearClassroomDiscussionsForTest,
   setIsInjectionRunning,
   setLastInjectionTimestamp,
+  handleInjectInstructionEndpoint,
 } from '../src/lib/autonomousInjectionEngine.ts';
 
 test('WhatsApp explicit mention checks (@Alexandru vs plain Alexandru vs @alexandra)', () => {
@@ -2181,6 +2184,261 @@ test('Point 7: Simulated real tests on autonomous injection endpoint', () => {
     clearClassroomDiscussionsForTest();
   }
 });
+
+test('Real Express HTTP endpoint simulation for /api/autonomous/inject-instruction (Point 5)', async () => {
+  clearClassroomDiscussionsForTest();
+
+  let mockBudget = 0;
+  let mockBudgetDate = '2026-12-18';
+  const logs: string[] = [];
+  const persisted: Array<{ key: string; val: string }> = [];
+  let capturedCycle: any = null;
+  let persistShouldFail = false;
+  let customSwarmHandler: any = null;
+
+  const app = express();
+  app.use(express.json({ limit: '5mb' }));
+  app.post('/api/autonomous/inject-instruction', async (req, res) => {
+    await handleInjectInstructionEndpoint(req, res, {
+      runSwarm: async (params) => {
+        if (customSwarmHandler) return await customSwarmHandler(params);
+        return {
+          text: 'Propunere sigură cu secret ghp_leakFromSwarm123 și telefon 40751391684.',
+          modelUsed: 'Consiliul Global Multi-AI (2 motoare)',
+          enginesUsed: ['Gemini 3.5 Flash Lite', 'GitHub Models AI'],
+          attemptedCalls: 3,
+          opinions: [
+            {
+              providerId: 'gemini',
+              providerName: 'Gemini 3.5 Flash Lite',
+              role: 'Optimizare & Viteză',
+              modelUsed: 'gemini-3.5-flash-lite',
+              text: 'Cauză: Timeout la pool DB. Propunere: Creștere timeout. Secret ghp_leakOp1.',
+            },
+            {
+              providerId: 'github',
+              providerName: 'GitHub Models AI',
+              role: 'Diagnoză',
+              modelUsed: 'openai/gpt-4o-mini',
+              text: 'Comentariu: De acord cu propunerea, fără risc de regresie.',
+            },
+          ],
+        };
+      },
+      runCodeChecks: async () => ({
+        hasFailed: false,
+        hasUnverified: false,
+        results: [{ check: 'npm test', passed: true, status: 'TRECUT', output: '50 tests passed' }],
+      }),
+      getHonestHealth: async () => ({ score: 95, overallStatus: 'OPTIMAL' }),
+      persistSetting: async (key, val) => {
+        persisted.push({ key, val });
+        return { dbOk: !persistShouldFail };
+      },
+      logAction: (msg) => logs.push(msg),
+      getBudget: () => mockBudget,
+      setBudget: (v: number) => {
+        mockBudget = v;
+      },
+      getBudgetDate: () => mockBudgetDate,
+      setBudgetDate: (d: string) => {
+        mockBudgetDate = d;
+      },
+      getBudgetLimit: () => 20,
+      getLevel: () => 1,
+      getTodayKey: () => '2026-12-18',
+      getActiveEnginesCount: () => 2,
+      getKnownConfiguredAiNames: () => ['Google Gemini', 'GitHub Models', 'Groq Llama', 'Pollinations Text'],
+      onCycleCreated: (c) => {
+        capturedCycle = c;
+      },
+    });
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as any;
+  const endpointUrl = `http://127.0.0.1:${addr.port}/api/autonomous/inject-instruction`;
+
+  try {
+    // 1. Cerere HTTP reală cu peste 20000 de caractere respinsă (400)
+    const resHuge = await fetch(endpointUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ instruction: 'x'.repeat(20001) }),
+    });
+    assert.equal(resHuge.status, 400);
+    const jsonHuge: any = await resHuge.json();
+    assert.ok(jsonHuge.error.includes('20.000'));
+
+    // 2. A doua cerere HTTP simultană respinsă cu 429 „ocupat"
+    let releaseFirst: any;
+    const lockFirst = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+    let enteredFirst: any;
+    const waitFirstEntered = new Promise<void>((r) => {
+      enteredFirst = r;
+    });
+
+    customSwarmHandler = async () => {
+      enteredFirst();
+      await lockFirst;
+      return {
+        text: 'Răspuns 1',
+        modelUsed: 'Gemini 3.5 Flash Lite',
+        enginesUsed: ['Gemini 3.5 Flash Lite'],
+        attemptedCalls: 1,
+      };
+    };
+
+    const req1Promise = fetch(endpointUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ instruction: 'Analizează prima cerere' }),
+    });
+    await waitFirstEntered;
+
+    const res2 = await fetch(endpointUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ instruction: 'Cerere simultană concurentă' }),
+    });
+    assert.equal(res2.status, 429);
+    const json2: any = await res2.json();
+    assert.ok(json2.error.includes('ocupat'));
+
+    releaseFirst();
+    const res1 = await req1Promise;
+    assert.equal(res1.status, 200);
+    customSwarmHandler = null;
+
+    // 3. Conținut absent din loguri, ciclu și discuție per AI (cu sanitizare fără secrete)
+    setLastInjectionTimestamp(0);
+    clearClassroomDiscussionsForTest();
+    logs.length = 0;
+    capturedCycle = null;
+
+    const secretPrompt = 'const secretToken = "ghp_1234567890abcdef999"; const phone = "40751391684";';
+    const resSecret = await fetch(endpointUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ instruction: secretPrompt }),
+    });
+    assert.equal(resSecret.status, 200);
+    const jsonSecret: any = await resSecret.json();
+    assert.equal(jsonSecret.remyVerdict.verdict, 'NEVERIFICAT');
+    assert.equal(jsonSecret.budgetPersisted, true);
+
+    // Loguri: nu conțin promptul, tokenul sau telefonul
+    assert.equal(logs.some((l) => l.includes('ghp_1234567890abcdef999') || l.includes('40751391684') || l.includes('ghp_leakFromSwarm123')), false);
+    // Ciclu: toate câmpurile sunt sanitizate
+    assert.ok(capturedCycle);
+    const serializedCycle = JSON.stringify(capturedCycle);
+    assert.equal(serializedCycle.includes('ghp_1234567890abcdef999'), false);
+    assert.equal(serializedCycle.includes('ghp_leakFromSwarm123'), false);
+    assert.equal(serializedCycle.includes('40751391684'), false);
+    assert.equal(capturedCycle.remyVerdict.verdict, 'NEVERIFICAT');
+    assert.equal(capturedCycle.remyVerdict.checks.noSecretsInLogsPassed, true);
+    assert.equal(capturedCycle.remyVerdict.checks.noFakeAisPassed, true);
+    assert.equal(typeof capturedCycle.remyVerdict.checks.noBaileysOrEnvInGitPassed === 'boolean' || capturedCycle.remyVerdict.checks.noBaileysOrEnvInGitPassed === 'NEVERIFICAT', true);
+
+    // Discuție per AI fără secrete (atât Gemini cât și GitHub Models au mesaje separate)
+    const discussions = getClassroomDiscussions();
+    assert.ok(discussions.some((d) => d.sender === 'Alexandru (Catedră)'));
+    assert.ok(discussions.some((d) => d.sender === 'Gemini 3.5 Flash Lite'));
+    assert.ok(discussions.some((d) => d.sender === 'GitHub Models AI'));
+    assert.ok(discussions.some((d) => d.sender === 'Remy Verificator (Subșef)'));
+    const serializedDisc = JSON.stringify(discussions);
+    assert.equal(serializedDisc.includes('ghp_leakOp1'), false);
+    assert.equal(serializedDisc.includes('ghp_1234567890abcdef999'), false);
+    assert.equal(serializedDisc.includes('40751391684'), false);
+
+    // 4. Buget salvat persistent inclusiv la eșec de roi + avertisment când DB nu confirmă
+    setLastInjectionTimestamp(0);
+    persisted.length = 0;
+    const budgetBeforeFail = mockBudget;
+    persistShouldFail = true;
+    customSwarmHandler = async () => {
+      const err: any = new Error('Swarm upstream failure');
+      err.attemptedCalls = 4;
+      throw err;
+    };
+
+    const resFail = await fetch(endpointUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ instruction: 'Task ce eșuează în roi' }),
+    });
+    assert.equal(resFail.status, 500);
+    const jsonFail: any = await resFail.json();
+    assert.equal(mockBudget, budgetBeforeFail + 4);
+    assert.equal(jsonFail.attemptedCallsCounted, 4);
+    assert.equal(jsonFail.budgetPersisted, false);
+    assert.ok(jsonFail.dbPersistenceWarning);
+    assert.ok(persisted.some((p) => p.key === 'autonomous_daily_budget' && p.val.includes(String(mockBudget))));
+  } finally {
+    clearClassroomDiscussionsForTest();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('Pollinations HTTP 402 limit or timeout preserves honest status code and does not block Gemini', async () => {
+  const origFetch = globalThis.fetch;
+  const prevK = process.env.GEMINI_API_KEY_1;
+  process.env.GEMINI_API_KEY_1 = 'AIzaSyFakeTestKeyForPollinationsNonBlock999';
+
+  __setGeminiClientFactoryForTest((() => ({
+    models: {
+      async generateContent() {
+        return { text: 'Răspuns Gemini rapid OK' };
+      },
+    },
+  })) as any);
+
+  try {
+    globalThis.fetch = (async (input: any) => {
+      const url = String(input);
+      if (url.endsWith('/models')) {
+        return new Response(JSON.stringify([{ name: 'openai-fast' }, { name: 'mistral' }]), { status: 200 });
+      }
+      if (url.includes('text.pollinations.ai/openai')) {
+        return new Response(JSON.stringify({ error: 'Payment required / quota limit exceeded' }), { status: 402 });
+      }
+      if (url.includes('text.pollinations.ai/')) {
+        return new Response('402 Payment Required', { status: 402 });
+      }
+      return new Response('err', { status: 500 });
+    }) as any;
+
+    const out = await callPollinationsDirectDetailed('Test 402');
+    assert.equal(out.text, null);
+    assert.equal(out.status, 402);
+    assert.ok(out.error?.includes('402'));
+
+    // Probe updates status map honestly with HTTP 402 and timestamp
+    await ensurePollinationsProbed(true);
+    const st = getWorldAiProvidersStatus().find((p) => p.id === 'opensource');
+    assert.ok(st);
+    assert.equal(st.errorCode, 'HTTP 402');
+    assert.ok(st.lastVerifiedAt);
+
+    // When Pollinations gives 402/timeout, Gemini responds immediately without blocking!
+    const t0 = Date.now();
+    const gemRes = await callGeminiSafe(null, ['gemini-3.5-flash-lite', 'gemini-3.8-flash'], new Set(), 'Salut!');
+    const elapsed = Date.now() - t0;
+    assert.ok(gemRes);
+    assert.equal(gemRes.text, 'Răspuns Gemini rapid OK');
+    assert.ok(elapsed < 1000);
+  } finally {
+    globalThis.fetch = origFetch;
+    __setGeminiClientFactoryForTest(null);
+    if (prevK === undefined) delete process.env.GEMINI_API_KEY_1;
+    else process.env.GEMINI_API_KEY_1 = prevK;
+    resetAllProviderCooldownsForTest();
+  }
+});
+
 
 
 

@@ -104,10 +104,10 @@ export interface AutonomousDailyCycle {
     };
     explanation: string;
     checks: {
-      honestHealthPassed: boolean;
-      noFakeAisPassed: boolean;
+      honestHealthPassed: boolean | 'NEVERIFICAT';
+      noFakeAisPassed: boolean | 'NEVERIFICAT';
       noSecretsInLogsPassed: boolean;
-      noBaileysOrEnvInGitPassed: boolean;
+      noBaileysOrEnvInGitPassed: boolean | 'NEVERIFICAT';
       noSwarmAbusePassed: boolean;
     };
     durationMs: number;

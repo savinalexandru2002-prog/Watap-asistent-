@@ -245,6 +245,7 @@ export interface WorldAiResult {
   routedVia: string;
   enginesUsed: string[];
   opinions?: CouncilOpinion[];
+  attemptedCalls?: number;
   durationMs: number;
 }
 
@@ -708,13 +709,13 @@ export async function callPollinationsDirectDetailed(
   let lastStatus: number | undefined;
   let lastError: string | undefined;
 
-  const tryOpenAiPost = async (modelName: string): Promise<OpenAICallOutcome> => {
+  const tryOpenAiPost = async (modelName: string, timeoutMs: number = 5000): Promise<OpenAICallOutcome> => {
     try {
       const res = await fetch('https://text.pollinations.ai/openai', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model: modelName, messages: [{ role: 'user', content: fullPrompt }] }),
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       if (res.ok) {
         const json: any = await res.json().catch(() => null);
@@ -741,26 +742,27 @@ export async function callPollinationsDirectDetailed(
   };
 
   // 1. Primary OpenAI-compatible POST candidate
-  const primaryOut = await tryOpenAiPost('openai');
+  const primaryOut = await tryOpenAiPost('openai', 5000);
   if (primaryOut.text) {
     return primaryOut;
   }
   if (primaryOut.status !== undefined) lastStatus = primaryOut.status;
   if (primaryOut.error) lastError = primaryOut.error;
 
-  // If alias 'openai' returned HTTP 400 (model invalid), try valid models from Pollinations public catalog
+  // If alias 'openai' returned HTTP 400 (model invalid), HTTP 402 (quota/limit), or timeout, try valid models from Pollinations public catalog
   let catalogModels: string[] = [];
-  if (primaryOut.status === 400) {
+  if (primaryOut.status === 400 || primaryOut.status === 402 || primaryOut.error?.includes('timeout') || !primaryOut.text) {
     catalogModels = await discoverValidPollinationsModels();
-    for (const altModel of catalogModels) {
-      const altOut = await tryOpenAiPost(altModel);
+    const postCandidates = primaryOut.error?.includes('timeout') ? catalogModels.slice(0, 1) : catalogModels;
+    for (const altModel of postCandidates) {
+      const altOut = await tryOpenAiPost(altModel, 4000);
       if (altOut.text) {
         return altOut;
       }
-      if (altOut.status !== undefined && lastStatus === undefined) {
+      if (altOut.status !== undefined) {
         lastStatus = altOut.status;
       }
-      if (altOut.error && !lastError) {
+      if (altOut.error) {
         lastError = altOut.error;
       }
     }
@@ -771,7 +773,8 @@ export async function callPollinationsDirectDetailed(
     catalogModels.length > 0
       ? catalogModels
       : (await discoverValidPollinationsModels().catch(() => []));
-  const effectiveGetModels = getModelsToTry.length > 0 ? getModelsToTry : ['openai-fast'];
+  const rawGetModels = getModelsToTry.length > 0 ? getModelsToTry : ['openai-fast'];
+  const effectiveGetModels = primaryOut.error?.includes('timeout') ? rawGetModels.slice(0, 1) : rawGetModels;
   const encoded = encodeURIComponent(fullPrompt);
 
   for (const getModel of effectiveGetModels) {
@@ -780,7 +783,7 @@ export async function callPollinationsDirectDetailed(
         `https://text.pollinations.ai/${encoded}?model=${encodeURIComponent(getModel)}`,
         {
           method: 'GET',
-          signal: AbortSignal.timeout(8000),
+          signal: AbortSignal.timeout(4000),
         }
       );
       if (getRes.ok) {
@@ -1604,46 +1607,56 @@ export async function runWorldAiSwarm(params: {
   if (!compactMode) {
     const tOpen = Date.now();
     councilTasks.push(
-      callOpenSourcePollinations(
-        prompt,
-        'Răspunde scurt și la obiect în limba română (maxim 2-3 fraze) cu un punct de vedere practic.'
-      )
-        .then((txt) =>
-          txt
-            ? {
-                providerId: 'opensource',
-                providerName: 'Open-Weight Collective',
-                role: 'Redundanță Open-Source',
-                modelUsed: 'Pollinations Open Endpoint',
-                text: txt,
-                durationMs: Date.now() - tOpen,
-                direct: true,
-              }
-            : null
+      Promise.race([
+        callOpenSourcePollinations(
+          prompt,
+          'Răspunde scurt și la obiect în limba română (maxim 2-3 fraze) cu un punct de vedere practic.'
         )
-        .catch(() => null)
+          .then((txt) =>
+            txt
+              ? {
+                  providerId: 'opensource',
+                  providerName: 'Open-Weight Collective',
+                  role: 'Redundanță Open-Source',
+                  modelUsed: 'Pollinations Open Endpoint',
+                  text: txt,
+                  durationMs: Date.now() - tOpen,
+                  direct: true,
+                }
+              : null
+          )
+          .catch(() => null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 4500)),
+      ])
     );
   }
 
+  let attemptedCalls = councilTasks.length;
   const settled = await Promise.allSettled(councilTasks);
   const opinions: CouncilOpinion[] = settled
     .map((r) => (r.status === 'fulfilled' ? r.value : null))
     .filter((x): x is CouncilOpinion => Boolean(x && x.text));
 
   if (opinions.length === 0) {
-    const fallbackEmergency =
-      (await callGitHubModelsApi(prompt, systemInstruction)) ||
-      (await callOpenSourcePollinations(prompt, systemInstruction));
+    attemptedCalls += 1;
+    let fallbackEmergency = await callGitHubModelsApi(prompt, systemInstruction);
+    if (!fallbackEmergency) {
+      attemptedCalls += 1;
+      fallbackEmergency = await callOpenSourcePollinations(prompt, systemInstruction);
+    }
     if (fallbackEmergency) {
       return {
         text: fallbackEmergency,
         modelUsed: 'Consiliul Global Multi-AI (Failover GitHub Models & Open-Weight)',
         routedVia: 'emergency-failover',
         enginesUsed: ['GitHub Models / Open-Weight'],
+        attemptedCalls,
         durationMs: Date.now() - start,
       };
     }
-    throw new Error('Niciun motor AI nu este disponibil momentan pentru a genera un răspuns.');
+    const failErr: any = new Error('Niciun motor AI nu este disponibil momentan pentru a genera un răspuns.');
+    failErr.attemptedCalls = Math.max(1, attemptedCalls);
+    throw failErr;
   }
 
   if (opinions.length === 1) {
@@ -1653,6 +1666,7 @@ export async function runWorldAiSwarm(params: {
       routedVia: 'swarm-single',
       enginesUsed: [opinions[0].modelUsed],
       opinions,
+      attemptedCalls,
       durationMs: Date.now() - start,
     };
   }
@@ -1666,6 +1680,7 @@ export async function runWorldAiSwarm(params: {
     ? `${systemInstruction || 'Ești Alexandru pe WhatsApp.'} Sintetizează ideile de mai jos într-un singur răspuns natural, scurt (1-2 fraze), cald și direct în limba română, fără să menționezi AI-uri sau etichete.`
     : `Ești Moderatorul Consiliului Global Multi-AI al platformei Alexia (WhatsOmni AI). Sintetizează perspectivele primite într-un singur răspuns clar, coerent, practic și bine structurat în limba română.`;
 
+  attemptedCalls += 1;
   const synthRes = await callGeminiSafe(
     ai,
     [...GEMINI_TEXT_MODELS],
@@ -1683,6 +1698,7 @@ export async function runWorldAiSwarm(params: {
     routedVia: 'swarm-consensus',
     enginesUsed,
     opinions,
+    attemptedCalls,
     durationMs: Date.now() - start,
   };
 }

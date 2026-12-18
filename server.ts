@@ -125,6 +125,8 @@ import {
   validateInjectionRequest,
   setIsInjectionRunning,
   setLastInjectionTimestamp,
+  handleInjectInstructionEndpoint,
+  sanitizeTextForClassroom,
 } from './src/lib/autonomousInjectionEngine.ts';
 
 const execFileAsync = promisify(execFile);
@@ -2415,10 +2417,10 @@ export interface AutonomousDailyCycle {
     };
     explanation: string;
     checks: {
-      honestHealthPassed: boolean;
-      noFakeAisPassed: boolean;
+      honestHealthPassed: boolean | 'NEVERIFICAT';
+      noFakeAisPassed: boolean | 'NEVERIFICAT';
       noSecretsInLogsPassed: boolean;
-      noBaileysOrEnvInGitPassed: boolean;
+      noBaileysOrEnvInGitPassed: boolean | 'NEVERIFICAT';
       noSwarmAbusePassed: boolean;
     };
     durationMs: number;
@@ -3187,12 +3189,21 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
     );
   }
 
-  await persistSettingWithLocalFallback(
+  const pBudget = await persistSettingWithLocalFallback(
     'autonomous_daily_budget',
     JSON.stringify({ dateKey: todayKey, used: autonomousBudgetUsedToday }),
     { dateKey: todayKey, used: autonomousBudgetUsedToday },
     'autonomous_daily_budget'
   );
+  if (!pBudget.dbOk) {
+    addWaLog('⚠️ Salvare persistentă a bugetului autonom în baza de date nereușită; păstrat în backup local.');
+  }
+
+  const cleanPropWhat = sanitizeTextForClassroom(parsedProp.whatChanges || '');
+  const cleanPropSummary = sanitizeTextForClassroom(parsedProp.summary || '');
+  const cleanPropWhy = sanitizeTextForClassroom(parsedProp.why || '');
+  const cleanReviewReason = sanitizeTextForClassroom(council.reviewReason || '');
+  const cleanSafetySummary = sanitizeTextForClassroom(council.safetySummary || '');
 
   const approvalStatus: AutonomousDailyCycle['approvalStatus'] =
     remyVerdictType === 'RESPING' ? 'rejected_by_remy' : 'pending_user_approval';
@@ -3207,17 +3218,17 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
     repairs,
     githubCheck,
     teamProposal: {
-      proposer: { engine: council.proposerEngine, role: 'AI Propunător', output: parsedProp.whatChanges, durationMs: proposerDuration },
+      proposer: { engine: council.proposerEngine, role: 'AI Propunător', output: cleanPropWhat, durationMs: proposerDuration },
       reviewer: {
         engine: council.reviewerEngine,
         role: 'Verificator Încrucișat Consiliu',
-        output: `${council.reviewVerdict}: ${council.reviewReason}`,
+        output: `${council.reviewVerdict}: ${cleanReviewReason}`,
         durationMs: 0,
       },
       safetyChecker: {
         engine: council.safetyCheckerEngine,
         role: 'Verificare Secrete & Reguli',
-        output: council.safetySummary,
+        output: cleanSafetySummary,
         durationMs: 0,
       },
       langChecker: {
@@ -3226,9 +3237,9 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
         output: proposerSucceeded ? 'Verificat în limba română naturală' : 'nu a rulat',
         durationMs: 0,
       },
-      taskSummary: parsedProp.summary,
-      whatChanges: parsedProp.whatChanges,
-      why: parsedProp.why,
+      taskSummary: cleanPropSummary,
+      whatChanges: cleanPropWhat,
+      why: cleanPropWhy,
       filesTouched: parsedProp.filesTouched,
       riskLevel: parsedProp.riskLevel,
       targetFile: parsedProp.filesTouched[0] || 'Niciun fișier modificat automat',
@@ -3254,7 +3265,7 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
         errorCode: remyErrorCode,
         verifiedAt: verifiedAtStr,
       },
-      explanation: remyExplanation,
+      explanation: sanitizeTextForClassroom(remyExplanation),
       checks: {
         honestHealthPassed: health.score <= 100 && (health.subsystems.database.ok || health.score <= 70),
         noFakeAisPassed,
@@ -3287,9 +3298,9 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
     githubChecked: Boolean(githubCheck.ok),
     githubCommitSha: githubCheck.sha || undefined,
     githubHasUpdate: githubIsNewer,
-    proposalSummary: parsedProp.summary,
-    whatChanges: parsedProp.whatChanges,
-    why: parsedProp.why,
+    proposalSummary: cleanPropSummary,
+    whatChanges: cleanPropWhat,
+    why: cleanPropWhy,
     filesTouched: parsedProp.filesTouched,
     riskLevel: parsedProp.riskLevel,
     remyVerdict: remyVerdictType,
@@ -3302,19 +3313,51 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
   dailyJournal.unshift(journalEntry);
   if (dailyJournal.length > 60) dailyJournal.pop();
 
-  addClassroomDiscussion({
-    sender: council.proposerEngine || 'AI Propunător',
-    senderRole: 'Propunător (Clasa AI)',
-    message: parsedProp.summary || 'Propunere autonomă generată.',
-    verdict: 'NEVERIFICAT',
-  });
+  // Discuție per AI în Clasa AI la problemă/ciclu zilnic: fiecare AI configurat scrie separat, ceilalți comentează
+  const respondedProposers = council.proposerResults.filter((r) => r.ok && r.text);
+  if (respondedProposers.length > 0) {
+    respondedProposers.forEach((member, idx) => {
+      let causeAndProposal = member.text || '';
+      const jsonMatch = causeAndProposal.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        try {
+          const parsedM = JSON.parse(jsonMatch[0]);
+          const parts: string[] = [];
+          if (parsedM.cause) parts.push(`Cauză: ${parsedM.cause}`);
+          if (parsedM.title || parsedM.reason) parts.push(`Propunere: ${parsedM.title || ''}${parsedM.reason ? ` (${parsedM.reason})` : ''}`);
+          if (parts.length > 0) causeAndProposal = parts.join(' · ');
+        } catch {}
+      }
+      addClassroomDiscussion({
+        sender: member.engineName || member.label,
+        senderRole: idx === 0 ? 'Bancă AI · Propunător Principal' : 'Bancă AI · Propunere & Analiză Separată',
+        message: causeAndProposal,
+        verdict: 'NEVERIFICAT',
+      });
+    });
+  } else {
+    addClassroomDiscussion({
+      sender: council.proposerEngine || 'AI Propunător',
+      senderRole: 'Propunător (Clasa AI)',
+      message: `Cauză identificată: ${cleanPropWhy || 'Diagnostic sistem'} · Propunere: ${cleanPropSummary || cleanPropWhat || 'Optimizare cod'}.`,
+      verdict: 'NEVERIFICAT',
+    });
+  }
 
   addClassroomDiscussion({
     sender: council.reviewerEngine || 'Verificator Consiliu',
-    senderRole: 'Revizuitor',
-    message: `${council.reviewVerdict}: ${council.reviewReason || 'Verificare cod realizată.'}`,
+    senderRole: 'Revizuitor (Comentariu)',
+    message: `Comentariu revizuire: ${council.reviewVerdict} — ${cleanReviewReason || 'Analiză cod'}.`,
     verdict: council.reviewVerdict === 'APROB' ? 'APROB' : 'RESPING',
   });
+
+  if (council.safetyCheckerEngine && cleanSafetySummary) {
+    addClassroomDiscussion({
+      sender: council.safetyCheckerEngine,
+      senderRole: 'Securitate & Confinement (Comentariu)',
+      message: `Comentariu siguranță: ${cleanSafetySummary}`,
+    });
+  }
 
   addClassroomDiscussion({
     sender: remyEngineUsed || 'Remy Verificator',
@@ -3324,14 +3367,14 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
     proof: preTestsRun.join(', '),
   });
 
-  const [pCycle, pHistory, pJournal] = await Promise.all([
+  const [pCycle, pHistory, pJournal, pClassroom] = await Promise.all([
     persistSettingWithLocalFallback('autonomous_daily_cycle', JSON.stringify(cycle), cycle, 'autonomous_daily_cycle'),
     persistSettingWithLocalFallback('autonomous_cycles_history', JSON.stringify(autonomousCyclesHistory), autonomousCyclesHistory, 'autonomous_cycles_history'),
     persistSettingWithLocalFallback('autonomous_daily_journal', JSON.stringify(dailyJournal), dailyJournal, 'autonomous_daily_journal'),
     persistSettingWithLocalFallback('autonomous_classroom_discussions', JSON.stringify(getClassroomDiscussions()), getClassroomDiscussions(), 'autonomous_classroom_discussions'),
   ]);
-  if (!pCycle.dbOk || !pHistory.dbOk || !pJournal.dbOk) {
-    cycle.dbPersistenceWarning = 'Baza de date nu a confirmat salvarea completă; jurnalul și ciclul au fost păstrate în backup local sanitarizat.';
+  if (!pBudget.dbOk || !pCycle.dbOk || !pHistory.dbOk || !pJournal.dbOk || !pClassroom.dbOk) {
+    cycle.dbPersistenceWarning = 'Baza de date nu a confirmat salvarea completă (buget/ciclu/jurnal/clasă); datele au fost păstrate în backup local sanitarizat.';
   }
 
   addWaLog(`🤖 Ciclul zilnic (Remy: ${remyStatus}/${remyVerdictType}, Apeluri Consiliu: ${aiCallsThisCycle}, GitHub nou: ${githubIsNewer ? 'DA' : 'NU'}) — Status: ${approvalStatus}, Sănătate ${health.score}/100.`);
@@ -4195,174 +4238,48 @@ async function startServer() {
   });
 
   app.post('/api/autonomous/inject-instruction', requireAdmin, async (req, res) => {
-    const todayKey = getBucharestDateKey();
     const providers = getWorldAiProvidersStatus();
-    const activeEnginesCount = providers.filter((p) => p.trafficState === 'green').length;
-
-    const validation = validateInjectionRequest({
-      instruction: req.body?.instruction,
-      codeSnippet: req.body?.codeSnippet,
-      budgetUsedToday: autonomousBudgetUsedToday,
-      budgetLimit: autonomousDailyBudgetLimit,
-      lastBudgetDate: lastAutonomousBudgetDate,
-      todayKey,
-      activeEnginesCount,
+    await handleInjectInstructionEndpoint(req, res, {
+      runSwarm: async ({ prompt, systemInstruction }) => {
+        return await runWorldAiSwarm({
+          prompt,
+          systemInstruction,
+          ai,
+          unavailableIds: unavailableModelIds,
+        });
+      },
+      runCodeChecks: async () => {
+        return await runRealCodeVerificationChecks();
+      },
+      getHonestHealth: async () => {
+        return await getHonestSystemHealth();
+      },
+      persistSetting: async (key, val, payload, tag) => {
+        return await persistSettingWithLocalFallback(key, val, payload, tag);
+      },
+      logAction: (msg) => {
+        addWaLog(msg);
+      },
+      getBudget: () => autonomousBudgetUsedToday,
+      setBudget: (val) => {
+        autonomousBudgetUsedToday = val;
+      },
+      getBudgetDate: () => lastAutonomousBudgetDate,
+      setBudgetDate: (val) => {
+        lastAutonomousBudgetDate = val;
+      },
+      getBudgetLimit: () => autonomousDailyBudgetLimit,
+      getLevel: () => autonomousCurrentLevel,
+      getTodayKey: () => getBucharestDateKey(),
+      getActiveEnginesCount: () => providers.filter((p) => p.trafficState === 'green').length,
+      getKnownConfiguredAiNames: () => providers.filter((p) => p.isDirectKeyConfigured).map((p) => p.name),
+      onCycleCreated: (cycle) => {
+        latestAutonomousCycle = cycle;
+        autonomousCyclesHistory.unshift(cycle);
+        if (autonomousCyclesHistory.length > 50) autonomousCyclesHistory.pop();
+      },
+      workspaceDir: __dirname,
     });
-
-    if (!validation.allowed) {
-      return res.status(validation.statusCode || 400).json({
-        success: false,
-        error: validation.error,
-      });
-    }
-
-    setIsInjectionRunning(true);
-    setLastInjectionTimestamp(Date.now());
-    autonomousBudgetUsedToday = validation.updatedBudgetUsed;
-    lastAutonomousBudgetDate = validation.updatedBudgetDate;
-    // NOTE: lastAutonomousRunDate is intentionally NOT touched here so 08:00 morning backup and cycle are NOT skipped!
-
-    try {
-      const prompt = validation.prompt!;
-
-      const swarmRes = await runWorldAiSwarm({
-        prompt: `Instrucțiune/Cod injectat de proprietar pentru clasa AI:\n${prompt}\n\nFiecare AI configurat analizează cauza și propunerea. Scurt și la obiect.`,
-        systemInstruction: 'Ești motorul central al clasei AI a Alexiei. Analizează solicitarea tehnic.',
-        ai,
-        unavailableIds: unavailableModelIds,
-      });
-
-      const realCalls = Math.max(1, swarmRes.enginesUsed?.length || 1);
-      autonomousBudgetUsedToday += realCalls;
-
-      // Salvează persistent bugetul imediat ca să nu se piardă la restart
-      await persistSettingWithLocalFallback(
-        'autonomous_daily_budget',
-        JSON.stringify({ dateKey: todayKey, used: autonomousBudgetUsedToday }),
-        { dateKey: todayKey, used: autonomousBudgetUsedToday },
-        'autonomous_daily_budget'
-      );
-
-      // Loghează doar mărimea și rezultatul, fără conținut brut sau secrete
-      addWaLog(`🤖 Solicitare autonomă injectată procesată: ${prompt.length} bytes · Apeluri AI: ${realCalls} · Buget total: ${autonomousBudgetUsedToday}/${autonomousDailyBudgetLimit}`);
-
-      const realChecks = await runRealCodeVerificationChecks();
-      const tRemy0 = Date.now();
-      const allTestsPassed = !realChecks.hasFailed && !realChecks.hasUnverified;
-
-      const remyVerdictStatus = allTestsPassed ? 'VERIFICAT' : 'PICAT';
-      const remyExplanation = allTestsPassed
-        ? `VERIFICAT (Remy verificator subșef): Analiza instrucțiunii și testele codului existent au trecut (${realChecks.results.map((r) => r.check).join(', ')}). Propunerea rămâne NEVERIFICAT până la aprobarea explicită și aplicarea cu teste.`
-        : `PICAT (Remy verificator subșef): Testele de verificare au detectat probleme.`;
-
-      const newCycleId = `inj-${Date.now().toString(36)}`;
-      const newCycle: AutonomousDailyCycle = {
-        id: newCycleId,
-        runAt: new Date().toISOString(),
-        level: autonomousCurrentLevel,
-        budgetLimit: autonomousDailyBudgetLimit,
-        budgetUsed: autonomousBudgetUsedToday,
-        verification: await getHonestSystemHealth(),
-        repairs: [],
-        teamProposal: {
-          proposer: { engine: swarmRes.modelUsed || 'Roi AI', role: 'Propunere Injectată', output: swarmRes.text || '', durationMs: 0 },
-          reviewer: { engine: 'Remy', role: 'Verificator', output: remyExplanation, durationMs: 0 },
-          safetyChecker: { engine: 'Confinement', role: 'Securitate', output: 'Verificat', durationMs: 0 },
-          langChecker: { engine: 'TypeScript', role: 'Sintaxă', output: 'Valid', durationMs: 0 },
-          taskSummary: `Analiză autonomă la cerere (${prompt.length} bytes): Roi AI`,
-          whatChanges: swarmRes.text || '',
-          why: 'Solicitare manuală de la catedră',
-          filesTouched: [],
-          riskLevel: 'low',
-          targetFile: 'Sistem',
-          diffSnippet: 'Nicio modificare de fișier directă propusă (propunere fără modificare aplicată)',
-          safePatch: null,
-          totalAiCallsAttempted: realCalls,
-        },
-        remyVerdict: {
-          engine: 'Remy Verificator (Subșef Autonom)',
-          verdict: 'NEVERIFICAT',
-          status: remyVerdictStatus,
-          proof: {
-            testsRun: realChecks.results.map((r) => r.check),
-            errorCode: realChecks.hasFailed ? 'EȘUAT' : null,
-            verifiedAt: new Date().toISOString(),
-          },
-          explanation: remyExplanation,
-          checks: {
-            honestHealthPassed: !realChecks.hasFailed,
-            noFakeAisPassed: true,
-            noSecretsInLogsPassed: true,
-            noBaileysOrEnvInGitPassed: true,
-            noSwarmAbusePassed: autonomousBudgetUsedToday <= autonomousDailyBudgetLimit,
-          },
-          durationMs: Date.now() - tRemy0,
-        },
-        testsPassed: allTestsPassed,
-        approvalStatus: 'pending_user_approval',
-        applied: false,
-        rolledBack: false,
-      };
-
-      latestAutonomousCycle = newCycle;
-      autonomousCyclesHistory.unshift(newCycle);
-      if (autonomousCyclesHistory.length > 50) autonomousCyclesHistory.pop();
-
-      // Discuție reală în Clasa AI (sanitarizată, fără secrete)
-      addClassroomDiscussion({
-        sender: 'Alexandru (Catedră)',
-        senderRole: 'Profesor & Coordonator',
-        message: `Instrucțiune trimisă spre analiză autonomă (${prompt.length} bytes).`,
-        isOwner: true,
-      });
-
-      addClassroomDiscussion({
-        sender: swarmRes.modelUsed || 'Roi AI (Clasa AI)',
-        senderRole: 'Echipa AI (Bănci)',
-        message: swarmRes.text ? swarmRes.text.slice(0, 300) : 'Analiză efectuată fără modificări directe.',
-        verdict: 'NEVERIFICAT',
-      });
-
-      addClassroomDiscussion({
-        sender: 'Remy Verificator (Subșef)',
-        senderRole: 'Verificator Autonom',
-        message: remyExplanation,
-        verdict: 'NEVERIFICAT',
-        proof: realChecks.results.map((r) => r.check).join(', '),
-      });
-
-      await persistSettingWithLocalFallback(
-        'autonomous_classroom_discussions',
-        JSON.stringify(getClassroomDiscussions()),
-        getClassroomDiscussions(),
-        'autonomous_classroom_discussions'
-      );
-
-      res.json({
-        success: true,
-        instructionSize: prompt.length,
-        swarmResult: {
-          ok: Boolean(swarmRes.text),
-          text: swarmRes.text || 'Niciun răspuns de la AI.',
-          modelUsed: swarmRes.modelUsed || 'Roi AI',
-          enginesUsed: swarmRes.enginesUsed || [],
-        },
-        remyVerdict: {
-          verdict: 'NEVERIFICAT',
-          status: remyVerdictStatus,
-          engine: 'Remy Verificator (Subșef Autonom)',
-          explanation: remyExplanation,
-          durationMs: Date.now() - tRemy0,
-        },
-        verification: realChecks,
-        time: new Date().toISOString(),
-      });
-    } catch (e: any) {
-      const sanitized = sanitizeProviderError(e?.message || 'Eroare necunoscută');
-      res.status(500).json({ success: false, error: `Eroare la execuția instrucțiunii autonome: ${sanitized}` });
-    } finally {
-      setIsInjectionRunning(false);
-    }
   });
 
   app.post('/api/autonomous/set-level', requireAdmin, async (req, res) => {

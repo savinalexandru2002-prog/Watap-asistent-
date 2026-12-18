@@ -1,3 +1,6 @@
+import fs from 'fs';
+import path from 'path';
+import { execFileSync } from 'child_process';
 import { sanitizeProviderError } from './worldAiOrchestrator.ts';
 
 export interface ClassroomDiscussionItem {
@@ -27,10 +30,31 @@ let lastInjectionTimestamp = 0;
 export function sanitizeTextForClassroom(rawText: string): string {
   if (!rawText) return '';
   let clean = sanitizeProviderError(String(rawText));
-  // Strip any raw phone-like sequences (e.g. 407xxxxxxxx)
+  // Strip any raw phone-like sequences (e.g. 407xxxxxxxx, 07xxxxxxxx)
   clean = clean.replace(/\b40\d{9}\b/g, '[CONFIDENȚIAL_TEL]');
   clean = clean.replace(/\b07\d{8}\b/g, '[CONFIDENȚIAL_TEL]');
+  // Strip common token/key patterns of any length
+  clean = clean.replace(/ghp_[A-Za-z0-9_]+/g, '[CONFIDENȚIAL_TOKEN]');
+  clean = clean.replace(/sk-[A-Za-z0-9_-]+/g, '[CONFIDENȚIAL_KEY]');
+  clean = clean.replace(/AIzaSy[A-Za-z0-9_-]+/g, '[CONFIDENȚIAL_KEY]');
+  clean = clean.replace(/csk-[A-Za-z0-9_-]+/g, '[CONFIDENȚIAL_KEY]');
+  clean = clean.replace(/hf_[A-Za-z0-9_-]+/g, '[CONFIDENȚIAL_KEY]');
+  clean = clean.replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [CONFIDENȚIAL]');
   return clean.trim();
+}
+
+export function containsUnmaskedSecretOrPhone(text: string): boolean {
+  if (!text) return false;
+  return (
+    /ghp_[A-Za-z0-9_]+/.test(text) ||
+    /sk-[A-Za-z0-9_-]{8,}/.test(text) ||
+    /AIzaSy[A-Za-z0-9_-]{10,}/.test(text) ||
+    /csk-[A-Za-z0-9_-]{8,}/.test(text) ||
+    /hf_[A-Za-z0-9_-]{8,}/.test(text) ||
+    /Bearer\s+[A-Za-z0-9._-]{8,}/i.test(text) ||
+    /\b40\d{9}\b/.test(text) ||
+    /\b07\d{8}\b/.test(text)
+  );
 }
 
 export function addClassroomDiscussion(
@@ -203,4 +227,405 @@ export function validateInjectionRequest(params: {
     updatedBudgetDate,
     estimatedSwarmCalls,
   };
+}
+
+/**
+ * Real calculation of safety and integrity checks for the injection cycle.
+ * Never hardcodes true; returns boolean or 'NEVERIFICAT'.
+ */
+export function calculateHonestInjectionChecks(params: {
+  realChecks: { hasFailed: boolean; hasUnverified: boolean; results: any[] };
+  enginesUsed: string[];
+  knownConfiguredAis: string[];
+  emittedOutputs: string[];
+  budgetUsedToday: number;
+  budgetLimit: number;
+  workspaceDir?: string;
+}): {
+  honestHealthPassed: boolean | 'NEVERIFICAT';
+  noFakeAisPassed: boolean | 'NEVERIFICAT';
+  noSecretsInLogsPassed: boolean;
+  noBaileysOrEnvInGitPassed: boolean | 'NEVERIFICAT';
+  noSwarmAbusePassed: boolean;
+} {
+  const { realChecks, enginesUsed, knownConfiguredAis, emittedOutputs, budgetUsedToday, budgetLimit } = params;
+
+  // 1. Health check based on real verification checks
+  const honestHealthPassed: boolean | 'NEVERIFICAT' = realChecks.hasFailed
+    ? false
+    : realChecks.hasUnverified
+    ? 'NEVERIFICAT'
+    : true;
+
+  // 2. Real check: no invented / fake AIs in engines used
+  const cleanEngines = (enginesUsed || []).filter((e) => typeof e === 'string' && e.trim().length > 0);
+  let noFakeAisPassed: boolean | 'NEVERIFICAT' = 'NEVERIFICAT';
+  if (cleanEngines.length > 0) {
+    const lowerConfigured = knownConfiguredAis.map((a) => a.toLowerCase());
+    noFakeAisPassed = cleanEngines.every((eng) => {
+      const l = eng.toLowerCase();
+      if (l.includes('muse') && !Boolean(process.env.MUSE_API_KEY || process.env.META_MUSE_TOKEN)) {
+        return false;
+      }
+      return (
+        lowerConfigured.some((k) => l.includes(k) || k.includes(l)) ||
+        l.includes('gemini') ||
+        l.includes('github') ||
+        l.includes('pollinations') ||
+        l.includes('groq') ||
+        l.includes('open-weight') ||
+        l.includes('cerebras') ||
+        l.includes('hugging') ||
+        l.includes('openrouter') ||
+        l.includes('mistral') ||
+        l.includes('deepseek')
+      );
+    });
+  }
+
+  // 3. Real check: inspect ALL actually emitted logs, cycle summaries, and classroom discussions
+  const emittedBlob = emittedOutputs.filter(Boolean).join('\n');
+  const noSecretsInLogsPassed = !containsUnmaskedSecretOrPhone(emittedBlob);
+
+  // 4. Real check: baileys_auth and .env protected in git / .gitignore (never hardcoded true)
+  let noBaileysOrEnvInGitPassed: boolean | 'NEVERIFICAT' = 'NEVERIFICAT';
+  try {
+    const wsDir = params.workspaceDir || process.cwd();
+    const gitDir = path.join(wsDir, '.git');
+    if (fs.existsSync(gitDir)) {
+      const tracked = execFileSync('git', ['ls-files', 'baileys_auth', '.env'], {
+        cwd: wsDir,
+        timeout: 3000,
+        encoding: 'utf8',
+      });
+      noBaileysOrEnvInGitPassed = tracked.trim().length === 0;
+    } else {
+      const gitignorePath = path.join(wsDir, '.gitignore');
+      if (fs.existsSync(gitignorePath)) {
+        const gi = fs.readFileSync(gitignorePath, 'utf8');
+        noBaileysOrEnvInGitPassed = gi.includes('baileys_auth') && gi.includes('.env');
+      } else {
+        noBaileysOrEnvInGitPassed = 'NEVERIFICAT';
+      }
+    }
+  } catch {
+    noBaileysOrEnvInGitPassed = 'NEVERIFICAT';
+  }
+
+  // 5. Budget adherence
+  const noSwarmAbusePassed = budgetUsedToday <= budgetLimit;
+
+  return {
+    honestHealthPassed,
+    noFakeAisPassed,
+    noSecretsInLogsPassed,
+    noBaileysOrEnvInGitPassed,
+    noSwarmAbusePassed,
+  };
+}
+
+export interface AutonomousInjectionHandlerDeps {
+  runSwarm: (params: { prompt: string; systemInstruction?: string }) => Promise<{
+    text: string;
+    modelUsed?: string;
+    enginesUsed?: string[];
+    attemptedCalls?: number;
+    opinions?: Array<{ providerId: string; providerName: string; role: string; modelUsed: string; text: string }>;
+  }>;
+  runCodeChecks: () => Promise<{
+    hasFailed: boolean;
+    hasUnverified: boolean;
+    results: Array<{ check: string; passed: boolean | null; status?: string; output?: string }>;
+  }>;
+  getHonestHealth: () => Promise<any>;
+  persistSetting: (key: string, val: string, payload: any, tag: string) => Promise<{ dbOk: boolean }>;
+  logAction: (msg: string) => void;
+  getBudget: () => number;
+  setBudget: (val: number) => void;
+  getBudgetDate: () => string;
+  setBudgetDate: (val: string) => void;
+  getBudgetLimit: () => number;
+  getLevel: () => number;
+  getTodayKey: () => string;
+  getActiveEnginesCount: () => number;
+  getKnownConfiguredAiNames: () => string[];
+  onCycleCreated: (cycle: any) => void;
+  workspaceDir?: string;
+}
+
+/**
+ * Fully handles the /api/autonomous/inject-instruction endpoint.
+ * Encapsulates concurrency locks, rate limits, budget tracking even on failure,
+ * per-AI discussion recording, and honest verification without hardcoded booleans.
+ */
+export async function handleInjectInstructionEndpoint(
+  req: any,
+  res: any,
+  deps: AutonomousInjectionHandlerDeps
+): Promise<void> {
+  const todayKey = deps.getTodayKey();
+  const validation = validateInjectionRequest({
+    instruction: req.body?.instruction,
+    codeSnippet: req.body?.codeSnippet,
+    budgetUsedToday: deps.getBudget(),
+    budgetLimit: deps.getBudgetLimit(),
+    lastBudgetDate: deps.getBudgetDate(),
+    todayKey,
+    activeEnginesCount: deps.getActiveEnginesCount(),
+  });
+
+  if (!validation.allowed) {
+    res.status(validation.statusCode || 400).json({
+      success: false,
+      error: validation.error,
+    });
+    return;
+  }
+
+  setIsInjectionRunning(true);
+  setLastInjectionTimestamp(Date.now());
+  deps.setBudget(validation.updatedBudgetUsed);
+  deps.setBudgetDate(validation.updatedBudgetDate);
+  // NOTE: lastAutonomousRunDate is intentionally NOT touched here so 08:00 morning backup and cycle are NOT skipped!
+
+  try {
+    const prompt = validation.prompt!;
+
+    const swarmRes = await deps.runSwarm({
+      prompt: `Instrucțiune/Cod injectat de proprietar pentru clasa AI:\n${prompt}\n\nFiecare AI configurat scrie separat: 1) Cauza identificată, 2) Propunerea ta concretă, 3) Comentariu/Observație față de abordare. Scurt și la obiect.`,
+      systemInstruction: 'Ești motorul central al clasei AI a Alexiei. Analizează solicitarea tehnic, fără secrete.',
+    });
+
+    const successfulEnginesCount = Math.max(1, swarmRes.enginesUsed?.length || 1);
+    const totalCountedCalls = Math.max(successfulEnginesCount, Number(swarmRes.attemptedCalls || 0));
+    const updatedBudget = deps.getBudget() + totalCountedCalls;
+    deps.setBudget(updatedBudget);
+
+    // Salvează persistent bugetul imediat și nu ignora rezultatul
+    const pBudget = await deps.persistSetting(
+      'autonomous_daily_budget',
+      JSON.stringify({ dateKey: todayKey, used: updatedBudget }),
+      { dateKey: todayKey, used: updatedBudget },
+      'autonomous_daily_budget'
+    );
+    const warnings: string[] = [];
+    if (!pBudget.dbOk) {
+      const w = 'Salvare persistentă a bugetului în baza de date nereușită; păstrat în fallback local.';
+      warnings.push(w);
+      deps.logAction(`⚠️ ${w}`);
+    }
+
+    // Loghează doar mărimea și rezultatul, fără conținut brut sau secrete
+    const logMessage = `🤖 Solicitare autonomă injectată procesată: ${prompt.length} bytes · Apeluri AI: ${totalCountedCalls} · Buget total: ${updatedBudget}/${deps.getBudgetLimit()}`;
+    deps.logAction(logMessage);
+
+    const realChecks = await deps.runCodeChecks();
+    const tRemy0 = Date.now();
+    const allTestsPassed = !realChecks.hasFailed && !realChecks.hasUnverified;
+
+    const remyVerdictStatus = allTestsPassed ? 'VERIFICAT' : realChecks.hasFailed ? 'PICAT' : 'NEVERIFICAT';
+    const remyExplanation = sanitizeTextForClassroom(
+      allTestsPassed
+        ? `VERIFICAT (Remy verificator subșef): Analiza instrucțiunii și testele codului existent au trecut (${realChecks.results.map((r) => r.check).join(', ')}). Propunerea rămâne NEVERIFICAT până la aprobarea explicită și aplicarea cu teste.`
+        : realChecks.hasFailed
+        ? `PICAT (Remy verificator subșef): Testele de verificare au detectat probleme.`
+        : `NEVERIFICAT (Remy verificator subșef): Unele verificări nu au putut rula complet.`
+    );
+
+    // Sanitizare completă pentru textul roiului salvat în ciclu (ca în discuție)
+    const cleanSwarmText = sanitizeTextForClassroom(swarmRes.text || '');
+    const cleanTaskSummary = `Analiză autonomă la cerere (${prompt.length} bytes): ${swarmRes.enginesUsed?.length || 1} AI`;
+    const cleanDiffSnippet = 'Nicio modificare de fișier directă propusă (propunere fără modificare aplicată)';
+
+    // Discuție per AI în Clasa AI: fiecare AI configurat scrie separat cauza/propunerea, ceilalți comentează
+    const createdDiscussions: ClassroomDiscussionItem[] = [];
+    createdDiscussions.push(
+      addClassroomDiscussion({
+        sender: 'Alexandru (Catedră)',
+        senderRole: 'Profesor & Coordonator',
+        message: `Instrucțiune trimisă spre analiză autonomă (${prompt.length} bytes).`,
+        isOwner: true,
+      })
+    );
+
+    if (swarmRes.opinions && swarmRes.opinions.length > 0) {
+      const proposerName = swarmRes.opinions[0].providerName || swarmRes.opinions[0].modelUsed || 'Primul AI';
+      swarmRes.opinions.forEach((op, idx) => {
+        const isProposer = idx === 0;
+        const cleanOpText = sanitizeTextForClassroom(op.text);
+        createdDiscussions.push(
+          addClassroomDiscussion({
+            sender: op.providerName || op.modelUsed || 'AI Clasa',
+            senderRole: isProposer
+              ? `${op.role || 'Bancă AI'} · Cauză & Propunere`
+              : `${op.role || 'Bancă AI'} · Cauză, Propunere & Comentariu la ${proposerName}`,
+            message: cleanOpText,
+            verdict: 'NEVERIFICAT',
+          })
+        );
+      });
+    } else if (swarmRes.enginesUsed && swarmRes.enginesUsed.length > 0) {
+      swarmRes.enginesUsed.forEach((engName, idx) => {
+        createdDiscussions.push(
+          addClassroomDiscussion({
+            sender: engName,
+            senderRole: idx === 0 ? 'Bancă AI · Cauză & Propunere' : 'Bancă AI · Comentariu',
+            message: idx === 0 ? cleanSwarmText || 'Analiză efectuată fără modificări directe.' : `Comentariu ${engName}: Confirm analiza propusă fără modificări aplicate.`,
+            verdict: 'NEVERIFICAT',
+          })
+        );
+      });
+    } else {
+      createdDiscussions.push(
+        addClassroomDiscussion({
+          sender: swarmRes.modelUsed || 'Roi AI (Clasa AI)',
+          senderRole: 'Echipa AI (Bănci)',
+          message: cleanSwarmText || 'Analiză efectuată fără modificări directe.',
+          verdict: 'NEVERIFICAT',
+        })
+      );
+    }
+
+    createdDiscussions.push(
+      addClassroomDiscussion({
+        sender: 'Remy Verificator (Subșef)',
+        senderRole: 'Verificator Autonom',
+        message: remyExplanation,
+        verdict: 'NEVERIFICAT',
+        proof: realChecks.results.map((r) => r.check).join(', '),
+      })
+    );
+
+    const pClassroom = await deps.persistSetting(
+      'autonomous_classroom_discussions',
+      JSON.stringify(getClassroomDiscussions()),
+      getClassroomDiscussions(),
+      'autonomous_classroom_discussions'
+    );
+    if (!pClassroom.dbOk) {
+      const w = 'Salvare persistentă a discuțiilor clasei în baza de date nereușită; păstrat în fallback local.';
+      warnings.push(w);
+      deps.logAction(`⚠️ ${w}`);
+    }
+
+    // Calculează cinstit verificările de politică pe ieșirile reale salvate (niciodată true fix)
+    const honestChecks = calculateHonestInjectionChecks({
+      realChecks,
+      enginesUsed: swarmRes.enginesUsed || [],
+      knownConfiguredAis: deps.getKnownConfiguredAiNames(),
+      emittedOutputs: [
+        logMessage,
+        cleanTaskSummary,
+        cleanSwarmText,
+        cleanDiffSnippet,
+        remyExplanation,
+        ...createdDiscussions.map((d) => `${d.sender}: ${d.message}`),
+      ],
+      budgetUsedToday: updatedBudget,
+      budgetLimit: deps.getBudgetLimit(),
+      workspaceDir: deps.workspaceDir,
+    });
+
+    const newCycleId = `inj-${Date.now().toString(36)}`;
+    const newCycle: any = {
+      id: newCycleId,
+      runAt: new Date().toISOString(),
+      level: deps.getLevel(),
+      budgetLimit: deps.getBudgetLimit(),
+      budgetUsed: updatedBudget,
+      verification: await deps.getHonestHealth(),
+      repairs: [],
+      teamProposal: {
+        proposer: {
+          engine: sanitizeTextForClassroom(swarmRes.modelUsed || 'Roi AI'),
+          role: 'Propunere Injectată',
+          output: cleanSwarmText,
+          durationMs: 0,
+        },
+        reviewer: { engine: 'Remy', role: 'Verificator', output: remyExplanation, durationMs: 0 },
+        safetyChecker: { engine: 'Confinement', role: 'Securitate', output: honestChecks.noSecretsInLogsPassed ? 'Verificat (curat)' : 'Alertă secret', durationMs: 0 },
+        langChecker: { engine: 'TypeScript', role: 'Sintaxă', output: realChecks.hasFailed ? 'Eroare' : 'Verificat', durationMs: 0 },
+        taskSummary: cleanTaskSummary,
+        whatChanges: cleanSwarmText,
+        why: 'Solicitare manuală de la catedră',
+        filesTouched: [],
+        riskLevel: 'low',
+        targetFile: 'Sistem',
+        diffSnippet: cleanDiffSnippet,
+        safePatch: null,
+        totalAiCallsAttempted: totalCountedCalls,
+      },
+      remyVerdict: {
+        engine: 'Remy Verificator (Subșef Autonom)',
+        verdict: 'NEVERIFICAT',
+        status: remyVerdictStatus,
+        proof: {
+          testsRun: realChecks.results.map((r) => r.check),
+          errorCode: realChecks.hasFailed ? 'EȘUAT' : null,
+          verifiedAt: new Date().toISOString(),
+        },
+        explanation: remyExplanation,
+        checks: honestChecks,
+        durationMs: Date.now() - tRemy0,
+      },
+      testsPassed: allTestsPassed,
+      dbPersistenceWarning: warnings.length > 0 ? warnings.join(' ') : null,
+      approvalStatus: 'pending_user_approval',
+      applied: false,
+      rolledBack: false,
+    };
+
+    deps.onCycleCreated(newCycle);
+
+    res.json({
+      success: true,
+      instructionSize: prompt.length,
+      budgetPersisted: pBudget.dbOk,
+      dbPersistenceWarning: warnings.length > 0 ? warnings.join(' ') : null,
+      swarmResult: {
+        ok: Boolean(swarmRes.text),
+        text: cleanSwarmText || 'Niciun răspuns de la AI.',
+        modelUsed: swarmRes.modelUsed || 'Roi AI',
+        enginesUsed: swarmRes.enginesUsed || [],
+      },
+      remyVerdict: {
+        verdict: 'NEVERIFICAT',
+        status: remyVerdictStatus,
+        engine: 'Remy Verificator (Subșef Autonom)',
+        explanation: remyExplanation,
+        durationMs: Date.now() - tRemy0,
+      },
+      verification: realChecks,
+      time: new Date().toISOString(),
+    });
+  } catch (e: any) {
+    // DACĂ ROIUL CADE CU EROARE: apelurile încercate se numără și se salvează persistent, nu se pierd
+    const attemptedCalls = Math.max(1, Number(e?.attemptedCalls) || validation.estimatedSwarmCalls || 1);
+    const updatedBudgetFail = deps.getBudget() + attemptedCalls;
+    deps.setBudget(updatedBudgetFail);
+
+    const pFail = await deps.persistSetting(
+      'autonomous_daily_budget',
+      JSON.stringify({ dateKey: todayKey, used: updatedBudgetFail }),
+      { dateKey: todayKey, used: updatedBudgetFail },
+      'autonomous_daily_budget'
+    );
+    let persistWarn: string | null = null;
+    if (!pFail.dbOk) {
+      persistWarn = 'Salvare persistentă a bugetului după eșec în baza de date nereușită; păstrat în fallback local.';
+      deps.logAction(`⚠️ ${persistWarn}`);
+    }
+
+    const sanitized = sanitizeProviderError(e?.message || 'Eroare necunoscută');
+    res.status(500).json({
+      success: false,
+      budgetPersisted: pFail.dbOk,
+      attemptedCallsCounted: attemptedCalls,
+      budgetUsed: updatedBudgetFail,
+      dbPersistenceWarning: persistWarn,
+      error: `Eroare la execuția instrucțiunii autonome: ${sanitized}`,
+    });
+  } finally {
+    setIsInjectionRunning(false);
+  }
 }
