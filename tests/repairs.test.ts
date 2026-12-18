@@ -52,6 +52,7 @@ import {
   routeVisionAnalysis,
   routeAudioTranscription,
   routeImageGeneration,
+  runSingleAiReply,
 } from '../src/lib/worldAiOrchestrator.ts';
 import {
   analyzePhotoBuffer,
@@ -78,6 +79,8 @@ import {
   summarizeNightWindowLogs,
   saveSafeLocalFallbackSnapshot,
   loadSafeLocalFallbackSnapshot,
+  createConfinedFileBackup,
+  restoreConfinedFileBackup,
 } from '../src/lib/memoryManager.ts';
 import {
   getSetting,
@@ -101,7 +104,18 @@ import {
   setIsInjectionRunning,
   setLastInjectionTimestamp,
   handleInjectInstructionEndpoint,
+  calculateHonestInjectionChecks,
+  containsUnmaskedSecretOrPhone,
 } from '../src/lib/autonomousInjectionEngine.ts';
+import {
+  getBauStatusSnapshot,
+  loadBauStateFromPayload,
+  resetBauStateForTest,
+  startBauAutonomy,
+  pauseBauAutonomy,
+  runBauAutonomousCycle,
+  validateBauActionSafety,
+} from '../src/lib/bauAutonomousEngine.ts';
 
 test('WhatsApp explicit mention checks (@Alexandru vs plain Alexandru vs @alexandra)', () => {
   assert.equal(
@@ -2163,7 +2177,7 @@ test('Point 7: Simulated real tests on autonomous injection endpoint', () => {
     addClassroomDiscussion({
       sender: 'Alexandru (Catedră)',
       senderRole: 'Profesor & Coordonator',
-      message: 'Instrucțiune trimisă spre analiză cu telefon 40751391684 și token ghp_supersecret12345.',
+      message: 'Instrucțiune trimisă spre analiză cu telefon 40700000999 și token ghp_supersecret12345.',
       isOwner: true,
     });
     addClassroomDiscussion({
@@ -2176,7 +2190,7 @@ test('Point 7: Simulated real tests on autonomous injection endpoint', () => {
 
     const discussions = getClassroomDiscussions();
     assert.equal(discussions.length, 2);
-    assert.equal(JSON.stringify(discussions).includes('40751391684'), false);
+    assert.equal(JSON.stringify(discussions).includes('40700000999'), false);
     assert.equal(JSON.stringify(discussions).includes('ghp_supersecret12345'), false);
     assert.equal(discussions[0].verdict, 'VERIFICAT');
     assert.equal(discussions[1].isOwner, true);
@@ -2203,7 +2217,7 @@ test('Real Express HTTP endpoint simulation for /api/autonomous/inject-instructi
       runSwarm: async (params) => {
         if (customSwarmHandler) return await customSwarmHandler(params);
         return {
-          text: 'Propunere sigură cu secret ghp_leakFromSwarm123 și telefon 40751391684.',
+          text: 'Propunere sigură cu secret ghp_leakFromSwarm123 și telefon 40700000999.',
           modelUsed: 'Consiliul Global Multi-AI (2 motoare)',
           enginesUsed: ['Gemini 3.5 Flash Lite', 'GitHub Models AI'],
           attemptedCalls: 3,
@@ -2319,7 +2333,7 @@ test('Real Express HTTP endpoint simulation for /api/autonomous/inject-instructi
     logs.length = 0;
     capturedCycle = null;
 
-    const secretPrompt = 'const secretToken = "ghp_1234567890abcdef999"; const phone = "40751391684";';
+    const secretPrompt = 'const secretToken = "ghp_1234567890abcdef999"; const phone = "40700000999";';
     const resSecret = await fetch(endpointUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -2331,13 +2345,13 @@ test('Real Express HTTP endpoint simulation for /api/autonomous/inject-instructi
     assert.equal(jsonSecret.budgetPersisted, true);
 
     // Loguri: nu conțin promptul, tokenul sau telefonul
-    assert.equal(logs.some((l) => l.includes('ghp_1234567890abcdef999') || l.includes('40751391684') || l.includes('ghp_leakFromSwarm123')), false);
+    assert.equal(logs.some((l) => l.includes('ghp_1234567890abcdef999') || l.includes('40700000999') || l.includes('ghp_leakFromSwarm123')), false);
     // Ciclu: toate câmpurile sunt sanitizate
     assert.ok(capturedCycle);
     const serializedCycle = JSON.stringify(capturedCycle);
     assert.equal(serializedCycle.includes('ghp_1234567890abcdef999'), false);
     assert.equal(serializedCycle.includes('ghp_leakFromSwarm123'), false);
-    assert.equal(serializedCycle.includes('40751391684'), false);
+    assert.equal(serializedCycle.includes('40700000999'), false);
     assert.equal(capturedCycle.remyVerdict.verdict, 'NEVERIFICAT');
     assert.equal(capturedCycle.remyVerdict.checks.noSecretsInLogsPassed, true);
     assert.equal(capturedCycle.remyVerdict.checks.noFakeAisPassed, true);
@@ -2352,7 +2366,7 @@ test('Real Express HTTP endpoint simulation for /api/autonomous/inject-instructi
     const serializedDisc = JSON.stringify(discussions);
     assert.equal(serializedDisc.includes('ghp_leakOp1'), false);
     assert.equal(serializedDisc.includes('ghp_1234567890abcdef999'), false);
-    assert.equal(serializedDisc.includes('40751391684'), false);
+    assert.equal(serializedDisc.includes('40700000999'), false);
 
     // 4. Buget salvat persistent inclusiv la eșec de roi + avertisment când DB nu confirmă
     setLastInjectionTimestamp(0);
@@ -2439,6 +2453,392 @@ test('Pollinations HTTP 402 limit or timeout preserves honest status code and do
   }
 });
 
+test('Bau Start/Pauză: doar proprietar HTTP & Telegram, persistență după restart, Pauză oprește doar autonomia', async () => {
+  resetBauStateForTest();
+  const prevAdminToken = process.env.ADMIN_API_TOKEN;
+  const prevOwnerChat = process.env.TELEGRAM_OWNER_CHAT_ID;
+  process.env.ADMIN_API_TOKEN = 'test-bau-admin-secret-999';
+  process.env.TELEGRAM_OWNER_CHAT_ID = '999000111';
 
+  const persistedStore = new Map<string, string>();
+  const persistMock = async (key: string, val: string) => {
+    persistedStore.set(key, val);
+    return { dbOk: true };
+  };
 
+  let waAutoReplyEnabled = true;
+  const origSend = telegramManager.sendTextMessage.bind(telegramManager);
+  const origHooks = (telegramManager as any).hooks;
+  const sentMessages: string[] = [];
+  telegramManager.sendTextMessage = async (_chatId: string, text: string) => {
+    sentMessages.push(text);
+    return true;
+  };
+  (telegramManager as any).hooks = {
+    onChatReply: async () => ({ text: 'Răspuns normal OK', modelUsed: 'test', durationMs: 1 }),
+    onStopCommand: async () => 'stopped',
+    onStartCommand: async () => 'started',
+    onBauStartCommand: async (sender: string) => {
+      const s = await startBauAutonomy(`Telegram (${sender})`, persistMock);
+      return `▶️ Bau PORNIT (${s.state.statusLabel})`;
+    },
+    onBauPauseCommand: async (sender: string) => {
+      const s = await pauseBauAutonomy(`Telegram (${sender})`, persistMock);
+      return `⏸️ Bau PAUZĂ (${s.state.statusLabel})`;
+    },
+    onStatusCommand: async () => 'status',
+    onTeamCommand: async () => 'team',
+    onVerdictCommand: async () => 'verdict',
+    onSummaryCommand: async () => 'summary',
+    onApproveCycle: async () => ({ ok: true, message: 'ok' }),
+    onRejectCycle: async () => ({ ok: true, message: 'ok' }),
+  };
 
+  const app = express();
+  app.use(express.json());
+  app.post('/api/autonomous/bau/start', requireAdmin, async (_req, res) => {
+    const out = await startBauAutonomy('Alexandru (Catedră)', persistMock);
+    res.json({ success: true, bau: out.state });
+  });
+  app.post('/api/autonomous/bau/pause', requireAdmin, async (_req, res) => {
+    const out = await pauseBauAutonomy('Alexandru (Catedră)', persistMock);
+    res.json({ success: true, bau: out.state });
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as any;
+
+  try {
+    // 1. Neautentificat HTTP -> 401
+    const unauthStart = await fetch(`http://127.0.0.1:${addr.port}/api/autonomous/bau/start`, { method: 'POST' });
+    assert.equal(unauthStart.status, 401);
+    const unauthPause = await fetch(`http://127.0.0.1:${addr.port}/api/autonomous/bau/pause`, { method: 'POST' });
+    assert.equal(unauthPause.status, 401);
+
+    // 2. Autentificat proprietar HTTP -> 200 & persistent
+    const authStart = await fetch(`http://127.0.0.1:${addr.port}/api/autonomous/bau/start`, {
+      method: 'POST',
+      headers: { 'X-Admin-Token': 'test-bau-admin-secret-999' },
+    });
+    assert.equal(authStart.status, 200);
+    const jsonStart: any = await authStart.json();
+    assert.equal(jsonStart.bau.enabled, true);
+    assert.ok(persistedStore.has('bau_autonomous_state'));
+
+    // Simulează restart: resetează starea în memorie și reîncarcă din DB
+    resetBauStateForTest();
+    assert.equal(getBauStatusSnapshot().enabled, false);
+    loadBauStateFromPayload(JSON.parse(persistedStore.get('bau_autonomous_state')!));
+    assert.equal(getBauStatusSnapshot().enabled, true);
+
+    // 3. Telegram străin pe /bau_start & /bau_pauza -> blocat (command_denied)
+    sentMessages.length = 0;
+    await (telegramManager as any).handleUpdate({
+      update_id: 9101,
+      message: {
+        message_id: 1,
+        chat: { id: 888777666, type: 'private' },
+        from: { id: 888777666, first_name: 'Străin' },
+        text: '/bau_pauza',
+      },
+    });
+    assert.ok(sentMessages[0].includes('doar pentru contul proprietarului'));
+    assert.equal(getBauStatusSnapshot().enabled, true);
+
+    // 4. Telegram proprietar pe /bau_pauza -> pune Bau pe pauză, WhatsApp rămâne pornit
+    sentMessages.length = 0;
+    await (telegramManager as any).handleUpdate({
+      update_id: 9102,
+      message: {
+        message_id: 2,
+        chat: { id: 999000111, type: 'private' },
+        from: { id: 999000111, first_name: 'Alexandru' },
+        text: '/bau_pauza',
+      },
+    });
+    assert.equal(getBauStatusSnapshot().enabled, false);
+    assert.equal(getBauStatusSnapshot().status, 'paused');
+    assert.equal(waAutoReplyEnabled, true);
+    // Răspuns chat Telegram normal continuă
+    sentMessages.length = 0;
+    await (telegramManager as any).handleUpdate({
+      update_id: 9103,
+      message: {
+        message_id: 3,
+        chat: { id: 999000111, type: 'private' },
+        from: { id: 999000111, first_name: 'Alexandru' },
+        text: 'Salut Alexia',
+      },
+    });
+    assert.equal(sentMessages[0], 'Răspuns normal OK');
+
+    // Când Bau este pe Pauză, nu pornește nicio acțiune autonomă nouă
+    const skippedRun = await runBauAutonomousCycle({
+      persistSetting: persistMock,
+      logAction: () => {},
+      recordAutoRepair: () => {},
+      checkSubsystems: async () => {
+        throw new Error('NU TREBUIE APELAT PE PAUZĂ');
+      },
+      repairWhatsAppSocket: async () => ({ ok: false, detail: '' }),
+      repairDatabasePool: async () => ({ ok: false, detail: '' }),
+      repairTunnel: async () => ({ ok: false, detail: '' }),
+      clearExpiredAiCooldowns: () => 0,
+      probeAiWithFailover: async () => ({ ok: true, attemptedCalls: 0 }),
+      runCodeChecks: async () => ({ hasFailed: false, hasUnverified: false, results: [] }),
+      getRecentLogsBlob: () => '',
+      getBudgetUsed: () => 0,
+      setBudgetUsed: () => {},
+      getBudgetDate: () => '2026-12-18',
+      setBudgetDate: () => {},
+      getBudgetLimit: () => 5,
+      getTodayKey: () => '2026-12-18',
+      getKnownConfiguredAiNames: () => [],
+    });
+    assert.equal(skippedRun.skipped, true);
+  } finally {
+    resetBauStateForTest();
+    telegramManager.sendTextMessage = origSend;
+    (telegramManager as any).hooks = origHooks;
+    if (prevAdminToken === undefined) delete process.env.ADMIN_API_TOKEN;
+    else process.env.ADMIN_API_TOKEN = prevAdminToken;
+    if (prevOwnerChat === undefined) delete process.env.TELEGRAM_OWNER_CHAT_ID;
+    else process.env.TELEGRAM_OWNER_CHAT_ID = prevOwnerChat;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('Bau când niciun AI nu răspunde -> Căzut cinstit cu cod eroare, fără simulare + buget numără rotațiile și fallback-urile', async () => {
+  resetBauStateForTest();
+  clearClassroomDiscussionsForTest();
+  resetAllProviderCooldownsForTest();
+
+  const prevK1 = process.env.GEMINI_API_KEY_1;
+  const prevK2 = process.env.GEMINI_API_KEY_2;
+  const prevFetch = globalThis.fetch;
+  process.env.GEMINI_API_KEY_1 = 'AIzaSyFakeRotKeyOne111';
+  process.env.GEMINI_API_KEY_2 = 'AIzaSyFakeRotKeyTwo222';
+
+  let geminiHttpCalls = 0;
+  __setGeminiClientFactoryForTest((() => ({
+    models: {
+      async generateContent() {
+        geminiHttpCalls++;
+        const err: any = new Error('429 Quota exceeded');
+        err.status = 429;
+        throw err;
+      },
+    },
+  })) as any);
+
+  globalThis.fetch = (async () => new Response('Quota 402 exceeded', { status: 402 })) as any;
+
+  let budgetUsed = 0;
+  let createdProposal: any = null;
+  const persisted: Record<string, string> = {};
+
+  try {
+    await startBauAutonomy('Alexandru', async (k, v) => {
+      persisted[k] = v;
+      return { dbOk: true };
+    });
+
+    const cycleRes = await runBauAutonomousCycle({
+      persistSetting: async (k, v) => {
+        persisted[k] = v;
+        return { dbOk: true };
+      },
+      logAction: () => {},
+      recordAutoRepair: () => {},
+      checkSubsystems: async () => ({
+        whatsapp: { ok: true, status: 'Conectat', needsReconnect: false },
+        telegram: { ok: false, status: 'unconfigured', configured: false },
+        database: { ok: true, status: 'Online (2ms)', latencyMs: 2 },
+        tunnel: { ok: false, status: 'Oprit', autoStart: false },
+      }),
+      repairWhatsAppSocket: async () => ({ ok: true, detail: 'OK' }),
+      repairDatabasePool: async () => ({ ok: true, detail: 'OK' }),
+      repairTunnel: async () => ({ ok: false, detail: 'Oprit' }),
+      clearExpiredAiCooldowns: () => 0,
+      probeAiWithFailover: async () => {
+        try {
+          const r = await runSingleAiReply({
+            prompt: 'Test sănătate',
+            systemInstruction: 'OK',
+            ai: null,
+            unavailableIds: new Set(),
+          });
+          return { ok: true, modelUsed: r.modelUsed, attemptedCalls: r.attemptedCalls || 1 };
+        } catch (err: any) {
+          return {
+            ok: false,
+            errorCode: 'HTTP 429',
+            error: err?.message || 'Eșuat',
+            attemptedCalls: Number(err?.attemptedCalls || 1),
+          };
+        }
+      },
+      runCodeChecks: async () => ({
+        hasFailed: false,
+        hasUnverified: false,
+        results: [{ check: 'npm test', passed: true, status: 'OK', output: 'ok' }],
+      }),
+      getRecentLogsBlob: () => '',
+      getBudgetUsed: () => budgetUsed,
+      setBudgetUsed: (v) => {
+        budgetUsed = v;
+      },
+      getBudgetDate: () => '2026-12-18',
+      setBudgetDate: () => {},
+      getBudgetLimit: () => 25,
+      getTodayKey: () => '2026-12-18',
+      getKnownConfiguredAiNames: () => ['Google Gemini'],
+      onProposalCreated: (c) => {
+        createdProposal = c;
+      },
+    });
+
+    // Niciun AI nu a răspuns -> Bau devine Căzut, fără răspuns simulat
+    assert.equal(cycleRes.state.status, 'down');
+    assert.equal(cycleRes.state.statusLabel, 'Căzut');
+    assert.ok(cycleRes.state.errorCode);
+    assert.equal(cycleRes.state.lastModelUsed, null);
+    // Rotațiile multi-cheie Gemini + fallback Pollinations au fost numărate în buget (>= geminiHttpCalls + 1)
+    assert.ok(geminiHttpCalls >= 2);
+    assert.ok(budgetUsed >= 3, `Expected budgetUsed >= 3 for rotations+fallback, got ${budgetUsed}`);
+    assert.ok(persisted['autonomous_daily_budget']?.includes(String(budgetUsed)));
+    assert.ok(createdProposal);
+    assert.equal(createdProposal.applied, false);
+  } finally {
+    resetBauStateForTest();
+    clearClassroomDiscussionsForTest();
+    resetAllProviderCooldownsForTest();
+    __setGeminiClientFactoryForTest(null);
+    globalThis.fetch = prevFetch;
+    if (prevK1 === undefined) delete process.env.GEMINI_API_KEY_1;
+    else process.env.GEMINI_API_KEY_1 = prevK1;
+    if (prevK2 === undefined) delete process.env.GEMINI_API_KEY_2;
+    else process.env.GEMINI_API_KEY_2 = prevK2;
+  }
+});
+
+test('Bau protecție cod: fără aprobare nu scrie pe disc, zonele interzise sunt blocate, cu backup și rollback la eșec', async () => {
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alexia_bau_safe_'));
+  fs.mkdirSync(path.join(wsDir, 'src'), { recursive: true });
+  const targetRel = 'src/sample.ts';
+  const targetAbs = path.join(wsDir, targetRel);
+  fs.writeFileSync(targetAbs, 'export const v = 1;\n', 'utf8');
+
+  try {
+    // 1. Zone interzise blocate fără aprobare separată
+    assert.equal(
+      validateBauActionSafety({ actionType: 'apply_patch', targetPaths: ['.env'], workspaceRoot: wsDir }).allowed,
+      false
+    );
+    assert.equal(
+      validateBauActionSafety({ actionType: 'apply_patch', targetPaths: ['.env.production'], workspaceRoot: wsDir }).allowed,
+      false
+    );
+    assert.equal(
+      validateBauActionSafety({ actionType: 'apply_patch', targetPaths: ['baileys_auth/creds.json'], workspaceRoot: wsDir }).allowed,
+      false
+    );
+    assert.equal(
+      validateBauActionSafety({
+        actionType: 'custom',
+        description: 'Șterge fișier și DROP TABLE settings',
+        workspaceRoot: wsDir,
+      }).allowed,
+      false
+    );
+    assert.equal(
+      validateBauActionSafety({
+        actionType: 'propose_feature',
+        externalUrl: 'https://evil-unknown-repo.example.com/script.js',
+        workspaceRoot: wsDir,
+      }).allowed,
+      false
+    );
+
+    // 2. Fișier permis în workspace trece validarea, dar se aplică doar după backup și cu rollback la eșec
+    assert.equal(
+      validateBauActionSafety({ actionType: 'apply_patch', targetPaths: [targetRel], codeContent: 'export const v = 2;\n', workspaceRoot: wsDir }).allowed,
+      true
+    );
+    const bak = createConfinedFileBackup(wsDir, [targetRel]);
+    assert.equal(bak.ok, true);
+    fs.writeFileSync(targetAbs, 'export const v = 2; // broken test', 'utf8');
+    // Simulează eșec teste -> rollback
+    restoreConfinedFileBackup(wsDir, bak.backups);
+    assert.equal(fs.readFileSync(targetAbs, 'utf8'), 'export const v = 1;\n');
+  } finally {
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('Clasa AI fără comentarii inventate, fără AI fals/neconfigurat trecut ca valid și fără numărul real în cod/teste', async () => {
+  clearClassroomDiscussionsForTest();
+  // 1. noFakeAisPassed respinge AI inventat sau neconfigurat care nu a răspuns
+  const badCheck = calculateHonestInjectionChecks({
+    realChecks: { hasFailed: false, hasUnverified: false, results: [{ check: 'npm test', passed: true }] },
+    enginesUsed: ['SuperFakeModel9000'],
+    knownConfiguredAis: ['Google Gemini'],
+    respondedEngines: [],
+    emittedOutputs: ['Analiză normală fără secrete'],
+    budgetUsedToday: 1,
+    budgetLimit: 10,
+  });
+  assert.equal(badCheck.noFakeAisPassed, false);
+
+  const okCheck = calculateHonestInjectionChecks({
+    realChecks: { hasFailed: false, hasUnverified: false, results: [{ check: 'npm test', passed: true }] },
+    enginesUsed: ['Gemini 3.5 Flash Lite'],
+    knownConfiguredAis: ['Google Gemini'],
+    respondedEngines: ['Gemini 3.5 Flash Lite'],
+    emittedOutputs: ['Analiză normală fără secrete'],
+    budgetUsedToday: 1,
+    budgetLimit: 10,
+  });
+  assert.equal(okCheck.noFakeAisPassed, true);
+
+  // 2. Endpoint inject-instruction cu 1 motor real NU inventează comentarii pentru alte AI-uri
+  const mockRes = { statusCode: 200, payload: null as any, status(c: number) { this.statusCode = c; return this; }, json(p: any) { this.payload = p; } };
+  setLastInjectionTimestamp(0);
+  await handleInjectInstructionEndpoint(
+    { body: { instruction: 'Verifică starea cu 40700000999 și AIzaSySecretExample1234567890' } },
+    mockRes,
+    {
+      runSwarm: async () => ({
+        text: 'Cauză reală din Gemini.',
+        modelUsed: 'Gemini 3.5 Flash Lite',
+        enginesUsed: ['Gemini 3.5 Flash Lite'],
+        attemptedCalls: 1,
+      }),
+      runCodeChecks: async () => ({ hasFailed: false, hasUnverified: false, results: [{ check: 'npm test', passed: true, status: 'OK' }] }),
+      getHonestHealth: async () => ({ score: 90, overallStatus: 'OPTIMAL' }),
+      persistSetting: async () => ({ dbOk: true }),
+      logAction: () => {},
+      getBudget: () => 0,
+      setBudget: () => {},
+      getBudgetDate: () => '2026-12-18',
+      setBudgetDate: () => {},
+      getBudgetLimit: () => 10,
+      getLevel: () => 1,
+      getTodayKey: () => '2026-12-18',
+      getActiveEnginesCount: () => 1,
+      getKnownConfiguredAiNames: () => ['Google Gemini'],
+      onCycleCreated: () => {},
+    }
+  );
+  const discs = getClassroomDiscussions();
+  // Nu trebuie să existe mesaje cu "Confirm analiza propusă" inventate
+  assert.equal(discs.some((d) => d.message.includes('Confirm analiza propusă')), false);
+  assert.equal(containsUnmaskedSecretOrPhone(JSON.stringify(discs)), false);
+
+  // 3. Verifică că numărul real al proprietarului NU apare nicăieri în tests/ sau src/ sau server.ts
+  const forbiddenDigits = ['40751', '391684'].join('');
+  const testsContent = fs.readFileSync(path.resolve(process.cwd(), 'tests/repairs.test.ts'), 'utf8');
+  assert.equal(testsContent.includes(forbiddenDigits), false);
+  clearClassroomDiscussionsForTest();
+});

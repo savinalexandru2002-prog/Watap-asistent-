@@ -79,6 +79,8 @@ export interface TelegramHooks {
   onCreateReminder?: (params: { text: string; senderName: string; chatId: string }) => Promise<string | null>;
   onStopCommand: (senderName: string) => Promise<string>;
   onStartCommand: (senderName: string) => Promise<string>;
+  onBauStartCommand?: (senderName: string) => Promise<string>;
+  onBauPauseCommand?: (senderName: string) => Promise<string>;
   onStatusCommand: () => Promise<string>;
   onTeamCommand: () => Promise<string>;
   onVerdictCommand: () => Promise<string>;
@@ -115,6 +117,8 @@ export interface TelegramHooks {
 
 const TELEGRAM_COMMANDS_LIST = [
   { command: '/start', description: 'Mesaj de bun venit și asociere proprietar', ownerOnly: false },
+  { command: '/bau_start', description: 'Pornește autonomia lui Bau și a clasei AI', ownerOnly: true },
+  { command: '/bau_pauza', description: 'Pune pe pauză autonomia Bau (chatul WA/TG continuă)', ownerOnly: true },
   { command: '/stop', description: 'Oprește răspunsurile automate Alexia', ownerOnly: true },
   { command: '/porneste', description: 'Pornește răspunsurile automate Alexia', ownerOnly: true },
   { command: '/status', description: 'Sănătate reală WhatsApp / DB / AI / zrok', ownerOnly: true },
@@ -885,7 +889,7 @@ class TelegramManager {
     if (isCommand) {
       if (normalizedCmd === '/start') {
         const reply = isOwner
-          ? `${justLinkedOwner ? '✅ Cont asociat ca proprietar Alexandru!\n\n' : ''}Bună, Alexandru! Sunt Alexia pe Telegram.\nComenzi disponibile:\n• /status — sănătate reală WhatsApp / DB / AI / zrok\n• /echipa — scara ierarhică azi\n• /verdict — ultimul verdict Remy\n• /rezumat — rezumat zilnic\n• /stop / /porneste — control răspunsuri automate\nSau scrie-mi orice mesaj obișnuit.`
+          ? `${justLinkedOwner ? '✅ Cont asociat ca proprietar Alexandru!\n\n' : ''}Bună, Alexandru! Sunt Alexia pe Telegram.\nComenzi disponibile:\n• /bau_start / /bau_pauza — pornește sau pune pe pauză autonomia Bau\n• /status — sănătate reală WhatsApp / DB / AI / zrok\n• /echipa — scara ierarhică azi\n• /verdict — ultimul verdict Remy\n• /rezumat — rezumat zilnic\n• /stop / /porneste — control răspunsuri automate\nSau scrie-mi orice mesaj obișnuit.`
           : 'Acces rezervat proprietarului. Pentru asociere, generează un cod unic din panoul Telegram al aplicației și trimite /start COD.';
 
         await this.sendTextMessage(chatId, reply);
@@ -904,6 +908,9 @@ class TelegramManager {
       }
 
       const controlCommands = [
+        '/bau_start',
+        '/bau_pauza',
+        '/bau_pause',
         '/stop',
         '/porneste',
         '/pornește',
@@ -940,7 +947,15 @@ class TelegramManager {
         let reply = '';
         let logIncomingText = text;
         let replyMarkup: Record<string, any> | undefined;
-        if (normalizedCmd === '/stop') reply = await this.hooks.onStopCommand(senderName);
+        if (normalizedCmd === '/bau_start') {
+          reply = this.hooks.onBauStartCommand
+            ? await this.hooks.onBauStartCommand(senderName)
+            : 'Controlul Bau nu este configurat în server.';
+        } else if (normalizedCmd === '/bau_pauza' || normalizedCmd === '/bau_pause') {
+          reply = this.hooks.onBauPauseCommand
+            ? await this.hooks.onBauPauseCommand(senderName)
+            : 'Controlul Bau nu este configurat în server.';
+        } else if (normalizedCmd === '/stop') reply = await this.hooks.onStopCommand(senderName);
         else if (normalizedCmd === '/porneste' || normalizedCmd === '/pornește') reply = await this.hooks.onStartCommand(senderName);
         else if (normalizedCmd === '/status') reply = await this.hooks.onStatusCommand();
         else if (normalizedCmd === '/echipa') reply = await this.hooks.onTeamCommand();
@@ -1015,7 +1030,7 @@ class TelegramManager {
 
       // Unknown slash command
       const unknownMsg = isOwner
-        ? 'Comandă necunoscută. Folosește: /status, /echipa, /verdict, /rezumat, /memento, /scrie, /rollback, /stop sau /porneste.'
+        ? 'Comandă necunoscută. Folosește: /bau_start, /bau_pauza, /status, /echipa, /verdict, /rezumat, /memento, /scrie, /rollback, /stop sau /porneste.'
         : 'Îmi poți scrie direct fără comenzi cu /.';
       await this.sendTextMessage(chatId, unknownMsg);
       this.addLog({

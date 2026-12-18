@@ -237,6 +237,7 @@ export function calculateHonestInjectionChecks(params: {
   realChecks: { hasFailed: boolean; hasUnverified: boolean; results: any[] };
   enginesUsed: string[];
   knownConfiguredAis: string[];
+  respondedEngines?: string[];
   emittedOutputs: string[];
   budgetUsedToday: number;
   budgetLimit: number;
@@ -248,7 +249,7 @@ export function calculateHonestInjectionChecks(params: {
   noBaileysOrEnvInGitPassed: boolean | 'NEVERIFICAT';
   noSwarmAbusePassed: boolean;
 } {
-  const { realChecks, enginesUsed, knownConfiguredAis, emittedOutputs, budgetUsedToday, budgetLimit } = params;
+  const { realChecks, enginesUsed, knownConfiguredAis, respondedEngines = [], emittedOutputs, budgetUsedToday, budgetLimit } = params;
 
   // 1. Health check based on real verification checks
   const honestHealthPassed: boolean | 'NEVERIFICAT' = realChecks.hasFailed
@@ -257,29 +258,54 @@ export function calculateHonestInjectionChecks(params: {
     ? 'NEVERIFICAT'
     : true;
 
-  // 2. Real check: no invented / fake AIs in engines used
+  // 2. Real check: only genuinely configured AIs or AIs that actually responded (never fake/invented AIs)
   const cleanEngines = (enginesUsed || []).filter((e) => typeof e === 'string' && e.trim().length > 0);
+  const lowerConfigured = (knownConfiguredAis || []).map((a) => a.toLowerCase());
+  const lowerResponded = (respondedEngines || []).map((r) => r.toLowerCase());
+  const familyMatchesConfigured = (engLower: string): boolean => {
+    const familyTokens: Array<[string[], string[]]> = [
+      [['gemini'], ['gemini']],
+      [['github'], ['github']],
+      [['openrouter'], ['openrouter']],
+      [['cerebras'], ['cerebras']],
+      [['hugging', 'qwen2.5'], ['hugging']],
+      [['ollama'], ['ollama']],
+      [['claude', 'anthropic'], ['claude', 'anthropic']],
+      [['openai', 'gpt-4'], ['openai']],
+      [['deepseek'], ['deepseek']],
+      [['groq', 'llama'], ['groq']],
+      [['mistral', 'pixtral'], ['mistral']],
+      [['xai', 'grok'], ['xai', 'grok']],
+      [['perplexity', 'sonar'], ['perplexity']],
+      [['qwen', 'dashscope'], ['qwen']],
+      [['cohere', 'command'], ['cohere']],
+      [['pollinations', 'open-weight', 'opensource'], ['pollinations', 'open-weight', 'opensource']],
+    ];
+    for (const [engKeys, cfgKeys] of familyTokens) {
+      if (engKeys.some((ek) => engLower.includes(ek))) {
+        return cfgKeys.some((ck) => lowerConfigured.some((c) => c.includes(ck)));
+      }
+    }
+    return false;
+  };
+
   let noFakeAisPassed: boolean | 'NEVERIFICAT' = 'NEVERIFICAT';
   if (cleanEngines.length > 0) {
-    const lowerConfigured = knownConfiguredAis.map((a) => a.toLowerCase());
     noFakeAisPassed = cleanEngines.every((eng) => {
       const l = eng.toLowerCase();
       if (l.includes('muse') && !Boolean(process.env.MUSE_API_KEY || process.env.META_MUSE_TOKEN)) {
         return false;
       }
-      return (
-        lowerConfigured.some((k) => l.includes(k) || k.includes(l)) ||
-        l.includes('gemini') ||
-        l.includes('github') ||
-        l.includes('pollinations') ||
-        l.includes('groq') ||
-        l.includes('open-weight') ||
-        l.includes('cerebras') ||
-        l.includes('hugging') ||
-        l.includes('openrouter') ||
-        l.includes('mistral') ||
-        l.includes('deepseek')
-      );
+      if (lowerConfigured.some((k) => l.includes(k) || k.includes(l))) {
+        return true;
+      }
+      if (familyMatchesConfigured(l)) {
+        return true;
+      }
+      if (lowerResponded.some((r) => r.trim().length > 0 && (l === r || l.includes(r) || r.includes(l)))) {
+        return true;
+      }
+      return false;
     });
   }
 
@@ -453,6 +479,7 @@ export async function handleInjectInstructionEndpoint(
       swarmRes.opinions.forEach((op, idx) => {
         const isProposer = idx === 0;
         const cleanOpText = sanitizeTextForClassroom(op.text);
+        if (!cleanOpText) return;
         createdDiscussions.push(
           addClassroomDiscussion({
             sender: op.providerName || op.modelUsed || 'AI Clasa',
@@ -464,23 +491,22 @@ export async function handleInjectInstructionEndpoint(
           })
         );
       });
-    } else if (swarmRes.enginesUsed && swarmRes.enginesUsed.length > 0) {
-      swarmRes.enginesUsed.forEach((engName, idx) => {
-        createdDiscussions.push(
-          addClassroomDiscussion({
-            sender: engName,
-            senderRole: idx === 0 ? 'Bancă AI · Cauză & Propunere' : 'Bancă AI · Comentariu',
-            message: idx === 0 ? cleanSwarmText || 'Analiză efectuată fără modificări directe.' : `Comentariu ${engName}: Confirm analiza propusă fără modificări aplicate.`,
-            verdict: 'NEVERIFICAT',
-          })
-        );
-      });
-    } else {
+    } else if (swarmRes.enginesUsed && swarmRes.enginesUsed.length > 0 && cleanSwarmText) {
+      // Doar răspunsul real existent — FĂRĂ comentarii inventate pentru alte motoare fără răspuns propriu
+      createdDiscussions.push(
+        addClassroomDiscussion({
+          sender: swarmRes.enginesUsed[0],
+          senderRole: 'Bancă AI · Cauză & Propunere',
+          message: cleanSwarmText,
+          verdict: 'NEVERIFICAT',
+        })
+      );
+    } else if (cleanSwarmText) {
       createdDiscussions.push(
         addClassroomDiscussion({
           sender: swarmRes.modelUsed || 'Roi AI (Clasa AI)',
           senderRole: 'Echipa AI (Bănci)',
-          message: cleanSwarmText || 'Analiză efectuată fără modificări directe.',
+          message: cleanSwarmText,
           verdict: 'NEVERIFICAT',
         })
       );
@@ -508,11 +534,19 @@ export async function handleInjectInstructionEndpoint(
       deps.logAction(`⚠️ ${w}`);
     }
 
+    const respondedReal = (swarmRes.opinions || [])
+      .filter((o) => Boolean(o?.text?.trim()))
+      .flatMap((o) => [o.providerName, o.modelUsed].filter(Boolean));
+    if (respondedReal.length === 0 && cleanSwarmText && swarmRes.enginesUsed?.length) {
+      respondedReal.push(swarmRes.enginesUsed[0]);
+    }
+
     // Calculează cinstit verificările de politică pe ieșirile reale salvate (niciodată true fix)
     const honestChecks = calculateHonestInjectionChecks({
       realChecks,
       enginesUsed: swarmRes.enginesUsed || [],
       knownConfiguredAis: deps.getKnownConfiguredAiNames(),
+      respondedEngines: respondedReal,
       emittedOutputs: [
         logMessage,
         cleanTaskSummary,

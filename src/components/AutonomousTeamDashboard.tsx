@@ -179,6 +179,32 @@ interface WeeklyReportData {
   weeklySummaryText: string;
 }
 
+export interface BauUiState {
+  enabled: boolean;
+  status: 'active' | 'paused' | 'down' | 'unverified';
+  statusLabel: string;
+  errorCode: string | null;
+  lastTestedAt: string | null;
+  lastModelUsed: string | null;
+  lastResult: string | null;
+  lastActionAt: string | null;
+  lastUpdatedBy: string | null;
+  lastMediaCheck?: {
+    checkedAt: string;
+    photo: { status: string; detail: string };
+    video: { status: string; detail: string };
+    audio: { status: string; detail: string };
+  } | null;
+  lastCommitCheck?: {
+    checkedAt: string;
+    ok: boolean;
+    repo: string;
+    sha?: string | null;
+    message?: string | null;
+    error?: string | null;
+  } | null;
+}
+
 export function AutonomousTeamDashboard() {
   const [subTab, setSubTab] = useState<'ladder' | 'team' | 'journal' | 'quota_backup' | 'classroom'>('classroom');
   const [cycle, setCycle] = useState<AutonomousDailyCycle | null>(null);
@@ -186,6 +212,8 @@ export function AutonomousTeamDashboard() {
   const [dailyJournal, setDailyJournal] = useState<DailyJournalEntry[]>([]);
   const [repairHistory, setRepairHistory] = useState<AutoHealHistoryItem[]>([]);
   const [health, setHealth] = useState<HonestHealthReport | null>(null);
+  const [bauState, setBauState] = useState<BauUiState | null>(null);
+  const [bauLoading, setBauLoading] = useState(false);
   const [ladder, setLadder] = useState<LadderStep[]>([]);
   const [quotas, setQuotas] = useState<DailyQuotaItem[]>([]);
   const [totalCallsToday, setTotalCallsToday] = useState<number>(0);
@@ -214,6 +242,69 @@ export function AutonomousTeamDashboard() {
   const [injectLoading, setInjectLoading] = useState(false);
   const [injectResult, setInjectResult] = useState<any>(null);
   const backupFileInputRef = useRef<HTMLInputElement>(null);
+
+  const handleBauStart = async () => {
+    setBauLoading(true);
+    setActionNotice('▶️ Pornesc Bau și rulez verificările reale ale aplicației...');
+    try {
+      const res = await authedFetch('/api/autonomous/bau/start', { method: 'POST' }).then((r) => r.json());
+      if (res.success && res.bau) {
+        setBauState(res.bau);
+        setActionNotice(`▶️ Bau: ${res.bau.statusLabel}${res.problemsFound?.length ? ` · Probleme: ${res.problemsFound.join('; ')}` : ' · OK'}`);
+        fetchAllTeamData();
+      } else {
+        setActionNotice(`❌ Eroare Start Bau: ${res.error || 'eșuat'}`);
+      }
+    } catch {
+      setActionNotice('❌ Eroare de rețea la pornirea Bau.');
+    } finally {
+      setBauLoading(false);
+    }
+  };
+
+  const handleBauPause = async () => {
+    setBauLoading(true);
+    try {
+      const res = await authedFetch('/api/autonomous/bau/pause', { method: 'POST' }).then((r) => r.json());
+      if (res.success && res.bau) {
+        setBauState(res.bau);
+        setActionNotice('⏸️ Bau a fost pus pe Pauză. Chatul WhatsApp și Telegram continuă normal.');
+        fetchAllTeamData();
+      } else {
+        setActionNotice(`❌ Eroare Pauză Bau: ${res.error || 'eșuat'}`);
+      }
+    } catch {
+      setActionNotice('❌ Eroare de rețea la punerea pe pauză a lui Bau.');
+    } finally {
+      setBauLoading(false);
+    }
+  };
+
+  const handleBauTask = async (taskType: 'test_media' | 'check_commits') => {
+    setBauLoading(true);
+    try {
+      const res = await authedFetch('/api/autonomous/bau/task', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ taskType }),
+      }).then((r) => r.json());
+      if (res.bau) setBauState(res.bau);
+      if (res.success) {
+        if (taskType === 'test_media' && res.mediaReport) {
+          setActionNotice(`🧪 Test Media Bau: Foto=${res.mediaReport.photo.status}, Video=${res.mediaReport.video.status}, Audio=${res.mediaReport.audio.status}`);
+        } else if (taskType === 'check_commits' && res.commitReport) {
+          setActionNotice(`🐙 Commit GitHub: ${res.commitReport.ok ? `${res.commitReport.sha?.slice(0, 7)} — ${res.commitReport.message}` : res.commitReport.error}`);
+        }
+        fetchAllTeamData();
+      } else {
+        setActionNotice(`❌ ${res.error || 'Sarcină Bau respinsă'}`);
+      }
+    } catch {
+      setActionNotice('❌ Eroare de rețea la executarea sarcinii Bau.');
+    } finally {
+      setBauLoading(false);
+    }
+  };
 
   const handleInjectInstruction = async () => {
     if (!injectInput.trim()) return;
@@ -256,6 +347,7 @@ export function AutonomousTeamDashboard() {
         if (Array.isArray(statusRes.dailyJournal)) setDailyJournal(statusRes.dailyJournal);
         if (Array.isArray(statusRes.repairHistory)) setRepairHistory(statusRes.repairHistory);
         if (statusRes.health) setHealth(statusRes.health);
+        if (statusRes.bau) setBauState(statusRes.bau);
         setPendingGithubUpdate(statusRes.pendingGithubUpdate || null);
         setLevel(statusRes.level || 1);
         setConsecutiveGoodDays(Number(statusRes.consecutiveGoodDays || 0));
@@ -789,10 +881,53 @@ export function AutonomousTeamDashboard() {
                 <span className="text-2xl">🎓</span>
                 <div>
                   <h3 className="font-bold text-white text-base">Catedra lui Alexandru (Proprietar &amp; Profesor)</h3>
-                  <p className="text-xs text-slate-300">Coordonatorul suprem al clasei AI. Aici analizezi propunerile echipei și decizi aprobarea sau respingerea lor.</p>
+                  <p className="text-xs text-slate-300">Coordonatorul suprem al clasei AI. Controlează autonomia Bau (Start / Pauză) și aprobă propunerile echipei.</p>
                 </div>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className={`px-2.5 py-1 rounded-lg text-[11px] font-mono border ${
+                  bauState?.status === 'active'
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                    : bauState?.status === 'down'
+                    ? 'bg-red-500/15 text-red-300 border-red-500/40'
+                    : 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                }`}>
+                  Bau: {bauState?.statusLabel || 'Pauză (Oprit)'}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleBauStart}
+                  disabled={bauLoading}
+                  className="h-9 px-3.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold rounded-xl flex items-center gap-1.5 cursor-pointer shadow"
+                >
+                  <span>▶️</span>
+                  <span>{bauLoading ? 'Rulez...' : 'Start Bau'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleBauPause}
+                  disabled={bauLoading}
+                  className="h-9 px-3.5 bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-50 text-amber-200 text-xs font-bold rounded-xl border border-amber-500/40 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <span>⏸️</span>
+                  <span>Pauză Bau</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleBauTask('test_media')}
+                  disabled={bauLoading}
+                  className="h-9 px-3 bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 text-xs font-semibold rounded-xl border border-white/[0.12] cursor-pointer"
+                >
+                  🧪 Media
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleBauTask('check_commits')}
+                  disabled={bauLoading}
+                  className="h-9 px-3 bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 text-xs font-semibold rounded-xl border border-white/[0.12] cursor-pointer"
+                >
+                  🐙 Commituri
+                </button>
                 <button
                   type="button"
                   onClick={async () => {
@@ -875,11 +1010,11 @@ export function AutonomousTeamDashboard() {
             )}
           </div>
 
-          {/* BĂNCILE AI ȘI REMY SUB CATEDRĂ */}
+          {/* BĂNCILE AI, REMY ȘI BAU SUB CATEDRĂ */}
           <div className="space-y-3">
             <div className="flex items-center justify-between">
               <h4 className="font-bold text-white text-sm flex items-center gap-2">
-                <span>🏫</span> Băncile Clasei AI &amp; Remy Verificator (Subșef)
+                <span>🏫</span> Băncile Clasei AI, Remy &amp; Bau
               </h4>
               <span className="text-xs text-slate-400 font-mono">
                 {providers.filter(p => p.trafficState === 'green').length} active · {providers.filter(p => p.trafficState === 'gray' || !p.isDirectKeyConfigured).length} neconfigurate (gri)
@@ -900,6 +1035,56 @@ export function AutonomousTeamDashboard() {
                   <span>{cycle?.remyVerdict?.proof?.errorCode || 'OK'}</span>
                 </div>
               </div>
+
+              {/* BAU AUTONOMOUS BENCH (RIGHT NEXT TO REMY) */}
+              {(() => {
+                const bStatus = bauState?.status || 'paused';
+                const bBorder =
+                  bStatus === 'active'
+                    ? 'border-emerald-500/40'
+                    : bStatus === 'down'
+                    ? 'border-red-500/45'
+                    : 'border-amber-500/35';
+                const bDot =
+                  bStatus === 'active'
+                    ? 'bg-emerald-400 animate-pulse'
+                    : bStatus === 'down'
+                    ? 'bg-red-500'
+                    : 'bg-amber-400';
+                const bBadge =
+                  bStatus === 'active'
+                    ? 'bg-emerald-500/20 text-emerald-300'
+                    : bStatus === 'down'
+                    ? 'bg-red-500/20 text-red-300'
+                    : 'bg-amber-500/20 text-amber-300';
+                return (
+                  <div className={`bg-[#05070B] p-4 rounded-xl border ${bBorder} space-y-2 relative overflow-hidden`}>
+                    <div className="flex justify-between items-center text-xs">
+                      <div className="flex items-center gap-2">
+                        <span className={`w-2.5 h-2.5 rounded-full ${bDot}`} />
+                        <span className="font-bold text-white">Bau (Orchestrator Autonom)</span>
+                      </div>
+                      <span className={`px-2 py-0.5 rounded text-[10px] font-mono ${bBadge}`}>
+                        {bauState?.statusLabel || 'Pauză (Oprit)'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-300 line-clamp-2" title={bauState?.lastResult || ''}>
+                      {bauState?.lastResult || 'Folosește AI-urile reale configurate cu router failover. Nu simulează succese.'}
+                    </p>
+                    <p className="text-[10px] text-slate-400 font-mono truncate">
+                      Motor AI: {bauState?.lastModelUsed || (bStatus === 'down' ? 'Niciun AI activ' : 'Așteaptă Start')}
+                    </p>
+                    <div className="pt-2 border-t border-white/[0.08] flex justify-between items-center text-[10px] font-mono text-slate-400">
+                      <span>Cod: <strong className={bStatus === 'down' ? 'text-red-400' : 'text-slate-300'}>{bauState?.errorCode || 'OK'}</strong></span>
+                      <span>
+                        {bauState?.lastTestedAt
+                          ? new Date(bauState.lastTestedAt).toLocaleTimeString('ro-RO', { timeZone: 'Europe/Bucharest', hour12: false })
+                          : 'Netestat'}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* AI PROVIDER DESKS */}
               {providers.map((p) => {

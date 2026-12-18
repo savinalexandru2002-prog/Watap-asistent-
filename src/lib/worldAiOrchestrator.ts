@@ -1051,17 +1051,23 @@ export async function callGeminiSafe(
   preferredModels: string[],
   unavailableIds: Set<string>,
   prompt: string,
-  systemInstruction?: string
+  systemInstruction?: string,
+  attemptCounter?: { count: number }
 ): Promise<{ text: string; modelId: string } | null> {
+  const bump = (n: number = 1) => {
+    if (attemptCounter) attemptCounter.count += n;
+  };
   const keys = getAllGeminiKeys();
   const allInCooldown = keys.length > 0 && keys.every((k) => isGeminiKeyInCooldown(k));
   if (allInCooldown) {
     markProviderTestResult('gemini', false, 'Toate cheile Gemini sunt în cooldown temporar (HTTP 429)', 'HTTP 429');
-    const ghRes = await callGitHubModelsApi(prompt, systemInstruction);
-    if (ghRes) {
+    const ghDirect = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'gpt-4o');
+    bump(Math.max(1, ghDirect.diagnostics?.length || 1));
+    if (ghDirect.text) {
       markProviderTestResult('github', true);
-      return { text: ghRes, modelId: 'github/models-failover (Quota Limit Protected)' };
+      return { text: ghDirect.text, modelId: 'github/models-failover (Quota Limit Protected)' };
     }
+    bump(1);
     const openRes = await callOpenSourcePollinations(prompt, systemInstruction);
     if (openRes) {
       markProviderTestResult('opensource', true);
@@ -1094,6 +1100,7 @@ export async function callGeminiSafe(
 
   for (const { client, key, keyLabel } of clientEntries) {
     for (const modelId of list) {
+      bump(1);
       try {
         const res = await client.models.generateContent({
           model: modelId,
@@ -1162,12 +1169,14 @@ export async function callGeminiSafe(
     );
   }
 
-  const ghFallback = await callGitHubModelsApi(prompt, systemInstruction);
-  if (ghFallback) {
+  const ghFallbackDirect = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'gpt-4o');
+  bump(Math.max(1, ghFallbackDirect.diagnostics?.length || 1));
+  if (ghFallbackDirect.text) {
     markProviderTestResult('github', true);
-    return { text: ghFallback, modelId: 'github/models-failover' };
+    return { text: ghFallbackDirect.text, modelId: 'github/models-failover' };
   }
 
+  bump(1);
   const openFallback = await callOpenSourcePollinations(prompt, systemInstruction);
   if (openFallback) {
     markProviderTestResult('opensource', true);
@@ -1182,8 +1191,12 @@ async function invokeSingleWorldProvider(
   prompt: string,
   systemInstruction: string | undefined,
   ai: GoogleGenAI | null,
-  unavailableIds: Set<string>
+  unavailableIds: Set<string>,
+  attemptCounter?: { count: number }
 ): Promise<{ text: string; modelUsed: string; direct: boolean } | null> {
+  const bump = (n: number = 1) => {
+    if (attemptCounter) attemptCounter.count += n;
+  };
   const openRouterKey = process.env.OPENROUTER_API_KEY;
   const isDynamicDiscovered = provider.startsWith('net:') || provider.includes('/');
   const dynamicSlug = provider.startsWith('net:') ? provider.slice(4) : provider;
@@ -1191,6 +1204,7 @@ async function invokeSingleWorldProvider(
   try {
     if (isDynamicDiscovered) {
       if (openRouterKey && dynamicSlug.includes('/')) {
+        bump(1);
         const text = await callOpenAICompatible(
           'https://openrouter.ai/api/v1/chat/completions',
           openRouterKey,
@@ -1214,7 +1228,8 @@ async function invokeSingleWorldProvider(
         [...GEMINI_TEXT_MODELS],
         unavailableIds,
         prompt,
-        systemInstruction
+        systemInstruction,
+        attemptCounter
       );
       if (gem) {
         return { text: gem.text, modelUsed: gem.modelId, direct: !gem.modelId.includes('failover') };
@@ -1426,6 +1441,7 @@ async function invokeSingleWorldProvider(
 
     if (provider === 'github' && getAllGitHubTokens().length > 0) {
       const gh = await callGitHubModelsDirectOnly(prompt, systemInstruction);
+      bump(Math.max(1, gh.diagnostics?.length || 1));
       if (gh.text) {
         markProviderTestResult('github', true);
         return { text: gh.text, modelUsed: gh.modelUsed || 'GitHub Models AI', direct: true };
@@ -1435,6 +1451,7 @@ async function invokeSingleWorldProvider(
     }
 
     if (provider === 'ollama') {
+      bump(1);
       const ol = await callOllamaApiDetailed(prompt, systemInstruction);
       if (ol.text) {
         markProviderTestResult('ollama', true);
@@ -1446,6 +1463,7 @@ async function invokeSingleWorldProvider(
     }
 
     if (provider === 'opensource') {
+      bump(1);
       const openOut = await callOpenSourcePollinationsDetailed(prompt, systemInstruction);
       if (openOut.text) {
         return {
@@ -1538,10 +1556,12 @@ export async function runWorldAiSwarm(params: {
 
   const councilTasks: Array<Promise<CouncilOpinion | null>> = [];
 
+  const swarmAttemptCounter = { count: 0 };
+
   for (const ext of directCandidates.filter((c) => c.configured)) {
     const t0 = Date.now();
     councilTasks.push(
-      invokeSingleWorldProvider(ext.id, prompt, systemInstruction, ai, unavailableIds)
+      invokeSingleWorldProvider(ext.id, prompt, systemInstruction, ai, unavailableIds, swarmAttemptCounter)
         .then((res) =>
           res
             ? {
@@ -1585,7 +1605,7 @@ export async function runWorldAiSwarm(params: {
     for (const node of specialistNodes) {
       const t0 = Date.now();
       councilTasks.push(
-        callGeminiSafe(ai, [node.model, ...GEMINI_TEXT_MODELS], unavailableIds, prompt, node.sys)
+        callGeminiSafe(ai, [node.model, ...GEMINI_TEXT_MODELS], unavailableIds, prompt, node.sys, swarmAttemptCounter)
           .then((res) =>
             res
               ? {
@@ -1606,6 +1626,7 @@ export async function runWorldAiSwarm(params: {
 
   if (!compactMode) {
     const tOpen = Date.now();
+    swarmAttemptCounter.count += 1;
     councilTasks.push(
       Promise.race([
         callOpenSourcePollinations(
@@ -1631,19 +1652,21 @@ export async function runWorldAiSwarm(params: {
     );
   }
 
-  let attemptedCalls = councilTasks.length;
   const settled = await Promise.allSettled(councilTasks);
+  let attemptedCalls = Math.max(councilTasks.length, swarmAttemptCounter.count);
   const opinions: CouncilOpinion[] = settled
     .map((r) => (r.status === 'fulfilled' ? r.value : null))
     .filter((x): x is CouncilOpinion => Boolean(x && x.text));
 
   if (opinions.length === 0) {
-    attemptedCalls += 1;
-    let fallbackEmergency = await callGitHubModelsApi(prompt, systemInstruction);
+    const ghEmergency = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'gpt-4o');
+    swarmAttemptCounter.count += Math.max(1, ghEmergency.diagnostics?.length || 1);
+    let fallbackEmergency = ghEmergency.text;
     if (!fallbackEmergency) {
-      attemptedCalls += 1;
+      swarmAttemptCounter.count += 1;
       fallbackEmergency = await callOpenSourcePollinations(prompt, systemInstruction);
     }
+    attemptedCalls = Math.max(attemptedCalls, swarmAttemptCounter.count);
     if (fallbackEmergency) {
       return {
         text: fallbackEmergency,
@@ -1680,14 +1703,15 @@ export async function runWorldAiSwarm(params: {
     ? `${systemInstruction || 'Ești Alexandru pe WhatsApp.'} Sintetizează ideile de mai jos într-un singur răspuns natural, scurt (1-2 fraze), cald și direct în limba română, fără să menționezi AI-uri sau etichete.`
     : `Ești Moderatorul Consiliului Global Multi-AI al platformei Alexia (WhatsOmni AI). Sintetizează perspectivele primite într-un singur răspuns clar, coerent, practic și bine structurat în limba română.`;
 
-  attemptedCalls += 1;
   const synthRes = await callGeminiSafe(
     ai,
     [...GEMINI_TEXT_MODELS],
     unavailableIds,
     `Întrebare / Mesaj original: "${prompt}"\n\nAnalize de la motoarele Consiliului:\n${synthesisInput}\n\nFormulează sinteza finală optimă:`,
-    synthSys
+    synthSys,
+    swarmAttemptCounter
   );
+  attemptedCalls = Math.max(attemptedCalls + 1, swarmAttemptCounter.count);
 
   const finalText = synthRes?.text || opinions[0].text;
   const enginesUsed = opinions.map((o) => o.providerName);
@@ -1706,7 +1730,7 @@ export async function runWorldAiSwarm(params: {
 export interface RotationCandidate {
   id: string;
   configured: boolean;
-  execute: () => Promise<{ text: string | null; modelUsed: string; status?: number; error?: string }>;
+  execute: () => Promise<{ text: string | null; modelUsed: string; status?: number; error?: string; attemptedCalls?: number }>;
 }
 
 /**
@@ -1722,12 +1746,15 @@ export async function executeAiRotationChain(
   text: string;
   modelUsed: string;
   providerId: string;
+  attemptedCalls: number;
   attemptsLog: Array<{ providerId: string; status?: number; error?: string }>;
 } | {
   ok: false;
+  attemptedCalls: number;
   attemptsLog: Array<{ providerId: string; status?: number; error?: string }>;
 }> {
   let lastAttemptsLog: Array<{ providerId: string; status?: number; error?: string }> = [];
+  let totalAttemptedCalls = 0;
 
   for (let attempt = 1; attempt <= 2; attempt++) {
     if (attempt === 2) {
@@ -1753,6 +1780,7 @@ export async function executeAiRotationChain(
 
       try {
         const out = await cand.execute();
+        totalAttemptedCalls += Math.max(1, Number(out.attemptedCalls || 1));
         if (out.text && out.text.trim()) {
           markProviderTestResult(cand.id, true);
           return {
@@ -1760,6 +1788,7 @@ export async function executeAiRotationChain(
             text: out.text.trim(),
             modelUsed: out.modelUsed,
             providerId: cand.id,
+            attemptedCalls: totalAttemptedCalls,
             attemptsLog,
           };
         }
@@ -1776,6 +1805,7 @@ export async function executeAiRotationChain(
         markProviderTestResult(cand.id, false, errText, explicitCode);
         attemptsLog.push({ providerId: cand.id, status: codeNum, error: errText });
       } catch (err: any) {
+        totalAttemptedCalls += Math.max(1, Number(err?.attemptedCalls || 1));
         const msg = sanitizeProviderError(err?.message || String(err));
         const codeMatch = msg.match(/\b(400|401|402|403|429|404)\b/);
         const extractedCode = codeMatch ? `HTTP ${codeMatch[1]}` : (msg.toLowerCase().includes('timeout') ? 'timeout' : 'eșuat');
@@ -1797,7 +1827,7 @@ export async function executeAiRotationChain(
     lastAttemptsLog = attemptsLog;
   }
 
-  return { ok: false, attemptsLog: lastAttemptsLog };
+  return { ok: false, attemptedCalls: totalAttemptedCalls, attemptsLog: lastAttemptsLog };
 }
 
 /**
@@ -1853,9 +1883,11 @@ export async function runSingleAiReply(params: {
         let lastModelFailed = modelsToTry[0];
         let lastError = 'Gemini nu a returnat răspuns cu nicio cheie';
         const diagBatch: GeminiModelDiagnosticEntry[] = [];
+        let gemAttempts = 0;
 
         for (const { client, key, keyLabel } of clientEntries) {
           for (const modelId of modelsToTry) {
+            gemAttempts++;
             try {
               const res = await client.models.generateContent({
                 model: modelId,
@@ -1865,7 +1897,7 @@ export async function runSingleAiReply(params: {
               if (res.text && res.text.trim()) {
                 diagBatch.push({ keyLabel, model: modelId, statusCode: 'HTTP 200', testedAt: new Date().toISOString() });
                 lastGeminiDiagnostics = [...lastGeminiDiagnostics, ...diagBatch].slice(-20);
-                return { text: res.text.trim(), modelUsed: modelId };
+                return { text: res.text.trim(), modelUsed: modelId, attemptedCalls: gemAttempts };
               }
             } catch (err: any) {
               const msg = String(err?.message || err);
@@ -1916,7 +1948,7 @@ export async function runSingleAiReply(params: {
         if (diagBatch.length > 0) {
           lastGeminiDiagnostics = [...lastGeminiDiagnostics, ...diagBatch].slice(-20);
         }
-        return { text: null, modelUsed: lastModelFailed, status: lastStatus, error: lastError };
+        return { text: null, modelUsed: lastModelFailed, status: lastStatus, error: lastError, attemptedCalls: Math.max(1, gemAttempts) };
       },
     },
     {
@@ -1924,8 +1956,9 @@ export async function runSingleAiReply(params: {
       configured: getAllGitHubTokens().length > 0,
       execute: async () => {
         const gh = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'gpt-4o');
+        const ghAttempts = Math.max(1, gh.diagnostics?.length || 1);
         if (gh.text) {
-          return { text: gh.text, modelUsed: gh.modelUsed || 'GitHub Models AI' };
+          return { text: gh.text, modelUsed: gh.modelUsed || 'GitHub Models AI', attemptedCalls: ghAttempts };
         }
         const statusNum = gh.errorCode?.startsWith('HTTP ') ? Number(gh.errorCode.slice(5)) : undefined;
         return {
@@ -1933,6 +1966,7 @@ export async function runSingleAiReply(params: {
           modelUsed: 'GitHub Models AI',
           status: statusNum,
           error: gh.errorCode || 'GitHub Models indisponibil',
+          attemptedCalls: ghAttempts,
         };
       },
     },
@@ -2125,7 +2159,9 @@ export async function runSingleAiReply(params: {
         res && !res.ok && res.attemptsLog.length > 0
           ? res.attemptsLog.map((a) => `${a.providerId}: ${a.error || a.status || 'eșuat'}`).join('; ')
           : 'timeout global 90s';
-      throw new Error(`Motorul AI este indisponibil momentan (${sanitizeProviderError(summaryErr)}).`);
+      const err: any = new Error(`Motorul AI este indisponibil momentan (${sanitizeProviderError(summaryErr)}).`);
+      err.attemptedCalls = Math.max(1, res?.attemptedCalls || 1);
+      throw err;
     }
 
     return {
@@ -2133,6 +2169,7 @@ export async function runSingleAiReply(params: {
       modelUsed: res.modelUsed,
       routedVia: 'single-call',
       enginesUsed: [res.modelUsed],
+      attemptedCalls: Math.max(1, res.attemptedCalls),
       durationMs: Date.now() - start,
     };
   } finally {
@@ -2268,6 +2305,8 @@ NU inventa scoruri sau succese false.`;
   let proposerIdUsed = '';
   let proposalRaw: string | null = null;
 
+  const councilAttemptCounter = { count: 0 };
+
   for (const eng of configuredEngines) {
     const t0 = Date.now();
     if (isProviderInCooldown(eng.id)) {
@@ -2285,14 +2324,24 @@ NU inventa scoruri sau succese false.`;
       continue;
     }
 
-    totalAiCallsAttempted++;
-    const res = await invokeSingleWorldProvider(
+    const beforeCount = councilAttemptCounter.count;
+    const invPromise = invokeSingleWorldProvider(
       eng.id,
       proposerPrompt,
       'Analist tehnic onest pentru Alexia. Răspunzi strict JSON valid fără markdown.',
       ai,
-      unavailableIds
+      unavailableIds,
+      councilAttemptCounter
     );
+    const res =
+      eng.id === 'opensource'
+        ? await Promise.race([
+            invPromise,
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 4500)),
+          ])
+        : await invPromise;
+    const delta = Math.max(1, councilAttemptCounter.count - beforeCount);
+    totalAiCallsAttempted += delta;
     const dur = Date.now() - t0;
     if (res?.text) {
       participatingEngines.push(res.modelUsed);
@@ -2312,7 +2361,7 @@ NU inventa scoruri sau succese false.`;
     } else {
       failedAiCallsCount++;
       const st = providerVerificationMap.get(eng.id);
-      const errCode = st?.errorCode || st?.error || 'eșuat';
+      const errCode = st?.errorCode || st?.error || (eng.id === 'opensource' && dur >= 4400 ? 'timeout' : 'eșuat');
       proposerFailedAttempts.push(`${eng.label}: ${errCode}`);
       proposerResults.push({
         providerId: eng.id,
@@ -2346,14 +2395,20 @@ Returnează STRICT JSON valid:
     for (const eng of configuredEngines) {
       if (eng.id === proposerIdUsed) continue;
       if (isProviderInCooldown(eng.id)) continue;
-      totalAiCallsAttempted++;
-      const rev = await invokeSingleWorldProvider(
+      const beforeRev = councilAttemptCounter.count;
+      const revPromise = invokeSingleWorldProvider(
         eng.id,
         reviewerPrompt,
         'Verificator independent de cod și logică. Răspunzi strict JSON.',
         ai,
-        unavailableIds
+        unavailableIds,
+        councilAttemptCounter
       );
+      const rev =
+        eng.id === 'opensource'
+          ? await Promise.race([revPromise, new Promise<null>((resolve) => setTimeout(() => resolve(null), 4500))])
+          : await revPromise;
+      totalAiCallsAttempted += Math.max(1, councilAttemptCounter.count - beforeRev);
       if (rev?.text) {
         reviewerEngine = rev.modelUsed;
         reviewerIdUsed = eng.id;
@@ -2389,14 +2444,20 @@ Returnează STRICT JSON valid:
     for (const eng of configuredEngines) {
       if (eng.id === proposerIdUsed || eng.id === reviewerIdUsed) continue;
       if (isProviderInCooldown(eng.id)) continue;
-      totalAiCallsAttempted++;
-      const saf = await invokeSingleWorldProvider(
+      const beforeSaf = councilAttemptCounter.count;
+      const safPromise = invokeSingleWorldProvider(
         eng.id,
         `Verifică în 1 frază dacă propunerea respectă regulile: fără secrete, WhatsApp ziua @Alexandru, noaptea 22-07 VIP fără @, limba română naturală.\nPropunere: ${proposalRaw.slice(0, 800)}`,
         'Auditor de siguranță și calitate în română.',
         ai,
-        unavailableIds
+        unavailableIds,
+        councilAttemptCounter
       );
+      const saf =
+        eng.id === 'opensource'
+          ? await Promise.race([safPromise, new Promise<null>((resolve) => setTimeout(() => resolve(null), 4500))])
+          : await safPromise;
+      totalAiCallsAttempted += Math.max(1, councilAttemptCounter.count - beforeSaf);
       if (saf?.text) {
         safetyCheckerEngine = saf.modelUsed;
         safetySummary = saf.text.trim().slice(0, 220);
