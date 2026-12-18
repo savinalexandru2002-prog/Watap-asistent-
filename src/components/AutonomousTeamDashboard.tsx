@@ -193,6 +193,16 @@ export function AutonomousTeamDashboard() {
   const [autoBackupInfo, setAutoBackupInfo] = useState<{ createdAt?: string; vipCount?: number; source?: string } | null>(null);
   const [pendingGithubUpdate, setPendingGithubUpdate] = useState<PendingGithubUpdate | null>(null);
   const [providers, setProviders] = useState<any[]>([]);
+  const [classroomDiscussions, setClassroomDiscussions] = useState<Array<{
+    id: string;
+    timestamp: string;
+    sender: string;
+    senderRole: string;
+    message: string;
+    verdict?: string;
+    proof?: string;
+    isOwner?: boolean;
+  }>>([]);
 
   const [level, setLevel] = useState<number>(1);
   const [consecutiveGoodDays, setConsecutiveGoodDays] = useState<number>(0);
@@ -219,6 +229,7 @@ export function AutonomousTeamDashboard() {
       if (res.success) {
         setInjectResult(res);
         setActionNotice(`Analiză finalizată, nimic aplicat. Verdict Remy: ${res.remyVerdict.verdict}`);
+        fetchAllTeamData();
       } else {
         setActionNotice(`❌ Eroare: ${res.error || 'eșuat'}`);
       }
@@ -251,6 +262,7 @@ export function AutonomousTeamDashboard() {
         setBudgetLimit(statusRes.budgetLimit || 5);
         setBudgetUsed(statusRes.budgetUsed || 0);
         if (Array.isArray(statusRes.providers)) setProviders(statusRes.providers);
+        if (Array.isArray(statusRes.classroomDiscussions)) setClassroomDiscussions(statusRes.classroomDiscussions);
       }
       if (ladderRes?.success && Array.isArray(ladderRes.ladder)) {
         setLadder(ladderRes.ladder);
@@ -920,23 +932,65 @@ export function AutonomousTeamDashboard() {
             </div>
           </div>
 
-          {/* DISCUȚII ÎN CLASĂ (JURNAL AI) */}
+          {/* DISCUȚII ÎN CLASĂ (Echipa AI, Bănci & Remy) */}
           <div className="bg-[#05070B] p-4 rounded-xl border border-white/[0.08] space-y-3">
-            <h4 className="font-bold text-white text-xs flex items-center gap-2">
-              <span>💬</span> Discuția în Clasă (Echipa AI &amp; Cauze / Soluții)
-            </h4>
-            <div className="space-y-2 max-h-64 overflow-y-auto pr-1 font-mono text-xs">
-              {dailyJournal.length === 0 ? (
-                <p className="text-slate-500 italic text-[11px]">Nicio discuție înregistrată în jurnalul clasei încă.</p>
+            <div className="flex justify-between items-center">
+              <h4 className="font-bold text-white text-xs flex items-center gap-2">
+                <span>💬</span> Discuția în Clasă (Echipa AI, Bănci &amp; Remy Verificator)
+              </h4>
+              <span className="text-[11px] text-slate-400 font-mono">
+                {classroomDiscussions.length} mesaje în clasă
+              </span>
+            </div>
+
+            <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1 font-mono text-xs">
+              {classroomDiscussions.length === 0 ? (
+                <p className="text-slate-500 italic text-[11px]">Nicio discuție înregistrată în clasa AI încă. Trimiterea unei instrucțiuni de la catedră sau ciclul zilnic inițiază dezbaterea.</p>
               ) : (
-                dailyJournal.map((j, idx) => (
-                  <div key={idx} className="p-2.5 bg-[#0B0E14] rounded-lg border border-white/[0.06] space-y-1">
-                    <div className="flex justify-between items-center text-[11px] text-slate-400">
-                      <span className="text-emerald-400 font-semibold">{j.dateKey} · {new Date(j.runAt).toLocaleTimeString('ro-RO')}</span>
-                      <span>Remy: <strong className={j.remyVerdict === 'APROB' ? 'text-emerald-400' : 'text-amber-400'}>{j.remyVerdict}</strong> · Stare: {j.overallStatus}</span>
+                classroomDiscussions.map((d) => (
+                  <div
+                    key={d.id}
+                    className={`p-3 rounded-lg border space-y-1.5 ${
+                      d.isOwner
+                        ? 'bg-blue-950/20 border-blue-500/30'
+                        : d.sender.includes('Remy')
+                        ? 'bg-indigo-950/20 border-indigo-500/30'
+                        : 'bg-[#0B0E14] border-white/[0.06]'
+                    }`}
+                  >
+                    <div className="flex flex-wrap justify-between items-center gap-2 text-[11px]">
+                      <div className="flex items-center gap-2">
+                        <span className="font-bold text-white flex items-center gap-1.5">
+                          <span>{d.isOwner ? '🎓' : d.sender.includes('Remy') ? '🧑‍⚖️' : '🤖'}</span>
+                          <span>{d.sender}</span>
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded text-[10px] bg-white/[0.06] text-slate-300 font-sans">
+                          {d.senderRole}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 text-slate-400 text-[10px]">
+                        {d.verdict && (
+                          <span
+                            className={`px-1.5 py-0.5 rounded font-bold ${
+                              d.verdict === 'APROB' || d.verdict === 'VERIFICAT'
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : d.verdict === 'RESPING' || d.verdict === 'PICAT'
+                                ? 'bg-red-500/20 text-red-300'
+                                : 'bg-amber-500/20 text-amber-300'
+                            }`}
+                          >
+                            {d.verdict}
+                          </span>
+                        )}
+                        <span>{new Date(d.timestamp).toLocaleTimeString('ro-RO', { timeZone: 'Europe/Bucharest', hour12: false })}</span>
+                      </div>
                     </div>
-                    <p className="text-slate-200 text-xs">{j.proposalSummary}</p>
-                    <p className="text-[11px] text-slate-400">Cauză/Rezolvare: {j.why}</p>
+                    <p className="text-slate-200 text-xs leading-relaxed">{d.message}</p>
+                    {d.proof && (
+                      <div className="text-[10px] text-emerald-400 bg-emerald-950/20 p-1.5 rounded border border-emerald-500/20">
+                        Dovadă/Verificare: {d.proof}
+                      </div>
+                    )}
                   </div>
                 ))
               )}

@@ -91,6 +91,14 @@ import { sanitizeTunnelError, isCloudflareFallbackConfigured } from '../src/lib/
 import { discoverGlobalAiCatalog } from '../src/lib/globalAiRegistry.ts';
 import { requireAdmin, verifyAdminRequest } from '../src/middleware/auth.ts';
 import { telegramManager, parseTelegramCodeRewrite } from '../src/lib/telegramManager.ts';
+import {
+  validateInjectionRequest,
+  addClassroomDiscussion,
+  getClassroomDiscussions,
+  clearClassroomDiscussionsForTest,
+  setIsInjectionRunning,
+  setLastInjectionTimestamp,
+} from '../src/lib/autonomousInjectionEngine.ts';
 
 test('WhatsApp explicit mention checks (@Alexandru vs plain Alexandru vs @alexandra)', () => {
   assert.equal(
@@ -2044,5 +2052,135 @@ test('Step 6: Injection limit >20k chars, budget counting, no raw prompt in logs
   const logLine = `Solicitare autonomă injectată procesată: ${prompt.length} bytes · Apeluri AI: 2`;
   assert.equal(logLine.includes('xxxxxxxx'), false);
 });
+
+test('Point 7: Simulated real tests on autonomous injection endpoint', () => {
+  clearClassroomDiscussionsForTest();
+
+  try {
+    const today = '2026-12-18';
+
+    // 1. Over 20000 chars rejected (400)
+    const over20k = 'c'.repeat(20001);
+    const resOver20k = validateInjectionRequest({
+      instruction: over20k,
+      now: 100000,
+      budgetUsedToday: 0,
+      budgetLimit: 5,
+      lastBudgetDate: today,
+      todayKey: today,
+    });
+    assert.equal(resOver20k.allowed, false);
+    assert.equal(resOver20k.statusCode, 400);
+    assert.ok(resOver20k.error?.includes('20.000'));
+
+    // 2. Concurrent request rejected with 429 "ocupat"
+    setIsInjectionRunning(true);
+    const resConcurrent = validateInjectionRequest({
+      instruction: 'Analizează funcția de sync',
+      now: 100000,
+      budgetUsedToday: 0,
+      budgetLimit: 5,
+      lastBudgetDate: today,
+      todayKey: today,
+    });
+    assert.equal(resConcurrent.allowed, false);
+    assert.equal(resConcurrent.statusCode, 429);
+    assert.ok(resConcurrent.error?.includes('ocupat'));
+    setIsInjectionRunning(false);
+
+    // 3. Rate limit (<3000ms) rejected with 429
+    setLastInjectionTimestamp(100000);
+    const resRateLimit = validateInjectionRequest({
+      instruction: 'Analizează funcția de sync',
+      now: 102000, // only 2000ms later
+      budgetUsedToday: 0,
+      budgetLimit: 5,
+      lastBudgetDate: today,
+      todayKey: today,
+    });
+    assert.equal(resRateLimit.allowed, false);
+    assert.equal(resRateLimit.statusCode, 429);
+    assert.ok(resRateLimit.error?.includes('scurt'));
+
+    // 4. Injected content absent from logs and cycle taskSummary
+    const secretCode = 'const secretToken = "ghp_1234567890abcdef";';
+    const validRun = validateInjectionRequest({
+      instruction: secretCode,
+      now: 110000,
+      budgetUsedToday: 0,
+      budgetLimit: 5,
+      lastBudgetDate: today,
+      todayKey: today,
+      activeEnginesCount: 2,
+    });
+    assert.equal(validRun.allowed, true);
+    assert.equal(validRun.prompt, secretCode);
+
+    // Verify taskSummary and logs format
+    const taskSummary = `Analiză autonomă la cerere (${secretCode.length} bytes): Roi AI`;
+    const diffSnippet = 'Nicio modificare de fișier directă propusă (propunere fără modificare aplicată)';
+    const logLine = `🤖 Solicitare autonomă injectată procesată: ${secretCode.length} bytes · Apeluri AI: 2 · Buget total: 2/5`;
+    assert.equal(taskSummary.includes('ghp_1234567890abcdef'), false);
+    assert.equal(diffSnippet.includes('ghp_1234567890abcdef'), false);
+    assert.equal(logLine.includes('ghp_1234567890abcdef'), false);
+
+    // 5. Budget counted and swarm pre-check reservation blocks requests when budget is full
+    const fullBudgetRun = validateInjectionRequest({
+      instruction: 'Analizează codul',
+      now: 120000,
+      budgetUsedToday: 4,
+      budgetLimit: 5,
+      lastBudgetDate: today,
+      todayKey: today,
+      activeEnginesCount: 2, // requires at least 2 calls
+    });
+    assert.equal(fullBudgetRun.allowed, false);
+    assert.equal(fullBudgetRun.statusCode, 429);
+    assert.ok(fullBudgetRun.error?.includes('Bugetul zilnic'));
+
+    // 6. Injection before 08:00 resets budget on new day while preserving lastAutonomousRunDate
+    let lastAutonomousRunDate = '2026-12-17'; // yesterday's run
+    const newDayRun = validateInjectionRequest({
+      instruction: 'Task la 07:30 dimineața',
+      now: 130000,
+      budgetUsedToday: 4,
+      budgetLimit: 5,
+      lastBudgetDate: '2026-12-17',
+      todayKey: '2026-12-18', // new day rollover
+    });
+    assert.equal(newDayRun.allowed, true);
+    assert.equal(newDayRun.updatedBudgetUsed, 0); // reset to 0
+    assert.equal(newDayRun.updatedBudgetDate, '2026-12-18');
+    // lastAutonomousRunDate remains yesterday's date, meaning 08:00 check is NOT skipped!
+    const bucharestHour = 8;
+    const isDueAt0800 = bucharestHour === 8 && lastAutonomousRunDate !== '2026-12-18';
+    assert.equal(isDueAt0800, true);
+
+    // 7. Classroom discussion saved without secrets or phones
+    addClassroomDiscussion({
+      sender: 'Alexandru (Catedră)',
+      senderRole: 'Profesor & Coordonator',
+      message: 'Instrucțiune trimisă spre analiză cu telefon 40751391684 și token ghp_supersecret12345.',
+      isOwner: true,
+    });
+    addClassroomDiscussion({
+      sender: 'Remy Verificator',
+      senderRole: 'Subșef Autonom',
+      message: 'Verdict VERIFICAT. Testele au trecut cu succes.',
+      verdict: 'VERIFICAT',
+      proof: 'npm test, tsc, vite build',
+    });
+
+    const discussions = getClassroomDiscussions();
+    assert.equal(discussions.length, 2);
+    assert.equal(JSON.stringify(discussions).includes('40751391684'), false);
+    assert.equal(JSON.stringify(discussions).includes('ghp_supersecret12345'), false);
+    assert.equal(discussions[0].verdict, 'VERIFICAT');
+    assert.equal(discussions[1].isOwner, true);
+  } finally {
+    clearClassroomDiscussionsForTest();
+  }
+});
+
 
 

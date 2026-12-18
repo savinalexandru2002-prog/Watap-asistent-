@@ -117,6 +117,15 @@ import {
   saveSafeLocalFallbackSnapshot,
   loadSafeLocalFallbackSnapshot,
 } from './src/lib/memoryManager.ts';
+import {
+  ClassroomDiscussionItem,
+  addClassroomDiscussion,
+  getClassroomDiscussions,
+  loadClassroomDiscussionsFromPayload,
+  validateInjectionRequest,
+  setIsInjectionRunning,
+  setLastInjectionTimestamp,
+} from './src/lib/autonomousInjectionEngine.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -2492,6 +2501,7 @@ let autonomousCyclesHistory: AutonomousDailyCycle[] = [];
 let autonomousCurrentLevel = 1;
 let autonomousDailyBudgetLimit = 5;
 let autonomousBudgetUsedToday = 0;
+let lastAutonomousBudgetDate = '';
 let lastAutonomousRunDate = '';
 let autonomousTrackingStartedAt = new Date().toISOString();
 let autonomousLastRollbackAt: string | null = null;
@@ -2620,12 +2630,12 @@ async function loadAutonomousPersistedState() {
       : loadSafeLocalFallbackSnapshot<{ dateKey?: string; used?: number }>(__dirname, 'autonomous_daily_budget').payload;
     if (budgetObj) {
       const todayKey = getBucharestDateKey();
+      lastAutonomousBudgetDate = budgetObj.dateKey || todayKey;
       if (budgetObj?.dateKey === todayKey) {
         autonomousBudgetUsedToday = Number(budgetObj.used || 0);
-        lastAutonomousRunDate = todayKey;
       } else {
         autonomousBudgetUsedToday = 0;
-        lastAutonomousRunDate = todayKey;
+        lastAutonomousBudgetDate = todayKey;
       }
     }
 
@@ -2635,6 +2645,19 @@ async function loadAutonomousPersistedState() {
     } else {
       const localCycle = loadSafeLocalFallbackSnapshot<AutonomousDailyCycle>(__dirname, 'autonomous_daily_cycle');
       if (localCycle.ok && localCycle.payload) latestAutonomousCycle = localCycle.payload;
+    }
+    if (latestAutonomousCycle?.runAt) {
+      lastAutonomousRunDate = getBucharestDateKey(new Date(latestAutonomousCycle.runAt));
+    }
+
+    const rawClassroom = await getSetting('autonomous_classroom_discussions');
+    if (rawClassroom) {
+      loadClassroomDiscussionsFromPayload(JSON.parse(rawClassroom));
+    } else {
+      const localClassroom = loadSafeLocalFallbackSnapshot<any[]>(__dirname, 'autonomous_classroom_discussions');
+      if (localClassroom.ok && localClassroom.payload) {
+        loadClassroomDiscussionsFromPayload(localClassroom.payload);
+      }
     }
 
     const rawHistory = await getSetting('autonomous_cycles_history');
@@ -2886,10 +2909,11 @@ export async function runRealCodeVerificationChecks(
 
 export async function runAutonomousDailyCycle(isManual: boolean = false): Promise<AutonomousDailyCycle> {
   const todayKey = getBucharestDateKey();
-  if (lastAutonomousRunDate !== todayKey) {
-    lastAutonomousRunDate = todayKey;
+  if (lastAutonomousBudgetDate !== todayKey) {
+    lastAutonomousBudgetDate = todayKey;
     autonomousBudgetUsedToday = 0;
   }
+  lastAutonomousRunDate = todayKey;
   if (autonomousBudgetUsedToday + 2 > autonomousDailyBudgetLimit) {
     throw new Error(
       `Bugetul zilnic pentru echipa autonomă a fost atins (${autonomousBudgetUsedToday}/${autonomousDailyBudgetLimit} apeluri AI azi).`
@@ -3278,10 +3302,33 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
   dailyJournal.unshift(journalEntry);
   if (dailyJournal.length > 60) dailyJournal.pop();
 
+  addClassroomDiscussion({
+    sender: council.proposerEngine || 'AI Propunător',
+    senderRole: 'Propunător (Clasa AI)',
+    message: parsedProp.summary || 'Propunere autonomă generată.',
+    verdict: 'NEVERIFICAT',
+  });
+
+  addClassroomDiscussion({
+    sender: council.reviewerEngine || 'Verificator Consiliu',
+    senderRole: 'Revizuitor',
+    message: `${council.reviewVerdict}: ${council.reviewReason || 'Verificare cod realizată.'}`,
+    verdict: council.reviewVerdict === 'APROB' ? 'APROB' : 'RESPING',
+  });
+
+  addClassroomDiscussion({
+    sender: remyEngineUsed || 'Remy Verificator',
+    senderRole: 'Verificator (Subșef)',
+    message: remyExplanation,
+    verdict: remyVerdictType,
+    proof: preTestsRun.join(', '),
+  });
+
   const [pCycle, pHistory, pJournal] = await Promise.all([
     persistSettingWithLocalFallback('autonomous_daily_cycle', JSON.stringify(cycle), cycle, 'autonomous_daily_cycle'),
     persistSettingWithLocalFallback('autonomous_cycles_history', JSON.stringify(autonomousCyclesHistory), autonomousCyclesHistory, 'autonomous_cycles_history'),
     persistSettingWithLocalFallback('autonomous_daily_journal', JSON.stringify(dailyJournal), dailyJournal, 'autonomous_daily_journal'),
+    persistSettingWithLocalFallback('autonomous_classroom_discussions', JSON.stringify(getClassroomDiscussions()), getClassroomDiscussions(), 'autonomous_classroom_discussions'),
   ]);
   if (!pCycle.dbOk || !pHistory.dbOk || !pJournal.dbOk) {
     cycle.dbPersistenceWarning = 'Baza de date nu a confirmat salvarea completă; jurnalul și ciclul au fost păstrate în backup local sanitarizat.';
@@ -3915,8 +3962,10 @@ setInterval(async () => {
     const now = new Date();
     const dateStr = getBucharestDateKey(now);
     const bucharestHour = getBucharestHour(now);
-    if (bucharestHour === 8 && lastAutonomousRunDate !== dateStr) {
-      lastAutonomousRunDate = dateStr;
+
+    // Reset daily budget on day rollover without skipping 08:00 scheduled cycle
+    if (lastAutonomousBudgetDate !== dateStr) {
+      lastAutonomousBudgetDate = dateStr;
       autonomousBudgetUsedToday = 0;
       await persistSettingWithLocalFallback(
         'autonomous_daily_budget',
@@ -3924,6 +3973,10 @@ setInterval(async () => {
         { dateKey: dateStr, used: 0 },
         'autonomous_daily_budget'
       );
+    }
+
+    if (bucharestHour === 8 && lastAutonomousRunDate !== dateStr) {
+      lastAutonomousRunDate = dateStr;
       addWaLog('⏰ Ora 08:00 (București) - Backup automat zilnic (cu jurnal, memorii și mementouri) și ciclu autonom...');
       const snap = await createBackupSnapshotObject().catch(() => null);
       if (snap) {
@@ -4050,6 +4103,7 @@ async function startServer() {
         repairHistory: autoHealHistory.slice(0, 25),
         unsyncedDbKeys: getUnsyncedSettingKeys(),
         providers: getWorldAiProvidersStatus(),
+        classroomDiscussions: getClassroomDiscussions(),
       });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message || 'Eroare preluare stare echipă autonomă.' });
@@ -4141,40 +4195,35 @@ async function startServer() {
   });
 
   app.post('/api/autonomous/inject-instruction', requireAdmin, async (req, res) => {
-    if (isInjectInstructionRunning) {
-      return res.status(429).json({
+    const todayKey = getBucharestDateKey();
+    const providers = getWorldAiProvidersStatus();
+    const activeEnginesCount = providers.filter((p) => p.trafficState === 'green').length;
+
+    const validation = validateInjectionRequest({
+      instruction: req.body?.instruction,
+      codeSnippet: req.body?.codeSnippet,
+      budgetUsedToday: autonomousBudgetUsedToday,
+      budgetLimit: autonomousDailyBudgetLimit,
+      lastBudgetDate: lastAutonomousBudgetDate,
+      todayKey,
+      activeEnginesCount,
+    });
+
+    if (!validation.allowed) {
+      return res.status(validation.statusCode || 400).json({
         success: false,
-        error: 'Sistemul este ocupat cu o altă analiză autonomă în curs. Te rog încearcă din nou în câteva secunde (ocupat).',
+        error: validation.error,
       });
     }
 
-    const now = Date.now();
-    if (now - lastInjectionAt < 3000) {
-      return res.status(429).json({
-        success: false,
-        error: 'Prea multe cereri într-un timp scurt. Te rog așteaptă câteva secunde între injecții.',
-      });
-    }
+    setIsInjectionRunning(true);
+    setLastInjectionTimestamp(Date.now());
+    autonomousBudgetUsedToday = validation.updatedBudgetUsed;
+    lastAutonomousBudgetDate = validation.updatedBudgetDate;
+    // NOTE: lastAutonomousRunDate is intentionally NOT touched here so 08:00 morning backup and cycle are NOT skipped!
 
-    // NU atingem lastAutonomousRunDate ca să nu sărim backupul sau ciclul zilnic de la 08:00
-    if (autonomousBudgetUsedToday + 1 > autonomousDailyBudgetLimit) {
-      return res.status(429).json({
-        success: false,
-        error: `Bugetul zilnic pentru echipa autonomă a fost atins (${autonomousBudgetUsedToday}/${autonomousDailyBudgetLimit} apeluri AI azi).`,
-      });
-    }
-
-    isInjectInstructionRunning = true;
-    lastInjectionAt = now;
     try {
-      const { instruction, codeSnippet } = req.body || {};
-      const prompt = String(instruction || codeSnippet || '').trim();
-      if (!prompt) {
-        return res.status(400).json({ success: false, error: 'Lipsește instrucțiunea sau codul de rulat pentru echipa AI & Remy.' });
-      }
-      if (prompt.length > 20000) {
-        return res.status(400).json({ success: false, error: 'Instrucțiunea depășește limita maximă de 20.000 de caractere.' });
-      }
+      const prompt = validation.prompt!;
 
       const swarmRes = await runWorldAiSwarm({
         prompt: `Instrucțiune/Cod injectat de proprietar pentru clasa AI:\n${prompt}\n\nFiecare AI configurat analizează cauza și propunerea. Scurt și la obiect.`,
@@ -4186,15 +4235,24 @@ async function startServer() {
       const realCalls = Math.max(1, swarmRes.enginesUsed?.length || 1);
       autonomousBudgetUsedToday += realCalls;
 
+      // Salvează persistent bugetul imediat ca să nu se piardă la restart
+      await persistSettingWithLocalFallback(
+        'autonomous_daily_budget',
+        JSON.stringify({ dateKey: todayKey, used: autonomousBudgetUsedToday }),
+        { dateKey: todayKey, used: autonomousBudgetUsedToday },
+        'autonomous_daily_budget'
+      );
+
+      // Loghează doar mărimea și rezultatul, fără conținut brut sau secrete
       addWaLog(`🤖 Solicitare autonomă injectată procesată: ${prompt.length} bytes · Apeluri AI: ${realCalls} · Buget total: ${autonomousBudgetUsedToday}/${autonomousDailyBudgetLimit}`);
 
       const realChecks = await runRealCodeVerificationChecks();
       const tRemy0 = Date.now();
       const allTestsPassed = !realChecks.hasFailed && !realChecks.hasUnverified;
 
-      const remyVerdictType = allTestsPassed ? 'VERIFICAT' : 'PICAT';
+      const remyVerdictStatus = allTestsPassed ? 'VERIFICAT' : 'PICAT';
       const remyExplanation = allTestsPassed
-        ? `VERIFICAT (Remy verificator subșef): Analiza instrucțiunii și testele codului existent au trecut (${realChecks.results.map(r => r.check).join(', ')}). Propunerea rămâne NEVERIFICAT până la aprobarea explicită și aplicarea cu teste.`
+        ? `VERIFICAT (Remy verificator subșef): Analiza instrucțiunii și testele codului existent au trecut (${realChecks.results.map((r) => r.check).join(', ')}). Propunerea rămâne NEVERIFICAT până la aprobarea explicită și aplicarea cu teste.`
         : `PICAT (Remy verificator subșef): Testele de verificare au detectat probleme.`;
 
       const newCycleId = `inj-${Date.now().toString(36)}`;
@@ -4211,31 +4269,32 @@ async function startServer() {
           reviewer: { engine: 'Remy', role: 'Verificator', output: remyExplanation, durationMs: 0 },
           safetyChecker: { engine: 'Confinement', role: 'Securitate', output: 'Verificat', durationMs: 0 },
           langChecker: { engine: 'TypeScript', role: 'Sintaxă', output: 'Valid', durationMs: 0 },
-          taskSummary: `Instrucțiune injectată: ${prompt.slice(0, 100)}...`,
+          taskSummary: `Analiză autonomă la cerere (${prompt.length} bytes): Roi AI`,
           whatChanges: swarmRes.text || '',
           why: 'Solicitare manuală de la catedră',
-          filesTouched: ['server.ts'],
-          riskLevel: 'medium',
-          targetFile: 'server.ts',
-          diffSnippet: `// Instrucțiune injectată (dimensiune: ${prompt.length} bytes)\n// Necesită aprobare la catedră pentru aplicare.`,
+          filesTouched: [],
+          riskLevel: 'low',
+          targetFile: 'Sistem',
+          diffSnippet: 'Nicio modificare de fișier directă propusă (propunere fără modificare aplicată)',
+          safePatch: null,
           totalAiCallsAttempted: realCalls,
         },
         remyVerdict: {
           engine: 'Remy Verificator (Subșef Autonom)',
-          verdict: allTestsPassed ? 'APROB' : 'RESPING',
-          status: allTestsPassed ? 'VERIFICAT' : 'PICAT',
+          verdict: 'NEVERIFICAT',
+          status: remyVerdictStatus,
           proof: {
-            testsRun: realChecks.results.map(r => r.check),
+            testsRun: realChecks.results.map((r) => r.check),
             errorCode: realChecks.hasFailed ? 'EȘUAT' : null,
             verifiedAt: new Date().toISOString(),
           },
           explanation: remyExplanation,
           checks: {
-            honestHealthPassed: true,
+            honestHealthPassed: !realChecks.hasFailed,
             noFakeAisPassed: true,
             noSecretsInLogsPassed: true,
             noBaileysOrEnvInGitPassed: true,
-            noSwarmAbusePassed: true,
+            noSwarmAbusePassed: autonomousBudgetUsedToday <= autonomousDailyBudgetLimit,
           },
           durationMs: Date.now() - tRemy0,
         },
@@ -4249,6 +4308,36 @@ async function startServer() {
       autonomousCyclesHistory.unshift(newCycle);
       if (autonomousCyclesHistory.length > 50) autonomousCyclesHistory.pop();
 
+      // Discuție reală în Clasa AI (sanitarizată, fără secrete)
+      addClassroomDiscussion({
+        sender: 'Alexandru (Catedră)',
+        senderRole: 'Profesor & Coordonator',
+        message: `Instrucțiune trimisă spre analiză autonomă (${prompt.length} bytes).`,
+        isOwner: true,
+      });
+
+      addClassroomDiscussion({
+        sender: swarmRes.modelUsed || 'Roi AI (Clasa AI)',
+        senderRole: 'Echipa AI (Bănci)',
+        message: swarmRes.text ? swarmRes.text.slice(0, 300) : 'Analiză efectuată fără modificări directe.',
+        verdict: 'NEVERIFICAT',
+      });
+
+      addClassroomDiscussion({
+        sender: 'Remy Verificator (Subșef)',
+        senderRole: 'Verificator Autonom',
+        message: remyExplanation,
+        verdict: 'NEVERIFICAT',
+        proof: realChecks.results.map((r) => r.check).join(', '),
+      });
+
+      await persistSettingWithLocalFallback(
+        'autonomous_classroom_discussions',
+        JSON.stringify(getClassroomDiscussions()),
+        getClassroomDiscussions(),
+        'autonomous_classroom_discussions'
+      );
+
       res.json({
         success: true,
         instructionSize: prompt.length,
@@ -4259,8 +4348,8 @@ async function startServer() {
           enginesUsed: swarmRes.enginesUsed || [],
         },
         remyVerdict: {
-          verdict: remyVerdictType,
-          status: remyVerdictType,
+          verdict: 'NEVERIFICAT',
+          status: remyVerdictStatus,
           engine: 'Remy Verificator (Subșef Autonom)',
           explanation: remyExplanation,
           durationMs: Date.now() - tRemy0,
@@ -4272,7 +4361,7 @@ async function startServer() {
       const sanitized = sanitizeProviderError(e?.message || 'Eroare necunoscută');
       res.status(500).json({ success: false, error: `Eroare la execuția instrucțiunii autonome: ${sanitized}` });
     } finally {
-      isInjectInstructionRunning = false;
+      setIsInjectionRunning(false);
     }
   });
 
