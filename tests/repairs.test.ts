@@ -126,7 +126,13 @@ import {
   isCloudflareFallbackConfigured,
   isZrokUnauthorizedError,
   markZrokAuthPause,
+  clearZrokAuthPause,
   canWatchdogAutoStartZrok,
+  pushZrokLog,
+  getZrokLogs,
+  clearZrokLogsForTest,
+  getZrokBackoffStateForTest,
+  enableZrok,
 } from '../src/lib/zrokManager.ts';
 import { discoverGlobalAiCatalog } from '../src/lib/globalAiRegistry.ts';
 import { requireAdmin, verifyAdminRequest } from '../src/middleware/auth.ts';
@@ -5009,15 +5015,125 @@ test('Punctele 1-3: /secret mascat pe porți/caption/transcriere și decompresie
   }
 });
 
-test('Zrok 401 unauthorized detectat curat: pune auto-start pe pauză fără reîncercări inutile', () => {
-  const realError = "[ERROR]: unable to run share (the zrok controller answered '401 unauthorized'; check the account token); retrying will not change the answer";
-  assert.equal(isZrokUnauthorizedError(realError), true);
-  assert.equal(isZrokUnauthorizedError('HTTP 429 too many requests / busy'), false);
-  const msg = markZrokAuthPause();
-  assert.equal(isZrokUnauthorizedError(msg), true);
-  assert.ok(msg.includes('401') && msg.includes('pauză'));
-  assert.equal(canWatchdogAutoStartZrok(), false);
+test('Zrok loguri sanitizate fără token (URL public păstrat), errorAt, ridicare pauză 401 la enable reușit și failover Cloudflare complet', async () => {
+  const prevZrokTok = process.env.ZROK_TOKEN;
+  const prevCfTok = process.env.CLOUDFLARE_TUNNEL_TOKEN;
+  const fakeZrokTok = 'zrokFAKE_SECRET_123456789';
+  const fakeCfTok = 'cfFAKE_TUNNEL_987654321';
+  const fakeBearer = 'eyJhbGciFAKE_BEARER_TOKEN_123';
+  const fakeEnableTok = 'rawEnableTok_FAKE_000111';
+  try {
+    process.env.ZROK_TOKEN = fakeZrokTok;
+    process.env.CLOUDFLARE_TUNNEL_TOKEN = fakeCfTok;
+    clearZrokLogsForTest();
+
+    // 1. Loguri zrok: maschează tokenuri și comenzi enable, dar păstrează URL-ul public
+    pushZrokLog(`Eroare cu ${fakeZrokTok} si cf=${fakeCfTok} Bearer ${fakeBearer} | zrok2 enable ${fakeEnableTok} --headless`);
+    pushZrokLog('Tunel activ la https://alexia-demo.shares.zrok.io si rezerva https://demo-site.trycloudflare.com');
+    const logs = getZrokLogs();
+    const joined = logs.join('\n');
+    assert.ok(!joined.includes(fakeZrokTok), 'ZROK_TOKEN nu trebuie să apară în loguri');
+    assert.ok(!joined.includes(fakeCfTok), 'CLOUDFLARE_TUNNEL_TOKEN nu trebuie să apară în loguri');
+    assert.ok(!joined.includes(fakeBearer), 'Bearer token nu trebuie să apară în loguri');
+    assert.ok(!joined.includes(fakeEnableTok), 'Tokenul din zrok2 enable nu trebuie să apară în loguri');
+    assert.ok(joined.includes('[ASCUNS]'));
+    assert.ok(joined.includes('https://alexia-demo.shares.zrok.io'), 'URL-ul public zrok trebuie să rămână vizibil');
+    assert.ok(joined.includes('https://demo-site.trycloudflare.com'), 'URL-ul public Cloudflare trebuie să rămână vizibil');
+
+    // 2. 401 unauthorized setează pauza de 6h + errorAt și oprește watchdog-ul
+    const realError = "[ERROR]: unable to run share (the zrok controller answered '401 unauthorized'; check the account token); retrying will not change the answer";
+    assert.equal(isZrokUnauthorizedError(realError), true);
+    assert.equal(isZrokUnauthorizedError('HTTP 429 too many requests / busy'), false);
+    const pausedMsg = markZrokAuthPause();
+    assert.equal(isZrokUnauthorizedError(pausedMsg), true);
+    assert.ok(pausedMsg.includes('401') && pausedMsg.includes('pauză'));
+    assert.equal(canWatchdogAutoStartZrok(), false);
+    const pausedState = getZrokBackoffStateForTest();
+    assert.equal(pausedState.attempts, 3);
+    assert.ok(pausedState.retryAfterMs > Date.now() + 5 * 60 * 60 * 1000);
+    assert.ok(pausedState.errorAt && !Number.isNaN(Date.parse(pausedState.errorAt)), 'Statusul trebuie să conțină ora erorii errorAt');
+
+    // 3. enableZrok reușit după pauză ridică pauza și resetează backoff + errorAt
+    await enableZrok('newValidFakeToken_999', 'test-env', {
+      execFn: async (args) => {
+        if (args[0] === 'enable') {
+          return { stdout: `enabled with ${args[1]} on https://alexia-ok.shares.zrok.io`, stderr: '' };
+        }
+        return { stdout: '', stderr: '' };
+      },
+    });
+    const clearedState = getZrokBackoffStateForTest();
+    assert.equal(clearedState.attempts, 0, 'Contorul de backoff trebuie resetat după enable reușit');
+    assert.equal(clearedState.retryAfterMs, 0, 'Pauza 401 trebuie ștearsă după enable reușit');
+    assert.equal(clearedState.error, null);
+    assert.equal(clearedState.errorAt, null);
+    assert.equal(canWatchdogAutoStartZrok(), true);
+    assert.ok(!getZrokLogs().join('\n').includes('newValidFakeToken_999'), 'Stdout din enable nu trebuie să expună tokenul');
+
+    // 4. 401 la enable CU Cloudflare configurat -> comută pe rezervă
+    let cfStarted = false;
+    const cfSnap = await enableZrok('badFakeToken_401', 'test-env', {
+      fallbackPort: 3000,
+      execFn: async (args) => {
+        if (args[0] === 'enable') throw new Error("controller answered '401 unauthorized'");
+        return { stdout: '', stderr: '' };
+      },
+      isCfConfigured: () => true,
+      startCfFallback: async (_port, reason) => {
+        cfStarted = true;
+        return {
+          binaryInstalled: true,
+          version: 'v2.0.10',
+          isEnabled: false,
+          isRunning: true,
+          publicUrl: 'https://backup-test.trycloudflare.com',
+          tunnelProvider: 'cloudflare',
+          fallbackNotice: reason,
+          customName: '',
+          autoStart: true,
+          hasToken: true,
+          maskedToken: 'bad***',
+          hasBasicAuth: false,
+          error: null,
+          errorAt: null,
+          logs: [],
+        };
+      },
+    });
+    assert.equal(cfStarted, true, 'La 401 pe enable cu Cloudflare configurat trebuie să pornească rezerva');
+    assert.equal(cfSnap.tunnelProvider, 'cloudflare');
+    assert.equal(cfSnap.publicUrl, 'https://backup-test.trycloudflare.com');
+
+    // 5. 401 la enable FĂRĂ Cloudflare configurat -> eroare cinstită cu 401 + pauză 6h fără reîncercări
+    let enableAttempts = 0;
+    await assert.rejects(
+      () =>
+        enableZrok('badFakeTokenNoCf_401', 'test-env', {
+          fallbackPort: 3000,
+          execFn: async (args) => {
+            if (args[0] === 'enable') {
+              enableAttempts++;
+              throw new Error("controller answered '401 unauthorized'");
+            }
+            return { stdout: '', stderr: '' };
+          },
+          isCfConfigured: () => false,
+        }),
+      /401/
+    );
+    assert.equal(enableAttempts, 1, 'La 401 fără Cloudflare nu trebuie să reîncerce în buclă');
+    assert.equal(canWatchdogAutoStartZrok(), false);
+    assert.ok(getZrokBackoffStateForTest().errorAt);
+  } finally {
+    clearZrokAuthPause();
+    clearZrokLogsForTest();
+    if (prevZrokTok === undefined) delete process.env.ZROK_TOKEN;
+    else process.env.ZROK_TOKEN = prevZrokTok;
+    if (prevCfTok === undefined) delete process.env.CLOUDFLARE_TUNNEL_TOKEN;
+    else process.env.CLOUDFLARE_TUNNEL_TOKEN = prevCfTok;
+  }
 });
+
 
 
 

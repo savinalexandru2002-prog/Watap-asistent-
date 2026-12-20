@@ -266,6 +266,7 @@ interface ZrokStatus {
   maskedToken: string | null;
   hasBasicAuth: boolean;
   error: string | null;
+  errorAt?: string | null;
   logs: string[];
 }
 
@@ -5380,7 +5381,14 @@ export default function App() {
                   <div className="p-3 bg-amber-950/40 border border-amber-500/30 rounded-xl text-xs text-amber-200">{zrokStatus.fallbackNotice}</div>
                 )}
                 {zrokStatus?.error && (
-                  <div className="p-3 bg-red-950/40 border border-red-500/30 rounded-xl text-xs text-red-200">{zrokStatus.error}</div>
+                  <div className="p-3 bg-red-950/40 border border-red-500/30 rounded-xl text-xs text-red-200">
+                    <div>{zrokStatus.error}</div>
+                    {zrokStatus.errorAt && (
+                      <div className="mt-1 text-[11px] text-red-300/80">
+                        Ora erorii: {new Date(zrokStatus.errorAt).toLocaleString('ro-RO', { timeZone: 'Europe/Bucharest' })}
+                      </div>
+                    )}
+                  </div>
                 )}
 
                 <div className="pt-5 border-t border-white/[0.07] space-y-3">
