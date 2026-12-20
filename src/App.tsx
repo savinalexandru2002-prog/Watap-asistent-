@@ -40,11 +40,13 @@ import {
   ExternalLink,
   Square,
   Radar,
+  Radio,
   Send,
 } from 'lucide-react';
 import { auth, googleAuthProvider } from './lib/firebase.ts';
 import { onAuthStateChanged, signInWithPopup, signOut, User as FirebaseUser } from 'firebase/auth';
 import { ScpMissionControl } from './components/ScpMissionControl.tsx';
+import { MilitaryAlphabetPanel } from './components/MilitaryAlphabetPanel.tsx';
 import { AuthGate2027 } from './components/AuthGate2027.tsx';
 import { AutonomousTeamDashboard } from './components/AutonomousTeamDashboard.tsx';
 import { SmartMessagingPanel } from './components/SmartMessagingPanel.tsx';
@@ -181,7 +183,7 @@ export interface SystemVerificationReportData {
 }
 
 type DailySyncPageId = 'connect' | 'avatar' | 'ai' | 'scp' | 'cd' | 'zrok';
-type AppPageId = DailySyncPageId | 'autonomous' | 'telegram' | 'tasks';
+type AppPageId = DailySyncPageId | 'alphabet' | 'autonomous' | 'telegram' | 'tasks';
 
 interface DailyGlobalSyncData {
   dateKey: string;
@@ -2203,6 +2205,7 @@ export default function App() {
     },
     { id: 'autonomous', label: 'Echipă AI & Remy', mobileLabel: 'Echipă', hint: 'Autonom', icon: Bot },
     { id: 'scp', label: 'S.C.P. Mission PC', mobileLabel: 'S.C.P.', hint: 'SCiPNET', icon: Radar },
+    { id: 'alphabet', label: 'Alfabet Militar (/secret)', mobileLabel: 'Secret', hint: '/secret', icon: Radio },
     { id: 'cd', label: 'Terminal cd OS', mobileLabel: 'Term cd', hint: 'v3.8', icon: Terminal },
     { id: 'zrok', label: 'Tunel Zrok & QR', mobileLabel: 'Zrok', hint: zrokStatus?.isRunning ? 'Live' : 'Tunel', icon: Globe },
     {
@@ -4767,6 +4770,11 @@ export default function App() {
               dailyScpTopic={dailySync?.dailyScpTopic}
               externalAskSignal={scpExternalSignal}
             />
+          )}
+
+          {/* ==================== TAB: ALFABET MILITAR (/secret) ==================== */}
+          {activeTab === 'alphabet' && (
+            <MilitaryAlphabetPanel onNotify={setActionNotice} />
           )}
 
           {/* ==================== TAB 5: TERMINAL PC "cd" ==================== */}

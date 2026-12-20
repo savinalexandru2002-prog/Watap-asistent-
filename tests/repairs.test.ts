@@ -64,6 +64,20 @@ import {
 } from '../src/lib/worldAiOrchestrator.ts';
 import { generateWhatsAppVideoClip } from '../src/lib/mediaGenerator.ts';
 import {
+  MILITARY_ALPHABET,
+  encodeMilitarySecret,
+  decodeMilitarySecret,
+  parseSecretCommand,
+  formatSecretCommandReply,
+} from '../src/lib/militaryAlphabet.ts';
+import {
+  extractHttpUrls,
+  validateSafePublicUrl,
+  inspectPublicLink,
+  formatLinkInspectionContext,
+  formatLinkInspectionFallbackReply,
+} from '../src/lib/linkInspector.ts';
+import {
   analyzePhotoBuffer,
   analyzeVideoBuffer,
   transcribeIncomingAudioBuffer,
@@ -4400,6 +4414,162 @@ test('Poză Pollinations la Gemini 429, video compus MP4 pe Telegram, coduri exa
     if (prevTgOwner === undefined) delete process.env.TELEGRAM_OWNER_CHAT_ID;
     else process.env.TELEGRAM_OWNER_CHAT_ID = prevTgOwner;
   }
+});
+
+test('Alfabet Militar (/secret) round-trip, Telegram owner-only & Link Inspector cu protecție SSRF', async () => {
+  // 1. Alfabetul conține toate cele 26 de litere exact ca în planșă (inclusiv Juliett și X-ray)
+  assert.equal(MILITARY_ALPHABET.length, 26);
+  assert.equal(MILITARY_ALPHABET.find((e) => e.letter === 'J')?.word, 'Juliett');
+  assert.equal(MILITARY_ALPHABET.find((e) => e.letter === 'X')?.word, 'X-ray');
+  assert.equal(MILITARY_ALPHABET.find((e) => e.letter === 'Z')?.word, 'Zulu');
+
+  // 2. Codare / decodare (cu diacritice românești și separator de cuvinte "/")
+  const enc = encodeMilitarySecret('Șalut Alex 9');
+  assert.equal(enc, 'Sierra Alpha Lima Uniform Tango / Alpha Lima Echo X-ray / Nine');
+  assert.equal(decodeMilitarySecret(enc), 'SALUT ALEX 9');
+  assert.equal(decodeMilitarySecret('Juliet Xray Alfa'), 'JXA');
+
+  // 3. Parser /secret și formatare
+  assert.deepEqual(parseSecretCommand('/secret'), { mode: 'help', payload: '' });
+  assert.deepEqual(parseSecretCommand('/secret Bună'), { mode: 'encode', payload: 'Bună' });
+  assert.deepEqual(parseSecretCommand('@Alexandru /secret dec Alpha Bravo'), { mode: 'decode', payload: 'Alpha Bravo' });
+  assert.ok(formatSecretCommandReply('/secret Cod')?.includes('Charlie Oscar Delta'));
+  assert.ok(formatSecretCommandReply('/secret dec Charlie Oscar Delta')?.includes('COD'));
+
+  // 4. Telegram /secret este doar pentru proprietar (non-owner respins)
+  const origSendText = telegramManager.sendTextMessage.bind(telegramManager);
+  const prevTgOwner = process.env.TELEGRAM_OWNER_CHAT_ID;
+  const tgOut: Array<{ chatId: string; text: string }> = [];
+  try {
+    process.env.TELEGRAM_OWNER_CHAT_ID = '888000222';
+    telegramManager.sendTextMessage = async (chatId, text) => {
+      tgOut.push({ chatId, text });
+      return true;
+    };
+    telegramManager.configureForTest({
+      ownerChatId: '888000222',
+      enabled: true,
+      hooks: {
+        onChatReply: async () => ({ text: 'nu trebuie apelat', modelUsed: 'test', durationMs: 1 }),
+        onStopCommand: async () => 'ok',
+        onStartCommand: async () => 'ok',
+        onStatusCommand: async () => 'ok',
+        onTeamCommand: async () => 'ok',
+        onVerdictCommand: async () => 'ok',
+        onSummaryCommand: async () => 'ok',
+        onApproveCycle: async () => ({ ok: true, message: 'ok' }),
+        onRejectCycle: async () => ({ ok: true, message: 'ok' }),
+      },
+    });
+
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        chat: { id: 888000222, type: 'private' },
+        from: { id: 888000222, first_name: 'Alexandru' },
+        text: '/secret Salut',
+      },
+    });
+    assert.ok(tgOut.some((m) => m.chatId === '888000222' && m.text.includes('Sierra Alpha Lima Uniform Tango')));
+
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        chat: { id: 777111333, type: 'private' },
+        from: { id: 777111333, first_name: 'Strain' },
+        text: '/secret Salut',
+      },
+    });
+    assert.ok(
+      tgOut.some(
+        (m) =>
+          m.chatId === '777111333' &&
+          m.text.toLowerCase().includes('doar pentru contul proprietarului') &&
+          !m.text.includes('Sierra Alpha')
+      )
+    );
+  } finally {
+    telegramManager.sendTextMessage = origSendText;
+    telegramManager.configureForTest({ hooks: null, ownerChatId: null, enabled: true });
+    if (prevTgOwner === undefined) delete process.env.TELEGRAM_OWNER_CHAT_ID;
+    else process.env.TELEGRAM_OWNER_CHAT_ID = prevTgOwner;
+  }
+
+  // 5. Link Inspector: extracție URL curată + protecție SSRF
+  const extracted = extractHttpUrls('Uite articolul https://example.com/stire?a=1. Și https://example.org/info!');
+  assert.deepEqual(extracted, ['https://example.com/stire?a=1', 'https://example.org/info']);
+
+  const badUrls = [
+    'http://localhost:3000/secret',
+    'http://127.0.0.1/admin',
+    'http://169.254.169.254/latest/meta-data/',
+    'http://10.0.0.5/internal',
+    'file:///etc/passwd',
+  ];
+  for (const bad of badUrls) {
+    const check = await validateSafePublicUrl(bad);
+    assert.equal(check.ok, false, `Ar fi trebuit blocat: ${bad}`);
+  }
+
+  // DNS care rezolvă spre IP privat -> blocat
+  const dnsPrivateRes = await inspectPublicLink('https://rebind.example.com/', {
+    dnsLookupFn: async () => [{ address: '192.168.1.10', family: 4 }],
+  });
+  assert.equal(dnsPrivateRes.ok, false);
+  assert.equal(dnsPrivateRes.blocked, true);
+
+  // Redirect către 127.0.0.1 -> blocat
+  const redirectBlocked = await inspectPublicLink('https://public.example.com/go', {
+    dnsLookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+    fetchFn: (async () =>
+      new Response(null, { status: 302, headers: { Location: 'http://127.0.0.1/internal' } })) as any,
+  });
+  assert.equal(redirectBlocked.ok, false);
+  assert.equal(redirectBlocked.blocked, true);
+
+  // 6. Citire HTML reală (fără script/style, cu mascare secrete) + JSON + PDF
+  const htmlRes = await inspectPublicLink('https://public.example.com/articol', {
+    dnsLookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+    fetchFn: (async () =>
+      new Response(
+        `<!doctype html><html><head><title>Știre Test</title><meta property="og:site_name" content="Example News"><meta property="og:type" content="article"><meta name="description" content="Rezumat scurt despre tehnologie."><style>.x{color:red}</style><script>alert(1)</script></head><body><h1>Titlu Articol</h1><p>Conținut real din pagină.</p><p>Cheie expusă: sk-FAKE12345678901234567890123</p></body></html>`,
+        { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+      )) as any,
+  });
+  assert.equal(htmlRes.ok, true);
+  assert.equal(htmlRes.kindLabel, 'Articol Web');
+  assert.equal(htmlRes.title, 'Știre Test');
+  assert.equal(htmlRes.siteName, 'Example News');
+  assert.equal(htmlRes.description, 'Rezumat scurt despre tehnologie.');
+  assert.ok(htmlRes.excerpt.includes('Conținut real din pagină.'));
+  assert.ok(!htmlRes.excerpt.includes('alert(1)'));
+  assert.ok(!htmlRes.excerpt.includes('color:red'));
+  assert.ok(!htmlRes.excerpt.includes('sk-FAKE12345678901234567890123'));
+  assert.ok(htmlRes.excerpt.includes('[SECRET_ASCUNS]'));
+  assert.ok(formatLinkInspectionContext([htmlRes]).includes('Titlu: Știre Test'));
+  assert.ok(formatLinkInspectionFallbackReply([htmlRes]).includes('Articol Web — Știre Test'));
+
+  const jsonRes = await inspectPublicLink('https://api.example.com/data.json', {
+    dnsLookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+    fetchFn: (async () =>
+      new Response(JSON.stringify({ status: 'ok', items: [1, 2, 3] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })) as any,
+  });
+  assert.equal(jsonRes.ok, true);
+  assert.equal(jsonRes.kindLabel, 'Date / API JSON');
+  assert.ok(jsonRes.description.includes('status, items'));
+
+  const pdfRes = await inspectPublicLink('https://public.example.com/raport.pdf', {
+    dnsLookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+    fetchFn: (async () =>
+      new Response(Buffer.alloc(2048, 1), {
+        status: 200,
+        headers: { 'Content-Type': 'application/pdf', 'Content-Length': '2048' },
+      })) as any,
+  });
+  assert.equal(pdfRes.ok, true);
+  assert.equal(pdfRes.kindLabel, 'Document PDF');
+  assert.equal(pdfRes.excerpt, '');
 });
 
 

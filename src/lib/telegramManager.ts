@@ -1,5 +1,6 @@
 import { getSetting, setSetting } from '../db/settings.ts';
 import { MAX_AUDIO_BYTES, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES, MAX_VIDEO_SECONDS } from './mediaVisionEngine.ts';
+import { formatSecretCommandReply } from './militaryAlphabet.ts';
 
 export type TelegramConnectionState = 'unconfigured' | 'connected' | 'stopped' | 'error';
 
@@ -142,6 +143,7 @@ const TELEGRAM_COMMANDS_LIST = [
   { command: '/verdict', description: 'Ultimul verdict Remy și justificarea', ownerOnly: true },
   { command: '/rezumat', description: 'Rezumatul zilnic complet în română', ownerOnly: true },
   { command: '/memento', description: 'Creează un memento (ex: /memento mâine la 9 să sun...)', ownerOnly: true },
+  { command: '/secret', description: 'Codează/decodează în Alfabetul Militar (L\'Alphabet Militaire)', ownerOnly: true },
   { command: '/scrie', description: 'Rescrie un fișier de cod: /scrie cale\\n[cod]', ownerOnly: true },
   { command: '/rescrie', description: 'Rescrie un fișier de cod (sinonim)', ownerOnly: true },
   { command: '/rollback', description: 'Restaurează versiunea anterioară de cod', ownerOnly: true },
@@ -984,7 +986,7 @@ class TelegramManager {
     if (isCommand) {
       if (normalizedCmd === '/start') {
         const reply = isOwner
-          ? `${justLinkedOwner ? '✅ Cont asociat ca proprietar Alexandru!\n\n' : ''}Bună, Alexandru! Sunt Alexia pe Telegram.\nComenzi disponibile:\n• /bau <instrucțiune> — trimite direct instrucțiune către Bau\n• /aproba / /respinge — aprobă sau respinge propunerea curentă\n• /scrie cale/fisier.ts — propune modificare de cod cu confirmare\n• /bau_start / /bau_pauza — pornește sau pune pe pauză autonomia Bau\n• /status — sănătate reală WhatsApp / DB / AI / zrok\n• /echipa — scara ierarhică azi\n• /verdict — ultimul verdict Remy\n• /rezumat — rezumat zilnic\n• /stop / /porneste — control răspunsuri automate\nSau scrie-mi un prompt lung / cod cu \`// file: cale/fisier.ts\`.`
+          ? `${justLinkedOwner ? '✅ Cont asociat ca proprietar Alexandru!\n\n' : ''}Bună, Alexandru! Sunt Alexia pe Telegram.\nComenzi disponibile:\n• /secret <mesaj> — codează (sau /secret dec <cod> decodează) în alfabet militar\n• /bau <instrucțiune> — trimite direct instrucțiune către Bau\n• /aproba / /respinge — aprobă sau respinge propunerea curentă\n• /scrie cale/fisier.ts — propune modificare de cod cu confirmare\n• /bau_start / /bau_pauza — pornește sau pune pe pauză autonomia Bau\n• /status — sănătate reală WhatsApp / DB / AI / zrok\n• /echipa — scara ierarhică azi\n• /verdict — ultimul verdict Remy\n• /rezumat — rezumat zilnic\n• /stop / /porneste — control răspunsuri automate\nPoți trimite și linkuri http(s):// ca să citesc ce conțin, sau un prompt lung / cod cu \`// file: cale/fisier.ts\`.`
           : 'Acces rezervat proprietarului. Pentru asociere, generează un cod unic din panoul Telegram al aplicației și trimite /start COD.';
 
         await this.sendTextMessage(chatId, reply);
@@ -1018,6 +1020,7 @@ class TelegramManager {
         '/verdict',
         '/rezumat',
         '/memento',
+        '/secret',
         '/scrie',
         '/rescrie',
         '/rollback',
@@ -1144,6 +1147,9 @@ class TelegramManager {
             ? await this.hooks.onCreateReminder({ text, senderName, chatId })
             : null;
           reply = remReply || 'Folosește formatul: /memento mâine la 9 să sun la contabil (sau peste 30 minute ...)';
+        } else if (normalizedCmd === '/secret') {
+          reply = formatSecretCommandReply(text) || 'Folosește: /secret <mesaj> sau /secret dec <cod militar>.';
+          logIncomingText = `[Comandă /secret — ${text.length} caractere]`;
         } else if (normalizedCmd === '/scrie' || normalizedCmd === '/rescrie') {
           logAction = 'code_rewrite';
           const parsed = parseTelegramCodeRewrite(text);
@@ -1210,7 +1216,7 @@ class TelegramManager {
 
       // Unknown slash command
       const unknownMsg = isOwner
-        ? 'Comandă necunoscută. Folosește: /bau, /aproba, /respinge, /bau_start, /bau_pauza, /status, /echipa, /verdict, /rezumat, /memento, /scrie, /rollback, /stop sau /porneste.'
+        ? 'Comandă necunoscută. Folosește: /secret, /bau, /aproba, /respinge, /bau_start, /bau_pauza, /status, /echipa, /verdict, /rezumat, /memento, /scrie, /rollback, /stop sau /porneste.'
         : 'Îmi poți scrie direct fără comenzi cu /.';
       await this.sendTextMessage(chatId, unknownMsg);
       this.addLog({

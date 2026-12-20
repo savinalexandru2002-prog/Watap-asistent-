@@ -152,6 +152,13 @@ import {
   registerBauAndStatusRoutes,
   resumeBauLoopOnStartupIfEnabled,
 } from './src/lib/bauRouteHandlers.ts';
+import { formatSecretCommandReply } from './src/lib/militaryAlphabet.ts';
+import {
+  inspectPublicLink,
+  inspectUrlsInMessage,
+  formatLinkInspectionContext,
+  formatLinkInspectionFallbackReply,
+} from './src/lib/linkInspector.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -1531,6 +1538,33 @@ async function initWhatsAppSocket() {
           }
         }
 
+        // Instant /secret Military Alphabet command (zero AI quota burned, respects all day/night/@Alexandru/VIP gates above)
+        const secretReply = formatSecretCommandReply(body);
+        if (secretReply) {
+          const sentSec = await sock.sendMessage(remoteJid, { text: secretReply });
+          if (sentSec) {
+            recordAntiSpamSentReply(g._senderRateMap, spamKey, Date.now(), 600_000);
+          }
+          trackBotMessageId(sentSec?.key?.id, secretReply);
+          addDetailedWaLog({
+            timestamp: new Date().toISOString(),
+            senderPhone,
+            senderName,
+            isGroup,
+            incomingText: `[Comandă /secret — ${body.length} car.]`,
+            action: 'replied',
+            replyText: secretReply,
+            modelUsed: 'Alfabet Militar (/secret)',
+            durationMs: 0,
+            mediaType,
+          });
+          continue;
+        }
+
+        // Safe public link inspection (SSRF-guarded) when the message contains http(s):// URL(s)
+        const waLinkResults = await inspectUrlsInMessage(body).catch(() => []);
+        const waLinkContext = formatLinkInspectionContext(waLinkResults);
+
         // Update isolated per-contact memory (user turn)
         const contactMemKey = senderPhone || remoteJid;
         await recordContactMemoryTurn(contactMemKey, senderName, 'user', body);
@@ -1557,6 +1591,7 @@ async function initWhatsAppSocket() {
           const customSys = [
             aiSettings.systemInstruction || 'Ești Alexandru pe WhatsApp. Răspunde cald, natural, concis (1-2 propoziții) și politicos în limba română, exact cum vorbește Alexandru cu apropiații săi.',
             memoryContext,
+            waLinkContext,
             wantsTranslation ? 'Dacă utilizatorul a cerut explicit o traducere, identifică limba și oferă traducerea solicitată în mod natural.' : '',
           ].filter(Boolean).join('\n');
 
@@ -1757,6 +1792,10 @@ async function initWhatsAppSocket() {
                   unavailableText = genImg.error || `Poză negenerată: AI text ${aiErrCode}.`;
                   sentErrNotice = await sock.sendMessage(remoteJid, { text: unavailableText });
                 }
+              } else if (waLinkResults.length > 0) {
+                const linkSummary = formatLinkInspectionFallbackReply(waLinkResults);
+                unavailableText = `${linkSummary}\n(Răspunsul AI text este indisponibil momentan: ${aiErrCode}.)`.slice(0, 1500);
+                sentErrNotice = await sock.sendMessage(remoteJid, { text: unavailableText });
               } else {
                 sentErrNotice = await sock.sendMessage(remoteJid, { text: unavailableText });
               }
@@ -7520,6 +7559,20 @@ Text de tradus:
     });
   });
 
+  app.post('/api/links/inspect', requireAdmin, async (req, res) => {
+    const rawUrl = String(req.body?.url || '').trim();
+    if (!rawUrl) {
+      return res.status(400).json({ success: false, error: 'Lipsește câmpul url.' });
+    }
+    try {
+      const result = await inspectPublicLink(rawUrl);
+      const status = result.blocked ? 403 : result.ok ? 200 : 502;
+      res.status(status).json({ success: result.ok, result });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Eroare la inspectarea linkului.' });
+    }
+  });
+
   // ==================== 9. VITE SPA MIDDLEWARE ====================
   const vite = await createViteServer({
     server: { middlewareMode: true },
@@ -7552,10 +7605,14 @@ Text de tradus:
           const aiSettings = await getAiSettings().catch(() => DEFAULT_AI_SETTINGS);
           const tgContext = formatTelegramMemoryContext(telegramOwnerMemory);
           await recordTelegramMemoryTurn(chatId, 'user', text);
+
+          const tgLinkResults = await inspectUrlsInMessage(text).catch(() => []);
+          const tgLinkContext = formatLinkInspectionContext(tgLinkResults);
+
           const sys = `${
             aiSettings.systemInstruction ||
             'Ești Alexia (asistentul lui Alexandru). Răspunde în limba română, scurt, cald și practic.'
-          }\n(Aceasta este conversația separată pe Telegram cu proprietarul.${tgContext})`;
+          }\n(Aceasta este conversația separată pe Telegram cu proprietarul.${tgContext})${tgLinkContext}`;
 
           const wantsVoice = detectVoiceReplyIntent(text);
           const wantsImageGen = !wantsVoice && detectImageRequestIntent(text);
@@ -7577,6 +7634,16 @@ Text de tradus:
           } catch (aiErr: any) {
             textAiError = extractErrorCodeFromMessage(aiErr?.message || String(aiErr)) || 'AI indisponibil';
             if (!wantsImageGen && !wantsVideo) {
+              if (tgLinkResults.length > 0) {
+                const linkSummary = formatLinkInspectionFallbackReply(tgLinkResults);
+                const fallbackText = `${linkSummary}\n(AI text indisponibil momentan: ${textAiError})`;
+                await recordTelegramMemoryTurn(chatId, 'assistant', fallbackText);
+                return {
+                  text: fallbackText,
+                  modelUsed: 'Link Inspector (fără AI text)',
+                  durationMs: Date.now() - t0,
+                };
+              }
               return {
                 text: `Motorul AI este indisponibil momentan (${textAiError}). Te rog încearcă mai târziu.`,
                 modelUsed: 'Eroare AI',
