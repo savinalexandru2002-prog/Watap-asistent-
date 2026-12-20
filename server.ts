@@ -152,7 +152,12 @@ import {
   registerBauAndStatusRoutes,
   resumeBauLoopOnStartupIfEnabled,
 } from './src/lib/bauRouteHandlers.ts';
-import { formatSecretCommandReply, parseSecretCommand } from './src/lib/militaryAlphabet.ts';
+import {
+  buildSafeIncomingLogText,
+  formatSecretCommandReply,
+  formatSecretLogLabel,
+  isSecretCommand,
+} from './src/lib/militaryAlphabet.ts';
 import {
   inspectPublicLink,
   inspectUrlsInMessage,
@@ -1194,6 +1199,7 @@ async function initWhatsAppSocket() {
         });
 
         if (!preDecision.allow) {
+          const safeGateIncoming = buildSafeIncomingLogText(body, mediaType);
           if (preDecision.action === 'quiet_hours_ignored') {
             addWaLog(`🌙 ${preDecision.reason}`);
             addDetailedWaLog({
@@ -1201,7 +1207,7 @@ async function initWhatsAppSocket() {
               senderPhone,
               senderName,
               isGroup,
-              incomingText: body || `[${mediaType}]`,
+              incomingText: safeGateIncoming,
               action: 'quiet_hours_ignored',
               reason: preDecision.reason,
               mediaType,
@@ -1213,7 +1219,7 @@ async function initWhatsAppSocket() {
               senderPhone,
               senderName,
               isGroup,
-              incomingText: body || `[${mediaType}]`,
+              incomingText: safeGateIncoming,
               action: 'ignored',
               reason: preDecision.reason,
               mediaType,
@@ -1279,7 +1285,8 @@ async function initWhatsAppSocket() {
               if (transRes.ok && transRes.transcript) {
                 body = transRes.transcript;
                 audioTranscribed = true;
-                addWaLog(`🎙️ Transcriere audio reușită (${transRes.modelUsed || 'Audio AI'}): "${body.slice(0, 60)}"`);
+                const safeTransPreview = isSecretCommand(body) ? formatSecretLogLabel(body) : `"${body.slice(0, 60)}"`;
+                addWaLog(`🎙️ Transcriere audio reușită (${transRes.modelUsed || 'Audio AI'}): ${safeTransPreview}`);
               } else {
                 honestAudioErr = transRes.honestMessage;
                 addWaLog(`⚠️ Transcriere audio eșuată: ${sanitizeProviderError(transRes.error || honestAudioErr)}.`);
@@ -1322,13 +1329,58 @@ async function initWhatsAppSocket() {
                 senderPhone,
                 senderName,
                 isGroup: false,
-                incomingText: body,
+                incomingText: buildSafeIncomingLogText(body, 'audio'),
                 action: 'ignored',
                 reason: 'Mesaj vocal privat non-VIP transcris pentru verificare @Alexandru — lipsă mențiune, ignorat.',
                 mediaType: 'audio',
               });
               continue;
             }
+          }
+        }
+
+        // Instant /secret check (covers text, media captions BEFORE image/video AI download, and transcribed audio!)
+        // Runs BEFORE raw text log, DB save, memory, and any AI vision/video/chat call while honoring all gates above.
+        if (body && isSecretCommand(body)) {
+          const nowSecMs = Date.now();
+          const secSpamKey = senderPhone || remoteJid;
+          const secretLogLabel = formatSecretLogLabel(body);
+          const gSec: any = global;
+          if (!gSec._senderRateMap) gSec._senderRateMap = new Map<string, number[]>();
+          if (isAntiSpamRateLimited(gSec._senderRateMap, secSpamKey, nowSecMs, 10, 600_000)) {
+            addWaLog(`🚫 Anti-spam activ: numărul ${senderPhone} a depășit 10 răspunsuri trimise în 10 minute.`);
+            addDetailedWaLog({
+              timestamp: new Date().toISOString(),
+              senderPhone,
+              senderName,
+              isGroup,
+              incomingText: secretLogLabel,
+              action: 'antispam_blocked',
+              reason: 'Depășită limita de 10 răspunsuri trimise în 10 minute.',
+              mediaType,
+            });
+            continue;
+          }
+          const secretReply = formatSecretCommandReply(body);
+          if (secretReply) {
+            const sentSec = await sock.sendMessage(remoteJid, { text: secretReply });
+            if (sentSec) {
+              recordAntiSpamSentReply(gSec._senderRateMap, secSpamKey, Date.now(), 600_000);
+            }
+            trackBotMessageId(sentSec?.key?.id);
+            addWaLog(`🔤 ${secretLogLabel} (${m.key.fromMe ? 'self-test' : 'extern'}) de la ${senderName} — fără salvare conținut.`);
+            addDetailedWaLog({
+              timestamp: new Date().toISOString(),
+              senderPhone,
+              senderName,
+              isGroup,
+              incomingText: secretLogLabel,
+              action: 'replied',
+              modelUsed: 'Alfabet Militar (/secret)',
+              durationMs: 0,
+              mediaType,
+            });
+            continue;
           }
         }
 
@@ -1446,7 +1498,7 @@ async function initWhatsAppSocket() {
                   senderPhone,
                   senderName,
                   isGroup,
-                  incomingText: body || '[video]',
+                  incomingText: buildSafeIncomingLogText(body, 'video'),
                   action: 'replied',
                   replyText: videoRes.honestMessage,
                   modelUsed: videoRes.limitExceeded ? 'Limită Video' : 'Video AI indisponibil',
@@ -1467,8 +1519,6 @@ async function initWhatsAppSocket() {
         // 5. Anti-spam check: verifică doar limita pe răspunsurile trimise efectiv (nu contorizează mesajele care doar au trecut filtrul)
         const nowMs = Date.now();
         const spamKey = senderPhone || remoteJid;
-        const isSecretCmd = Boolean(parseSecretCommand(body));
-        const secretLogLabel = `[Comandă /secret — ${body.length} caractere]`;
         const g: any = global;
         if (!g._senderRateMap) g._senderRateMap = new Map<string, number[]>();
         if (isAntiSpamRateLimited(g._senderRateMap, spamKey, nowMs, 10, 600_000)) {
@@ -1478,37 +1528,12 @@ async function initWhatsAppSocket() {
             senderPhone,
             senderName,
             isGroup,
-            incomingText: isSecretCmd ? secretLogLabel : body,
+            incomingText: buildSafeIncomingLogText(body, mediaType),
             action: 'antispam_blocked',
             reason: 'Depășită limita de 10 răspunsuri trimise în 10 minute.',
             mediaType,
           });
           continue;
-        }
-
-        // Instant /secret Military Alphabet command — runs BEFORE raw text log & DB save (still respects all day/night/@Alexandru/VIP gates above)
-        if (isSecretCmd) {
-          const secretReply = formatSecretCommandReply(body);
-          if (secretReply) {
-            const sentSec = await sock.sendMessage(remoteJid, { text: secretReply });
-            if (sentSec) {
-              recordAntiSpamSentReply(g._senderRateMap, spamKey, Date.now(), 600_000);
-            }
-            trackBotMessageId(sentSec?.key?.id);
-            addWaLog(`🔤 ${secretLogLabel} (${m.key.fromMe ? 'self-test' : 'extern'}) de la ${senderName} — fără salvare conținut.`);
-            addDetailedWaLog({
-              timestamp: new Date().toISOString(),
-              senderPhone,
-              senderName,
-              isGroup,
-              incomingText: secretLogLabel,
-              action: 'replied',
-              modelUsed: 'Alfabet Militar (/secret)',
-              durationMs: 0,
-              mediaType,
-            });
-            continue;
-          }
         }
 
         addWaLog(`📩 Mesaj recepționat (${m.key.fromMe ? 'self-test' : 'extern'}) de la ${senderName}: "${body.slice(0, 60)}"`);
@@ -7721,6 +7746,15 @@ Text de tradus:
         },
         onVisionReply: async ({ imageBuffer, mimeType, caption, senderName, chatId }) => {
           const t0 = Date.now();
+          if (caption && isSecretCommand(caption)) {
+            return {
+              text: formatSecretCommandReply(caption) || 'Folosește: /secret <mesaj> sau /secret dec <cod militar>.',
+              modelUsed: 'Alfabet Militar (/secret)',
+              durationMs: Date.now() - t0,
+              omitReplyFromLog: true,
+              safeIncomingText: `[Poză Telegram] ${formatSecretLogLabel(caption)}`,
+            };
+          }
           const aiSettings = await getAiSettings().catch(() => DEFAULT_AI_SETTINGS);
           const visionRes = await analyzePhotoBuffer({
             buffer: imageBuffer,
@@ -7789,6 +7823,15 @@ Text de tradus:
             };
           }
           const spoken = transRes.transcript;
+          if (isSecretCommand(spoken)) {
+            return {
+              text: formatSecretCommandReply(spoken) || 'Folosește: /secret <mesaj> sau /secret dec <cod militar>.',
+              modelUsed: 'Alfabet Militar (/secret)',
+              durationMs: Date.now() - t0,
+              omitReplyFromLog: true,
+              safeIncomingText: `[Audio Telegram] ${formatSecretLogLabel(spoken)}`,
+            };
+          }
           const userTurn = caption ? `[Vocal: "${spoken}"] ${caption}` : `[Vocal: "${spoken}"]`;
           await recordTelegramMemoryTurn(chatId, 'user', userTurn);
           const tgContext = formatTelegramMemoryContext(telegramOwnerMemory);
@@ -7823,6 +7866,15 @@ Text de tradus:
         },
         onVideoReply: async ({ videoBuffer, mimeType, durationSeconds, fileSize, caption, senderName, chatId }) => {
           const t0 = Date.now();
+          if (caption && isSecretCommand(caption)) {
+            return {
+              text: formatSecretCommandReply(caption) || 'Folosește: /secret <mesaj> sau /secret dec <cod militar>.',
+              modelUsed: 'Alfabet Militar (/secret)',
+              durationMs: Date.now() - t0,
+              omitReplyFromLog: true,
+              safeIncomingText: `[Video Telegram] ${formatSecretLogLabel(caption)}`,
+            };
+          }
           const aiSettings = await getAiSettings().catch(() => DEFAULT_AI_SETTINGS);
           const vidRes = await analyzeVideoBuffer({
             buffer: videoBuffer,

@@ -2,6 +2,8 @@ import dns from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import type { Readable } from 'node:stream';
+import zlib from 'node:zlib';
 
 export interface LinkInspectionResult {
   url: string;
@@ -371,7 +373,7 @@ async function readResponseUpToLimit(res: Response, maxBytes: number): Promise<{
   return { buffer: Buffer.concat(chunks), truncated };
 }
 
-interface PinnedFetchResult {
+export interface PinnedFetchResult {
   status: number;
   ok: boolean;
   headers: Headers;
@@ -379,7 +381,109 @@ interface PinnedFetchResult {
   truncated: boolean;
 }
 
-function pinnedHttpRequest(
+export function readDecodedStreamWithLimit(
+  source: Readable,
+  contentEncoding: string,
+  maxBytes: number,
+  onAbort?: () => void
+): Promise<{ buffer: Buffer; truncated: boolean }> {
+  return new Promise((resolve, reject) => {
+    const encodings = String(contentEncoding || '')
+      .split(',')
+      .map((e) => e.trim().toLowerCase())
+      .filter((e) => e && e !== 'identity');
+
+    const MAX_COMPRESSED_BYTES = Math.max(maxBytes * 4, 2 * 1024 * 1024);
+    const ZLIB_CHUNK_SIZE = Math.min(16 * 1024, Math.max(1024, maxBytes));
+
+    const streams: Array<Readable | NodeJS.ReadWriteStream> = [source];
+    let current: Readable = source;
+    let compressedTotal = 0;
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let truncated = false;
+    let settled = false;
+
+    const cleanup = () => {
+      for (const s of streams) {
+        try {
+          if ('destroy' in s && typeof s.destroy === 'function') s.destroy();
+        } catch {}
+      }
+      try {
+        onAbort?.();
+      } catch {}
+    };
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve({ buffer: Buffer.concat(chunks), truncated });
+    };
+
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    source.on('data', (rawChunk: Buffer | Uint8Array) => {
+      if (settled) return;
+      const len = Buffer.isBuffer(rawChunk) ? rawChunk.length : rawChunk.byteLength;
+      compressedTotal += len;
+      if (compressedTotal > MAX_COMPRESSED_BYTES) {
+        truncated = true;
+        cleanup();
+        finish();
+      }
+    });
+
+    // Apply stacked content-encodings in reverse order (RFC 9110)
+    for (let i = encodings.length - 1; i >= 0; i--) {
+      const enc = encodings[i];
+      let decoder: NodeJS.ReadWriteStream & Readable;
+      if (enc === 'gzip' || enc === 'x-gzip') {
+        decoder = zlib.createGunzip({ chunkSize: ZLIB_CHUNK_SIZE }) as unknown as NodeJS.ReadWriteStream & Readable;
+      } else if (enc === 'deflate') {
+        decoder = zlib.createInflate({ chunkSize: ZLIB_CHUNK_SIZE }) as unknown as NodeJS.ReadWriteStream & Readable;
+      } else if (enc === 'br') {
+        decoder = zlib.createBrotliDecompress({ chunkSize: ZLIB_CHUNK_SIZE }) as unknown as NodeJS.ReadWriteStream & Readable;
+      } else {
+        fail(new Error(`Codare nesuportată: ${enc}`));
+        return;
+      }
+      decoder.on('error', (err) => fail(err));
+      current.on('error', (err) => fail(err));
+      current.pipe(decoder);
+      streams.push(decoder);
+      current = decoder;
+    }
+
+    current.on('data', (chunk: Buffer | Uint8Array) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (total + buf.length > maxBytes) {
+        const remaining = maxBytes - total;
+        if (remaining > 0) {
+          chunks.push(buf.subarray(0, remaining));
+          total += remaining;
+        }
+        truncated = true;
+        cleanup();
+        finish();
+        return;
+      }
+      chunks.push(buf);
+      total += buf.length;
+    });
+
+    current.on('end', finish);
+    current.on('error', fail);
+  });
+}
+
+export function pinnedHttpRequest(
   targetUrl: URL,
   pinned: { address: string; family: number },
   headers: Record<string, string>,
@@ -394,6 +498,7 @@ function pinnedHttpRequest(
     const pinnedFamily = net.isIP(pinned.address) || (pinned.family === 6 ? 6 : 4);
     const defaultPort = isHttps ? 443 : 80;
     const port = targetUrl.port ? Number(targetUrl.port) : defaultPort;
+    let settled = false;
 
     const req = transport.request(
       {
@@ -428,51 +533,33 @@ function pinnedHttpRequest(
         const status = res.statusCode || 0;
         if (status >= 300 && status < 400) {
           res.resume();
-          resolve({ status, ok: false, headers: resHeaders, buffer: Buffer.alloc(0), truncated: false });
+          if (!settled) {
+            settled = true;
+            resolve({ status, ok: false, headers: resHeaders, buffer: Buffer.alloc(0), truncated: false });
+          }
           return;
         }
 
-        const chunks: Buffer[] = [];
-        let total = 0;
-        let truncated = false;
-        let settled = false;
-
-        const finish = () => {
-          if (settled) return;
-          settled = true;
-          resolve({
-            status,
-            ok: status >= 200 && status < 300,
-            headers: resHeaders,
-            buffer: Buffer.concat(chunks),
-            truncated,
-          });
-        };
-
-        res.on('data', (chunk: Buffer | Uint8Array) => {
-          if (settled) return;
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          if (total + buf.length > maxBytes) {
-            const remaining = maxBytes - total;
-            if (remaining > 0) {
-              chunks.push(buf.subarray(0, remaining));
-              total += remaining;
+        const contentEncoding = resHeaders.get('content-encoding') || '';
+        readDecodedStreamWithLimit(res, contentEncoding, maxBytes, () => req.destroy())
+          .then(({ buffer, truncated }) => {
+            if (!settled) {
+              settled = true;
+              resolve({
+                status,
+                ok: status >= 200 && status < 300,
+                headers: resHeaders,
+                buffer,
+                truncated,
+              });
             }
-            truncated = true;
-            req.destroy();
-            finish();
-            return;
-          }
-          chunks.push(buf);
-          total += buf.length;
-        });
-
-        res.on('end', finish);
-        res.on('error', (err) => {
-          if (settled) return;
-          settled = true;
-          reject(err);
-        });
+          })
+          .catch((err) => {
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          });
       }
     );
 
@@ -484,7 +571,10 @@ function pinnedHttpRequest(
     req.on('close', () => clearTimeout(timer));
     req.on('error', (err) => {
       clearTimeout(timer);
-      reject(err);
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
     });
     req.end();
   });
@@ -502,6 +592,7 @@ export async function inspectPublicLink(
   const requestHeaders: Record<string, string> = {
     'User-Agent': 'AlexiaLinkInspector/1.0 (+https://alexia.local)',
     Accept: 'text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5',
+    'Accept-Encoding': 'gzip, deflate, br',
   };
 
   let currentUrl = String(rawUrl || '').trim();

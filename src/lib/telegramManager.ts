@@ -1,6 +1,11 @@
 import { getSetting, setSetting } from '../db/settings.ts';
 import { MAX_AUDIO_BYTES, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES, MAX_VIDEO_SECONDS } from './mediaVisionEngine.ts';
-import { formatSecretCommandReply } from './militaryAlphabet.ts';
+import {
+  formatSecretCommandReply,
+  formatSecretLogLabel,
+  isSecretCommand,
+  redactSecretForLog,
+} from './militaryAlphabet.ts';
 
 export type TelegramConnectionState = 'unconfigured' | 'connected' | 'stopped' | 'error';
 
@@ -48,6 +53,8 @@ export interface TelegramMediaReplyResult {
   voiceNote?: { buffer: Buffer; mimetype: string } | null;
   photo?: { buffer: Buffer; mimetype: string; caption?: string } | null;
   video?: { buffer: Buffer; mimetype: string; caption?: string } | null;
+  omitReplyFromLog?: boolean;
+  safeIncomingText?: string;
 }
 
 export interface TelegramHooks {
@@ -813,6 +820,7 @@ class TelegramManager {
 
     // SECURITY: Forwarded messages NEVER trigger Bau, commands, code writes, or approvals!
     if (isTelegramForwardedMessage(msg)) {
+      const isSecretFwd = Boolean(text && isSecretCommand(text));
       const hasCode = Boolean(text && parseTelegramCodeRewrite(text));
       const deniedMsg = '⚠️ Mesaj redirecționat ignorat — Bau nu execută comenzi, instrucțiuni sau cod din mesaje forward.';
       if (isOwner) {
@@ -826,10 +834,14 @@ class TelegramManager {
         isOwner,
         direction: 'in',
         action: 'command_denied',
-        incomingText: hasCode
+        incomingText: isSecretFwd
+          ? formatSecretLogLabel(text)
+          : hasCode
           ? '[Mesaj redirecționat cu cod — conținut omis din log]'
           : text
           ? `[Mesaj redirecționat (${text.length} caractere) — ignorat]`
+          : caption && isSecretCommand(caption)
+          ? formatSecretLogLabel(caption)
           : '[Media redirecționată — ignorată]',
         replyText: isOwner ? deniedMsg : undefined,
         reason: 'Mesaj redirecționat ignorat — Bau nu declanșează execuții din forward.',
@@ -839,6 +851,10 @@ class TelegramManager {
 
     // Handle incoming Telegram media (photo, audio/voice, video) — OWNER ONLY before downloading any file
     if (!text && (hasPhoto || hasAudio || hasVideo)) {
+      const mediaKindLabel = hasVideo ? 'Video' : hasAudio ? 'Audio' : 'Poză';
+      const captionIsSecret = Boolean(caption && isSecretCommand(caption));
+      const safeCaption = caption ? redactSecretForLog(caption) : '';
+
       if (!isOwner) {
         const deniedMsg = 'Acces rezervat proprietarului.';
         await this.sendTextMessage(chatId, deniedMsg);
@@ -850,9 +866,29 @@ class TelegramManager {
           isOwner: false,
           direction: 'in',
           action: 'command_denied',
-          incomingText: `[media ${hasVideo ? 'video' : hasAudio ? 'audio' : 'poză'}]`,
+          incomingText: captionIsSecret
+            ? `[${mediaKindLabel} Telegram] ${safeCaption}`
+            : `[media ${hasVideo ? 'video' : hasAudio ? 'audio' : 'poză'}]`,
           replyText: deniedMsg,
           reason: 'Media ignorată fără descărcare/AI: expeditorul nu este proprietarul.',
+        });
+        return;
+      }
+
+      // If owner sent /secret inside a media caption, handle it immediately WITHOUT downloading media, calling AI, or logging content/reply
+      if (captionIsSecret) {
+        const secretReply = formatSecretCommandReply(caption) || 'Folosește: /secret <mesaj> sau /secret dec <cod militar>.';
+        await this.sendTextMessage(chatId, secretReply);
+        this.addLog({
+          timestamp: new Date().toISOString(),
+          chatId: maskChatId(chatId) || 'owner',
+          senderName,
+          username,
+          isOwner: true,
+          direction: 'in',
+          action: 'command',
+          incomingText: `[${mediaKindLabel} Telegram] ${safeCaption}`,
+          durationMs: 0,
         });
         return;
       }
@@ -884,9 +920,9 @@ class TelegramManager {
           username,
           isOwner: true,
           direction: 'in',
-          action: 'chat_reply',
-          incomingText: caption ? `[Poză Telegram] ${caption}` : '[Poză Telegram]',
-          replyText: aiRes.text,
+          action: aiRes.omitReplyFromLog ? 'command' : 'chat_reply',
+          incomingText: aiRes.safeIncomingText || (safeCaption ? `[Poză Telegram] ${safeCaption}` : '[Poză Telegram]'),
+          replyText: aiRes.omitReplyFromLog ? undefined : aiRes.text,
           modelUsed: aiRes.modelUsed,
           durationMs: aiRes.durationMs || Date.now() - t0,
         });
@@ -925,9 +961,9 @@ class TelegramManager {
           username,
           isOwner: true,
           direction: 'in',
-          action: 'chat_reply',
-          incomingText: caption ? `[Audio Telegram] ${caption}` : '[Mesaj vocal Telegram]',
-          replyText: aiRes.text,
+          action: aiRes.omitReplyFromLog ? 'command' : 'chat_reply',
+          incomingText: aiRes.safeIncomingText || (safeCaption ? `[Audio Telegram] ${safeCaption}` : '[Mesaj vocal Telegram]'),
+          replyText: aiRes.omitReplyFromLog ? undefined : aiRes.text,
           modelUsed: aiRes.modelUsed,
           durationMs: aiRes.durationMs || Date.now() - t0,
         });
@@ -972,9 +1008,9 @@ class TelegramManager {
           username,
           isOwner: true,
           direction: 'in',
-          action: 'chat_reply',
-          incomingText: caption ? `[Video Telegram] ${caption}` : '[Video Telegram]',
-          replyText: aiRes.text,
+          action: aiRes.omitReplyFromLog ? 'command' : 'chat_reply',
+          incomingText: aiRes.safeIncomingText || (safeCaption ? `[Video Telegram] ${safeCaption}` : '[Video Telegram]'),
+          replyText: aiRes.omitReplyFromLog ? undefined : aiRes.text,
           modelUsed: aiRes.modelUsed,
           durationMs: aiRes.durationMs || Date.now() - t0,
         });
@@ -1032,8 +1068,8 @@ class TelegramManager {
           await this.sendTextMessage(chatId, deniedMsg);
           const hasCode = Boolean(parseTelegramCodeRewrite(text));
           const deniedIncoming =
-            normalizedCmd === '/secret'
-              ? `[Comandă /secret — ${text.length} caractere]`
+            normalizedCmd === '/secret' || isSecretCommand(text)
+              ? formatSecretLogLabel(text)
               : hasCode
                 ? `[Comandă cod respinsă — conținut omis]`
                 : text;
@@ -1156,7 +1192,7 @@ class TelegramManager {
           reply = remReply || 'Folosește formatul: /memento mâine la 9 să sun la contabil (sau peste 30 minute ...)';
         } else if (normalizedCmd === '/secret') {
           reply = formatSecretCommandReply(text) || 'Folosește: /secret <mesaj> sau /secret dec <cod militar>.';
-          logIncomingText = `[Comandă /secret — ${text.length} caractere]`;
+          logIncomingText = formatSecretLogLabel(text);
           omitReplyFromLog = true;
         } else if (normalizedCmd === '/scrie' || normalizedCmd === '/rescrie') {
           logAction = 'code_rewrite';
@@ -1235,7 +1271,7 @@ class TelegramManager {
         isOwner,
         direction: 'in',
         action: isOwner ? 'command' : 'command_denied',
-        incomingText: text,
+        incomingText: redactSecretForLog(text),
         replyText: unknownMsg,
       });
       return;
@@ -1252,9 +1288,26 @@ class TelegramManager {
         isOwner: false,
         direction: 'in',
         action: 'command_denied',
-        incomingText: text,
+        incomingText: redactSecretForLog(text),
         replyText: deniedMsg,
         reason: 'Mesaj ignorat fără apel AI: expeditorul nu este proprietarul.',
+      });
+      return;
+    }
+
+    if (isSecretCommand(text)) {
+      const secretReply = formatSecretCommandReply(text) || 'Folosește: /secret <mesaj> sau /secret dec <cod militar>.';
+      await this.sendTextMessage(chatId, secretReply);
+      this.addLog({
+        timestamp: new Date().toISOString(),
+        chatId: maskChatId(chatId) || 'owner',
+        senderName,
+        username,
+        isOwner: true,
+        direction: 'in',
+        action: 'command',
+        incomingText: formatSecretLogLabel(text),
+        durationMs: 0,
       });
       return;
     }

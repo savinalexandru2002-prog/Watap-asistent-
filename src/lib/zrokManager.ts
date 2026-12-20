@@ -87,6 +87,24 @@ let syncInFlight: Promise<void> | null = null;
 let startInFlight: Promise<ZrokStatusSnapshot> | null = null;
 let zrokBackoffAttempts = 0;
 let zrokRetryAfterMs = 0;
+const ZROK_AUTH_PAUSE_MS = 6 * 60 * 60 * 1000;
+
+export function isZrokUnauthorizedError(raw: string): boolean {
+  const s = String(raw || '');
+  return /401\s*(?:unauthorized|neautorizat)|unauthorized|neautorizat|check the account token|retrying will not change the answer|invalid.*token/i.test(s);
+}
+
+function buildZrokAuthPausedMessage(): string {
+  return 'Tokenul Zrok a fost respins de controller (HTTP 401 neautorizat). Reînnoiește tokenul în panoul Zrok sau în Secrets; auto-start a fost pus pe pauză.';
+}
+
+export function markZrokAuthPause(): string {
+  const msg = buildZrokAuthPausedMessage();
+  zrokBackoffAttempts = 3;
+  zrokRetryAfterMs = Date.now() + ZROK_AUTH_PAUSE_MS;
+  zrokLastError = msg;
+  return msg;
+}
 
 function getZrokBasicAuthHeader(basicAuth?: string): Record<string, string> {
   const val = (basicAuth || '').trim();
@@ -785,7 +803,13 @@ export async function enableZrok(token: string, description: string = ZROK_ENV_D
     await cleanupStaleZrokResources(freshEnv?.envZId);
     pushZrokLog('Zrok activat cu succes! Conexiunile vechi au fost curățate.');
   } catch (err: any) {
-    const msg = sanitizeTunnelError(err?.message || 'Activarea Zrok a eșuat.');
+    const rawMsg = String(err?.message || 'Activarea Zrok a eșuat.');
+    if (isZrokUnauthorizedError(rawMsg)) {
+      const pausedMsg = markZrokAuthPause();
+      pushZrokLog(pausedMsg);
+      throw new Error(pausedMsg);
+    }
+    const msg = sanitizeTunnelError(rawMsg);
     zrokLastError = msg;
     pushZrokLog(`EROARE activare: ${msg}`);
     throw new Error(msg);
@@ -996,6 +1020,7 @@ async function startZrokTunnelInternal(
       let settled = false;
       let staleShareToken: string | null = null;
       let busyDetected = false;
+      let unauthorizedDetected = false;
       let attemptLogs: string[] = [];
       let overviewCheckTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1056,7 +1081,9 @@ async function startZrokTunnelInternal(
           attemptLogs.push(cleanLine);
           pushZrokLog(cleanLine);
 
-          if (/busy|429|503|retry shortly|limit/i.test(cleanLine)) {
+          if (isZrokUnauthorizedError(cleanLine)) {
+            unauthorizedDetected = true;
+          } else if (/busy|429|503|retry shortly|limit/i.test(cleanLine)) {
             busyDetected = true;
           }
 
@@ -1122,6 +1149,32 @@ async function startZrokTunnelInternal(
         }
         pushZrokLog(`Tunel Zrok oprit (cod=${code ?? 'null'}, signal=${signal ?? 'none'}).`);
 
+        // Permanent auth failure (HTTP 401): do NOT retry blindly — pause watchdog auto-start or fail over to Cloudflare
+        if (wasStarting && (unauthorizedDetected || attemptLogs.some((l) => isZrokUnauthorizedError(l)))) {
+          settled = true;
+          clearTimers();
+          const pausedMsg = markZrokAuthPause();
+          pushZrokLog(pausedMsg);
+          if (isCloudflareFallbackConfigured()) {
+            pushZrokLog('Token Zrok neautorizat (401) — se comută pe tunelul Cloudflare configurat...');
+            try {
+              const cfSnapshot = await startCloudflareFallbackTunnel(
+                port,
+                'Token Zrok neautorizat (401). Comutat pe tunelul de rezervă Cloudflare configurat.'
+              );
+              resolve(cfSnapshot);
+              return;
+            } catch (cfErr: any) {
+              const fallbackErr = sanitizeTunnelError(`${pausedMsg} Failover Cloudflare eșuat: ${cfErr?.message || cfErr}`);
+              zrokLastError = fallbackErr;
+              reject(new Error(fallbackErr));
+              return;
+            }
+          }
+          reject(new Error(pausedMsg));
+          return;
+        }
+
         // If Zrok Cloud controller returned HTTP 429 / busy without stale-share collision
         if (wasStarting && busyDetected && !staleShareToken) {
           settled = true;
@@ -1149,7 +1202,7 @@ async function startZrokTunnelInternal(
           return;
         }
 
-        if (wasStarting && allowRetry && (staleShareToken || (cleanCustomName && code !== 0 && !busyDetected))) {
+        if (wasStarting && allowRetry && !unauthorizedDetected && (staleShareToken || (cleanCustomName && code !== 0 && !busyDetected))) {
           settled = true;
           clearTimers();
           try {
@@ -1230,7 +1283,13 @@ export async function autoStartZrokIfConfigured(port: number = 3000): Promise<vo
     try {
       await syncLocalEnvWithSettings();
     } catch (err: any) {
-      console.warn('[ZROK] Startup token sync warning:', err?.message || err);
+      const msg = String(err?.message || err);
+      if (isZrokUnauthorizedError(msg)) {
+        markZrokAuthPause();
+        console.info('[ZROK] Startup token sync paused: controller returned 401 unauthorized (update ZROK_TOKEN in Zrok panel/Secrets).');
+        return;
+      }
+      console.warn('[ZROK] Startup token sync warning:', msg);
     }
   }
 
@@ -1247,7 +1306,13 @@ export async function autoStartZrokIfConfigured(port: number = 3000): Promise<vo
         console.log(`[ZROK] Entire site is LIVE on Zrok: ${status.publicUrl}`);
       }
     } catch (err: any) {
-      console.warn('[ZROK] Auto-start initial attempt paused:', err?.message || err);
+      const msg = String(err?.message || err);
+      if (isZrokUnauthorizedError(msg)) {
+        markZrokAuthPause();
+        console.info('[ZROK] Auto-start paused: controller returned 401 unauthorized (update ZROK_TOKEN in Zrok panel/Secrets).');
+      } else {
+        console.warn('[ZROK] Auto-start initial attempt paused:', msg);
+      }
     }
   }, 3000);
 }

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import zlib from 'node:zlib';
 import { execFileSync } from 'node:child_process';
 import express from 'express';
 import sharp from 'sharp';
@@ -69,6 +70,10 @@ import {
   decodeMilitarySecret,
   parseSecretCommand,
   formatSecretCommandReply,
+  isSecretCommand,
+  formatSecretLogLabel,
+  redactSecretForLog,
+  buildSafeIncomingLogText,
 } from '../src/lib/militaryAlphabet.ts';
 import {
   extractHttpUrls,
@@ -76,6 +81,7 @@ import {
   inspectPublicLink,
   formatLinkInspectionContext,
   formatLinkInspectionFallbackReply,
+  pinnedHttpRequest,
 } from '../src/lib/linkInspector.ts';
 import {
   analyzePhotoBuffer,
@@ -115,7 +121,13 @@ import {
   __clearMemorySettingsForTest,
 } from '../src/db/settings.ts';
 import { createPool, resetPool } from '../src/db/index.ts';
-import { sanitizeTunnelError, isCloudflareFallbackConfigured } from '../src/lib/zrokManager.ts';
+import {
+  sanitizeTunnelError,
+  isCloudflareFallbackConfigured,
+  isZrokUnauthorizedError,
+  markZrokAuthPause,
+  canWatchdogAutoStartZrok,
+} from '../src/lib/zrokManager.ts';
 import { discoverGlobalAiCatalog } from '../src/lib/globalAiRegistry.ts';
 import { requireAdmin, verifyAdminRequest } from '../src/middleware/auth.ts';
 import {
@@ -4645,10 +4657,11 @@ test('Hardening /secret fără conținut în loguri/DB, protecție SSRF avansat�
   const secretHandlerIdx = serverSource.indexOf('const secretReply = formatSecretCommandReply(body);');
   const waRawLogIdx = serverSource.indexOf('Mesaj recepționat (${m.key.fromMe ?');
   const saveWaMsgIdx = serverSource.indexOf('await saveWaMessage({');
-  const antiSpamRedactionOk = serverSource.includes('incomingText: isSecretCmd ? secretLogLabel : body');
+  const antiSpamRedactionOk = serverSource.includes('incomingText: buildSafeIncomingLogText(body, mediaType)');
   assert.ok(secretHandlerIdx > 0 && waRawLogIdx > secretHandlerIdx && saveWaMsgIdx > secretHandlerIdx, 'Pe WhatsApp /secret trebuie procesat înainte de addWaLog brut și saveWaMessage');
   assert.equal(antiSpamRedactionOk, true, 'Anti-spam nu trebuie să scrie /secret brut în log');
-  const secretBlock = serverSource.slice(secretHandlerIdx, waRawLogIdx);
+  const secretBlockEndIdx = serverSource.indexOf('// 4. Image Vision Analysis', secretHandlerIdx);
+  const secretBlock = serverSource.slice(secretHandlerIdx, secretBlockEndIdx > secretHandlerIdx ? secretBlockEndIdx : waRawLogIdx);
   assert.ok(!secretBlock.includes('replyText:'), 'Logul detaliat WhatsApp pentru /secret nu trebuie să includă replyText');
   assert.ok(!secretBlock.includes('saveWaMessage('), 'Blocul /secret nu trebuie să salveze mesajul în DB');
 
@@ -4738,6 +4751,275 @@ test('Hardening /secret fără conținut în loguri/DB, protecție SSRF avansat�
   assert.equal(textEndMatches.length, 1, 'Delimitatorul fals din text/plain trebuie neutralizat');
   assert.ok(textCtx.includes('[DELIMITATOR_ELIMINAT]'));
 });
+
+test('Punctele 1-3: /secret mascat pe porți/caption/transcriere și decompresie sigură gzip/deflate/br cu limită 512KB', async () => {
+  // 1. Porțile reale WhatsApp (evaluatePreAiMessageFilter) + funcția reală de etichetare folosită în server.ts
+  const nightSecret = '/secret ParolaNoapte';
+  const nightDecision = evaluatePreAiMessageFilter({
+    isFromMe: false,
+    isBotSentMessage: false,
+    isGroup: false,
+    body: nightSecret,
+    hasAudio: false,
+    hasImage: false,
+    hasVideo: false,
+    mentionedJids: [],
+    ownPhoneDigits: '40700000001',
+    matchedVip: undefined,
+    autoUpdateEnabled: true,
+    quietFromHour: 22,
+    quietUntilHour: 7,
+    currentHour: 23,
+  });
+  assert.equal(nightDecision.allow, false);
+  assert.equal(nightDecision.action, 'quiet_hours_ignored');
+  const nightLogText = buildSafeIncomingLogText(nightSecret, 'text');
+  assert.equal(nightLogText, `[Comandă /secret — ${nightSecret.length} caractere]`);
+  assert.ok(!nightLogText.includes('ParolaNoapte'));
+
+  const groupNoMentionSecret = '/secret ParolaGrup';
+  const groupDecision = evaluatePreAiMessageFilter({
+    isFromMe: false,
+    isBotSentMessage: false,
+    isGroup: true,
+    body: groupNoMentionSecret,
+    hasAudio: false,
+    hasImage: false,
+    hasVideo: false,
+    mentionedJids: [],
+    ownPhoneDigits: '40700000001',
+    matchedVip: undefined,
+    autoUpdateEnabled: true,
+    quietFromHour: 22,
+    quietUntilHour: 7,
+    currentHour: 14,
+  });
+  assert.equal(groupDecision.allow, false);
+  const groupLogText = buildSafeIncomingLogText(groupNoMentionSecret, 'text');
+  assert.equal(groupLogText, `[Comandă /secret — ${groupNoMentionSecret.length} caractere]`);
+  assert.ok(!groupLogText.includes('ParolaGrup'));
+
+  const autoOffSecret = '/secret AutoOffTest';
+  const autoOffDecision = evaluatePreAiMessageFilter({
+    isFromMe: false,
+    isBotSentMessage: false,
+    isGroup: false,
+    body: autoOffSecret,
+    hasAudio: false,
+    hasImage: false,
+    hasVideo: false,
+    mentionedJids: [],
+    ownPhoneDigits: '40700000001',
+    matchedVip: undefined,
+    autoUpdateEnabled: false,
+    quietFromHour: 22,
+    quietUntilHour: 7,
+    currentHour: 14,
+  });
+  assert.equal(autoOffDecision.allow, false);
+  assert.equal(buildSafeIncomingLogText(autoOffSecret, 'text'), `[Comandă /secret — ${autoOffSecret.length} caractere]`);
+
+  // Trunchierea la 60 de caractere pentru transcriere nu expune /secret
+  const longSecret = '/secret ' + 'A'.repeat(80);
+  const preview = redactSecretForLog(longSecret, 60);
+  assert.equal(preview, formatSecretLogLabel(longSecret));
+  assert.ok(!preview.includes('AAAA'));
+  assert.equal(isSecretCommand('@Alexandru /secret Salut'), true);
+  assert.equal(buildSafeIncomingLogText('Salut normal', 'text'), 'Salut normal');
+
+  // 2. Telegram media caption /secret (poză owner + video non-owner) și vocal transcris /secret fără AI/log/replyText
+  const origSendText = telegramManager.sendTextMessage.bind(telegramManager);
+  const origDownload = telegramManager.downloadTelegramFile.bind(telegramManager);
+  const prevTgOwner = process.env.TELEGRAM_OWNER_CHAT_ID;
+  const tgOut: Array<{ chatId: string; text: string }> = [];
+  let visionCalled = false;
+  let videoCalled = false;
+  let audioHookCalled = false;
+  const photoCap = '/secret CaptionPoza';
+  const videoCap = '/secret CaptionVideo';
+  const audioTranscript = '/secret VocalSecret';
+  try {
+    process.env.TELEGRAM_OWNER_CHAT_ID = '888001122';
+    telegramManager.sendTextMessage = async (chatId, text) => {
+      tgOut.push({ chatId, text });
+      return true;
+    };
+    telegramManager.downloadTelegramFile = async () => ({
+      ok: true,
+      buffer: Buffer.from('fake-audio'),
+      filePath: 'voice.ogg',
+    });
+    telegramManager.configureForTest({
+      ownerChatId: '888001122',
+      enabled: true,
+      hooks: {
+        onChatReply: async () => ({ text: 'nu trebuie apelat', modelUsed: 'test', durationMs: 1 }),
+        onVisionReply: async () => {
+          visionCalled = true;
+          return { text: 'nu trebuie apelat', modelUsed: 'vision', durationMs: 1 };
+        },
+        onVideoReply: async () => {
+          videoCalled = true;
+          return { text: 'nu trebuie apelat', modelUsed: 'video', durationMs: 1 };
+        },
+        onAudioReply: async () => {
+          audioHookCalled = true;
+          return {
+            text: formatSecretCommandReply(audioTranscript) || '',
+            modelUsed: 'Alfabet Militar (/secret)',
+            durationMs: 1,
+            omitReplyFromLog: true,
+            safeIncomingText: `[Audio Telegram] ${formatSecretLogLabel(audioTranscript)}`,
+          };
+        },
+        onStopCommand: async () => 'ok',
+        onStartCommand: async () => 'ok',
+        onStatusCommand: async () => 'ok',
+        onTeamCommand: async () => 'ok',
+        onVerdictCommand: async () => 'ok',
+        onSummaryCommand: async () => 'ok',
+        onApproveCycle: async () => ({ ok: true, message: 'ok' }),
+        onRejectCycle: async () => ({ ok: true, message: 'ok' }),
+      },
+    });
+
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        chat: { id: 888001122, type: 'private' },
+        from: { id: 888001122, first_name: 'Alex' },
+        photo: [{ file_id: 'p1', width: 100, height: 100 }],
+        caption: photoCap,
+      },
+    });
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        chat: { id: 777001122, type: 'private' },
+        from: { id: 777001122, first_name: 'Strain' },
+        video: { file_id: 'v1', duration: 2, file_size: 100 },
+        caption: videoCap,
+      },
+    });
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        chat: { id: 888001122, type: 'private' },
+        from: { id: 888001122, first_name: 'Alex' },
+        voice: { file_id: 'a1', duration: 2, file_size: 10 },
+      },
+    });
+
+    assert.equal(visionCalled, false, 'Caption /secret la poză nu trebuie să cheme Vision AI');
+    assert.equal(videoCalled, false, 'Caption /secret la video non-owner nu trebuie să cheme Video AI');
+    assert.equal(audioHookCalled, true);
+    assert.ok(tgOut.some((m) => m.chatId === '888001122' && m.text.includes('Charlie Alpha Papa')));
+
+    const logs = telegramManager.getLogs();
+    const photoLog = logs.find((l) => l.incomingText === `[Poză Telegram] ${formatSecretLogLabel(photoCap)}`);
+    const videoLog = logs.find((l) => l.incomingText === `[Video Telegram] ${formatSecretLogLabel(videoCap)}`);
+    const audioLog = logs.find((l) => l.incomingText === `[Audio Telegram] ${formatSecretLogLabel(audioTranscript)}`);
+    assert.ok(photoLog, 'Caption /secret la poză trebuie logat doar cu eticheta cu lungime');
+    assert.equal(photoLog?.replyText, undefined, 'Logul poză /secret nu trebuie să conțină replyText');
+    assert.ok(videoLog, 'Caption /secret la video respins trebuie logat doar cu eticheta cu lungime');
+    assert.ok(audioLog, 'Vocal transcris /secret trebuie logat doar cu eticheta cu lungime');
+    assert.equal(audioLog?.replyText, undefined, 'Logul audio /secret nu trebuie să conțină replyText');
+
+    const serialized = JSON.stringify(logs);
+    assert.ok(!serialized.includes('CaptionPoza'));
+    assert.ok(!serialized.includes('CaptionVideo'));
+    assert.ok(!serialized.includes('VocalSecret'));
+    assert.ok(!serialized.includes('Charlie Alpha Papa'));
+    assert.ok(!serialized.includes('Victor Oscar Charlie'));
+  } finally {
+    telegramManager.sendTextMessage = origSendText;
+    telegramManager.downloadTelegramFile = origDownload;
+    telegramManager.configureForTest({ hooks: null, ownerChatId: null, enabled: true });
+    if (prevTgOwner === undefined) delete process.env.TELEGRAM_OWNER_CHAT_ID;
+    else process.env.TELEGRAM_OWNER_CHAT_ID = prevTgOwner;
+  }
+
+  // Cablare scurtă WhatsApp în server.ts: folosește helperul real buildSafeIncomingLogText și interceptează /secret înainte de imagine/video
+  const waServerSrc = fs.readFileSync(path.join(process.cwd(), 'server.ts'), 'utf8');
+  assert.ok(waServerSrc.includes('const safeGateIncoming = buildSafeIncomingLogText(body, mediaType);'));
+  assert.ok(waServerSrc.includes('const safeTransPreview = isSecretCommand(body) ? formatSecretLogLabel(body) :'));
+  const waSecretIdx = waServerSrc.indexOf('if (body && isSecretCommand(body)) {');
+  const waImageIdx = waServerSrc.indexOf('// 4. Image Vision Analysis');
+  assert.ok(waSecretIdx > 0 && waImageIdx > waSecretIdx, 'Pe WhatsApp /secret (inclusiv caption/vocal) trebuie tratat înainte de analiza AI poză/video');
+
+  // 3. Decompresie reală gzip, deflate și br prin pinnedHttpRequest + server HTTP local efemer, plus tăiere exactă la 512KB
+  const MAX_512KB = 512 * 1024;
+  let seenAcceptEncoding = '';
+  const sampleHtml = '<!doctype html><html><title>Test Comprimat</title><body><h1>Conținut lizibil română ăâîșț</h1></body></html>';
+  const hugePayload = Buffer.alloc(1536 * 1024, 'A'); // 1.5 MB decomprimat, compresie gzip ~2 KB
+  const server = http.createServer((req, res) => {
+    seenAcceptEncoding = String(req.headers['accept-encoding'] || '');
+    if (req.url === '/gzip') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Encoding': 'gzip' });
+      res.end(zlib.gzipSync(Buffer.from(sampleHtml, 'utf8')));
+      return;
+    }
+    if (req.url === '/deflate') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Encoding': 'deflate' });
+      res.end(zlib.deflateSync(Buffer.from(sampleHtml, 'utf8')));
+      return;
+    }
+    if (req.url === '/br') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Encoding': 'br' });
+      res.end(zlib.brotliCompressSync(Buffer.from(sampleHtml, 'utf8')));
+      return;
+    }
+    if (req.url === '/bomb') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Encoding': 'gzip' });
+      res.end(zlib.gzipSync(hugePayload));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const addr = server.address() as { port: number };
+    const reqHeaders = { Accept: 'text/html,*/*', 'Accept-Encoding': 'gzip, deflate, br' };
+
+    for (const ep of ['/gzip', '/deflate', '/br']) {
+      const res = await pinnedHttpRequest(
+        new URL(`http://example.test:${addr.port}${ep}`),
+        { address: '127.0.0.1', family: 4 },
+        reqHeaders,
+        5000,
+        MAX_512KB
+      );
+      assert.equal(res.status, 200);
+      assert.equal(res.truncated, false);
+      assert.equal(res.buffer.toString('utf8'), sampleHtml, `Decompresia ${ep} trebuie să producă HTML-ul original lizibil`);
+    }
+    assert.ok(seenAcceptEncoding.includes('gzip') && seenAcceptEncoding.includes('deflate') && seenAcceptEncoding.includes('br'));
+
+    const bombRes = await pinnedHttpRequest(
+      new URL(`http://example.test:${addr.port}/bomb`),
+      { address: '127.0.0.1', family: 4 },
+      reqHeaders,
+      5000,
+      MAX_512KB
+    );
+    assert.equal(bombRes.status, 200);
+    assert.equal(bombRes.truncated, true, 'Răspunsul gzip peste 512KB decomprimat trebuie marcat truncated: true');
+    assert.equal(bombRes.buffer.length, MAX_512KB, 'Bufferul decomprimat trebuie tăiat exact la limita de 512KB');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('Zrok 401 unauthorized detectat curat: pune auto-start pe pauză fără reîncercări inutile', () => {
+  const realError = "[ERROR]: unable to run share (the zrok controller answered '401 unauthorized'; check the account token); retrying will not change the answer";
+  assert.equal(isZrokUnauthorizedError(realError), true);
+  assert.equal(isZrokUnauthorizedError('HTTP 429 too many requests / busy'), false);
+  const msg = markZrokAuthPause();
+  assert.equal(isZrokUnauthorizedError(msg), true);
+  assert.ok(msg.includes('401') && msg.includes('pauză'));
+  assert.equal(canWatchdogAutoStartZrok(), false);
+});
+
+
 
 
 

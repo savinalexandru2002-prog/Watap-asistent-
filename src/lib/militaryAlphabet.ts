@@ -193,6 +193,29 @@ export function formatSecretCommandReply(rawText: string): string | null {
   return `🔐 /secret (${parsed.payload.length} car.):\n${encoded || '(nimic de codat)'}`;
 }
 
+export function isSecretCommand(rawText: string): boolean {
+  return parseSecretCommand(rawText) !== null;
+}
+
+export function formatSecretLogLabel(rawText: string): string {
+  const len = String(rawText || '').length;
+  return `[Comandă /secret — ${len} caractere]`;
+}
+
+export function redactSecretForLog(rawText: string, maxLen?: number): string {
+  const text = String(rawText || '');
+  if (isSecretCommand(text)) {
+    return formatSecretLogLabel(text);
+  }
+  return typeof maxLen === 'number' ? text.slice(0, maxLen) : text;
+}
+
+export function buildSafeIncomingLogText(rawText: string, mediaFallback?: string): string {
+  const text = String(rawText || '').trim();
+  if (!text) return mediaFallback ? `[${mediaFallback}]` : '';
+  return redactSecretForLog(text);
+}
+
 export const PRACTICE_SECRET_WORDS: readonly string[] = [
   'ALEX',
   'BAU',
