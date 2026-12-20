@@ -1031,6 +1031,12 @@ class TelegramManager {
           const deniedMsg = 'Comenzile de control sunt disponibile doar pentru contul proprietarului.';
           await this.sendTextMessage(chatId, deniedMsg);
           const hasCode = Boolean(parseTelegramCodeRewrite(text));
+          const deniedIncoming =
+            normalizedCmd === '/secret'
+              ? `[Comandă /secret — ${text.length} caractere]`
+              : hasCode
+                ? `[Comandă cod respinsă — conținut omis]`
+                : text;
           this.addLog({
             timestamp: new Date().toISOString(),
             chatId: maskChatId(chatId) || 'anon',
@@ -1039,7 +1045,7 @@ class TelegramManager {
             isOwner: false,
             direction: 'in',
             action: 'command_denied',
-            incomingText: hasCode ? `[Comandă cod respinsă — conținut omis]` : text,
+            incomingText: deniedIncoming,
             replyText: deniedMsg,
             reason: 'Cont străin a încercat o comandă de control.',
           });
@@ -1049,6 +1055,7 @@ class TelegramManager {
         const t0 = Date.now();
         let reply = '';
         let logIncomingText = text;
+        let omitReplyFromLog = false;
         let logAction: TelegramLogEntry['action'] = 'command';
         let replyMarkup: Record<string, any> | undefined;
         if (normalizedCmd === '/bau') {
@@ -1150,6 +1157,7 @@ class TelegramManager {
         } else if (normalizedCmd === '/secret') {
           reply = formatSecretCommandReply(text) || 'Folosește: /secret <mesaj> sau /secret dec <cod militar>.';
           logIncomingText = `[Comandă /secret — ${text.length} caractere]`;
+          omitReplyFromLog = true;
         } else if (normalizedCmd === '/scrie' || normalizedCmd === '/rescrie') {
           logAction = 'code_rewrite';
           const parsed = parseTelegramCodeRewrite(text);
@@ -1208,7 +1216,7 @@ class TelegramManager {
           direction: 'in',
           action: logAction,
           incomingText: logIncomingText,
-          replyText: reply,
+          replyText: omitReplyFromLog ? undefined : reply,
           durationMs: Date.now() - t0,
         });
         return;

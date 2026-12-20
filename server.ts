@@ -152,7 +152,7 @@ import {
   registerBauAndStatusRoutes,
   resumeBauLoopOnStartupIfEnabled,
 } from './src/lib/bauRouteHandlers.ts';
-import { formatSecretCommandReply } from './src/lib/militaryAlphabet.ts';
+import { formatSecretCommandReply, parseSecretCommand } from './src/lib/militaryAlphabet.ts';
 import {
   inspectPublicLink,
   inspectUrlsInMessage,
@@ -1467,6 +1467,8 @@ async function initWhatsAppSocket() {
         // 5. Anti-spam check: verifică doar limita pe răspunsurile trimise efectiv (nu contorizează mesajele care doar au trecut filtrul)
         const nowMs = Date.now();
         const spamKey = senderPhone || remoteJid;
+        const isSecretCmd = Boolean(parseSecretCommand(body));
+        const secretLogLabel = `[Comandă /secret — ${body.length} caractere]`;
         const g: any = global;
         if (!g._senderRateMap) g._senderRateMap = new Map<string, number[]>();
         if (isAntiSpamRateLimited(g._senderRateMap, spamKey, nowMs, 10, 600_000)) {
@@ -1476,12 +1478,37 @@ async function initWhatsAppSocket() {
             senderPhone,
             senderName,
             isGroup,
-            incomingText: body,
+            incomingText: isSecretCmd ? secretLogLabel : body,
             action: 'antispam_blocked',
             reason: 'Depășită limita de 10 răspunsuri trimise în 10 minute.',
             mediaType,
           });
           continue;
+        }
+
+        // Instant /secret Military Alphabet command — runs BEFORE raw text log & DB save (still respects all day/night/@Alexandru/VIP gates above)
+        if (isSecretCmd) {
+          const secretReply = formatSecretCommandReply(body);
+          if (secretReply) {
+            const sentSec = await sock.sendMessage(remoteJid, { text: secretReply });
+            if (sentSec) {
+              recordAntiSpamSentReply(g._senderRateMap, spamKey, Date.now(), 600_000);
+            }
+            trackBotMessageId(sentSec?.key?.id);
+            addWaLog(`🔤 ${secretLogLabel} (${m.key.fromMe ? 'self-test' : 'extern'}) de la ${senderName} — fără salvare conținut.`);
+            addDetailedWaLog({
+              timestamp: new Date().toISOString(),
+              senderPhone,
+              senderName,
+              isGroup,
+              incomingText: secretLogLabel,
+              action: 'replied',
+              modelUsed: 'Alfabet Militar (/secret)',
+              durationMs: 0,
+              mediaType,
+            });
+            continue;
+          }
         }
 
         addWaLog(`📩 Mesaj recepționat (${m.key.fromMe ? 'self-test' : 'extern'}) de la ${senderName}: "${body.slice(0, 60)}"`);
@@ -1536,29 +1563,6 @@ async function initWhatsAppSocket() {
             });
             continue;
           }
-        }
-
-        // Instant /secret Military Alphabet command (zero AI quota burned, respects all day/night/@Alexandru/VIP gates above)
-        const secretReply = formatSecretCommandReply(body);
-        if (secretReply) {
-          const sentSec = await sock.sendMessage(remoteJid, { text: secretReply });
-          if (sentSec) {
-            recordAntiSpamSentReply(g._senderRateMap, spamKey, Date.now(), 600_000);
-          }
-          trackBotMessageId(sentSec?.key?.id, secretReply);
-          addDetailedWaLog({
-            timestamp: new Date().toISOString(),
-            senderPhone,
-            senderName,
-            isGroup,
-            incomingText: `[Comandă /secret — ${body.length} car.]`,
-            action: 'replied',
-            replyText: secretReply,
-            modelUsed: 'Alfabet Militar (/secret)',
-            durationMs: 0,
-            mediaType,
-          });
-          continue;
         }
 
         // Safe public link inspection (SSRF-guarded) when the message contains http(s):// URL(s)

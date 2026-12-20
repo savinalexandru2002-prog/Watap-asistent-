@@ -174,7 +174,8 @@ export function formatSecretCommandReply(rawText: string): string | null {
 
   if (parsed.mode === 'help') {
     return [
-      '🔐 Cod Militar (/secret) — L\'Alphabet Militaire',
+      '🔤 Cod Militar (/secret) — L\'Alphabet Militaire',
+      '⚠️ Atenție: alfabetul militar este codare publică, NU criptare — oricine îl poate decoda. Nu trimite parole, chei sau secrete reale prin /secret.',
       '• Codare: /secret Salut Alex',
       '  → Sierra Alpha Lima Uniform Tango / Alpha Lima Echo X-ray',
       '• Decodare: /secret dec Sierra Alpha Lima Uniform Tango',
