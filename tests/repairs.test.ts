@@ -5139,3 +5139,83 @@ test('Zrok loguri sanitizate fără token (URL public păstrat), errorAt, ridica
 
 
 
+
+import { recordKeyUsage, isKeyAvailable, recordKeyCooldown, getKeyDiagnosticsList, resetKeyQuotasForTest } from '../src/lib/keyQuotaManager.ts';
+import { getProfileModelChain, getStickySessionAi, recordStickyMessage } from '../src/lib/routingProfiles.ts';
+import { recordAnswerAudit, recordFactJournal, getAnswerHistory, getFactJournal } from '../src/lib/actionFactJournal.ts';
+import { verifyIncomingVoice, setOwnerVoiceFingerprint, setUltronVoiceMode, applyUltronVoiceToneIfNeeded } from '../src/lib/voiceMatcher.ts';
+import { redactSecretsBeforeAi } from '../src/lib/secretRedactor.ts';
+import { sanitizeZrokLogLine } from '../src/lib/zrokManager.ts';
+
+test('Points 1-11 OpenUltron / FreeLLMAPI features: key quotas, tired key cooldown, routing profiles, sticky session, answer audit, voice verification, fact journal, secret redactor, Ultron voice, and zrok sanitization', async () => {
+  resetKeyQuotasForTest();
+  // 1. Key quota counters & tired key cooldown
+  const testKey = 'test-api-key-xyz-1234';
+  recordKeyUsage('gemini', 'gemini-3.5-flash-lite', testKey, 150);
+  const diagBefore = getKeyDiagnosticsList().find((d) => d.model === 'gemini-3.5-flash-lite');
+  assert.ok(diagBefore);
+  assert.equal(diagBefore.requestsDay >= 1, true);
+  assert.equal(diagBefore.tokensDay >= 150, true);
+  assert.match(diagBefore.keyMasked, /\*\*\*\*/);
+
+  assert.equal(isKeyAvailable('gemini', 'gemini-3.5-flash-lite', testKey), true);
+  recordKeyCooldown('gemini', 'gemini-3.5-flash-lite', testKey, 'HTTP 429 quota exhausted retry after 45s', 45);
+  assert.equal(isKeyAvailable('gemini', 'gemini-3.5-flash-lite', testKey), false);
+
+  // 2. Routing profiles & sticky session (~30m)
+  const rapidChain = getProfileModelChain('rapid');
+  const desteptChain = getProfileModelChain('destept');
+  const pozeChain = getProfileModelChain('poze');
+  assert.ok(rapidChain.length > 0);
+  assert.ok(desteptChain.length > 0);
+  assert.ok(pozeChain.length > 0);
+  assert.ok(!desteptChain.includes('pollinations-flux')); // Bau/destept doesn't consume rapid/poze haphazardly
+
+  const sessionKey = 'conv-test-123';
+  const sticky1 = getStickySessionAi(sessionKey, 'rapid');
+  assert.ok(sticky1.aiId);
+  recordStickyMessage(sessionKey, 'user', 'Salut Alexia', sticky1.aiId);
+  const sticky2 = getStickySessionAi(sessionKey, 'rapid');
+  assert.equal(sticky2.aiId, sticky1.aiId); // same session within timeout
+
+  // 3. Answer audit & Fact journal
+  recordAnswerAudit({ provider: 'gemini', model: 'gemini-3.5-flash-lite', durationMs: 250, statusCode: 200, profile: 'rapid' });
+  const ansHist = getAnswerHistory(5);
+  assert.equal(ansHist.length > 0, true);
+  assert.equal(ansHist[0].provider, 'gemini');
+
+  recordFactJournal({ actor: 'Bau', toolName: 'safePatch', resultSummary: 'Modificat cu succes 1 fișier' });
+  const facts = getFactJournal(5);
+  assert.equal(facts.length > 0, true);
+  assert.equal(facts[0].actor, 'Bau');
+
+  // 4. Voice recognition & Ultron mode
+  const audioBuf = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]);
+  await setOwnerVoiceFingerprint(audioBuf);
+  const verMatch = verifyIncomingVoice(audioBuf);
+  assert.equal(verMatch.recognized, true);
+
+  const alienBuf = Buffer.from([99, 88, 77, 66, 55, 44, 33, 22, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
+  const verAlien = verifyIncomingVoice(alienBuf);
+  // Alien voice should not match or should be flagged
+  assert.equal(verAlien.recognized, false);
+
+  await setUltronVoiceMode(true);
+  assert.equal(applyUltronVoiceToneIfNeeded('Sistem gata'), '[Ultron Voice Active]: Sistem operațional. Sistem gata');
+  await setUltronVoiceMode(false);
+  assert.equal(applyUltronVoiceToneIfNeeded('Sistem gata'), 'Sistem gata');
+
+  // 5. Secret redactor before AI / logs
+  const rawSecretPrompt = 'Conectat cu cheia AIzaSyFakeGeminiKey999999999 și tokenul ghp_TestGithubToken123456789.';
+  const redacted = redactSecretsBeforeAi(rawSecretPrompt);
+  assert.ok(!redacted.includes('AIzaSyFakeGeminiKey999999999'));
+  assert.ok(!redacted.includes('ghp_TestGithubToken123456789'));
+  assert.ok(redacted.includes('[ASCUNS]'));
+
+  // 6. Zrok log sanitization for ?token=, Basic auth, user:pass@
+  const zrokDirtyLog = 'Starting agent with ?token=zrok_secret_token_abc123 and basic-auth user:mysecretpass@localhost or --token=foo';
+  const zrokClean = sanitizeZrokLogLine(zrokDirtyLog, ['zrok_secret_token_abc123']);
+  assert.ok(!zrokClean.includes('zrok_secret_token_abc123'));
+  assert.ok(!zrokClean.includes('mysecretpass'));
+  assert.ok(zrokClean.includes('[ASCUNS]'));
+});

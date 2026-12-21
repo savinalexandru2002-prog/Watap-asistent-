@@ -7,14 +7,16 @@ export function redactSecretsBeforeAi(rawText: string): string {
   if (!text) return '';
 
   return text
-    // Credit card numbers (basic regex for 13-19 digits with optional spaces/hyphens)
+    // Credit card numbers
     .replace(/\b(?:\d[ -]*?){13,19}\b/g, '[ASCUNS]')
-    // API keys & tokens (Google AIza..., OpenAI sk-..., GitHub ghp_ / ghes_ / github_pat_..., Hugging Face hf_..., Anthropic ant-..., Stripe sk_live_ / rk_..., Discord/Slack tokens)
-    .replace(/\b(AIza[0-9A-Za-z\-_]{35}|sk-[0-9A-Za-z\-_]{20,}|ghp_[0-9A-Za-z]{36}|github_pat_[0-9A-Za-z_]{20,}|hf_[0-9A-Za-z]{20,}|ant-[0-9A-Za-z\-_]{20,}|sk_live_[0-9A-Za-z]{20,}|rk_live_[0-9A-Za-z]{20,})\b/g, '[ASCUNS]')
-    // Generic token=... or api_key=... or secret=... or password=... in query strings or assignment forms
-    .replace(/\b(token|api_key|apikey|secret|password|passwd|auth_token|bearer)\s*[:=]\s*[^\s,;]+/gi, '$1=[ASCUNS]')
-    // JWT tokens (eyJ...)
+    // API keys & tokens (Google AIza..., OpenAI sk-..., GitHub ghp_ / ghes_ / github_pat_..., Hugging Face hf_..., Anthropic ant-..., Stripe sk_live_ / rk_..., Bearer, Basic)
+    .replace(/\b(AIzaSy[0-9A-Za-z\-_]{20,}|AIza[0-9A-Za-z\-_]{25,}|sk-[0-9A-Za-z\-_]{20,}|ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}|hf_[0-9A-Za-z]{20,}|ant-[0-9A-Za-z\-_]{20,}|sk_live_[0-9A-Za-z]{20,}|rk_live_[0-9A-Za-z]{20,})\b/g, '[ASCUNS]')
+    // Generic token=..., api_key=..., secret=..., password=..., parola=...
+    .replace(/\b(token|api_key|apikey|secret|password|passwd|parola|auth_token|bearer)\s*[:=]\s*[^\s,;]+/gi, '$1=[ASCUNS]')
+    // Basic auth user:pass@ or URL credentials
+    .replace(/:\/\/[^:\s]+:[^@\s]+@/g, '://[ASCUNS]:[ASCUNS]@')
+    // JWT tokens
     .replace(/\beyJ[A-Za-z0-9-_]+\.eyJ[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+\b/g, '[ASCUNS]')
-    // 6 to 10 digit verification codes or OTPs appearing after words like cod, code, pin
+    // OTP / PIN codes
     .replace(/\b(?:cod|code|pin|otp)\b\s*[:#-]?\s*\b\d{4,8}\b/gi, '[ASCUNS]');
 }
