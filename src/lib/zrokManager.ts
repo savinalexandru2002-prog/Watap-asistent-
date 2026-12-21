@@ -158,7 +158,7 @@ export function sanitizeZrokLogLine(raw: string, extraSecrets: string[] = []): s
   clean = clean
     .replace(/\b(zrok2?\s+enable)\s+(?!--|-d\b)(\S+)/gi, '$1 [ASCUNS]')
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[ASCUNS]')
-    .replace(/((?:--token|-t|--account-token)\s+)(\S+)/gi, '$1[ASCUNS]')
+    .replace(/((?:--token|-t|--account-token|\?token=|token:|basic-auth)\s*=?\s*)(\S+)/gi, '$1[ASCUNS]')
     .replace(/((?:zrok_?token|cloudflare_?tunnel_?token|account_?token)\s*[:=]\s*["']?)([^\s"',;]+)/gi, '$1[ASCUNS]');
 
   preservedUrls.forEach((url, idx) => {

@@ -1,4 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
+import { redactSecretsBeforeAi } from './secretRedactor.ts';
+import { recordAnswerAudit } from './actionFactJournal.ts';
+import { isKeyAvailable, recordKeyUsage, recordKeyCooldown } from './keyQuotaManager.ts';
 
 export type AiCapability = 'text' | 'vision' | 'audio' | 'image';
 
@@ -2145,6 +2148,8 @@ export async function runSingleAiReply(params: {
 }): Promise<WorldAiResult> {
   const start = Date.now();
   const { prompt, systemInstruction, ai, unavailableIds, maxBudgetCalls } = params;
+  const cleanPrompt = redactSecretsBeforeAi(prompt);
+  const cleanSys = systemInstruction ? redactSecretsBeforeAi(systemInstruction) : undefined;
 
   const candidates: RotationCandidate[] = [
     {
@@ -2198,8 +2203,8 @@ export async function runSingleAiReply(params: {
             try {
               const res = await client.models.generateContent({
                 model: modelId,
-                contents: prompt,
-                config: systemInstruction ? { systemInstruction } : undefined,
+                contents: cleanPrompt,
+                config: cleanSys ? { systemInstruction: cleanSys } : undefined,
               });
               if (res.text && res.text.trim()) {
                 diagBatch.push({ keyLabel, model: modelId, statusCode: 'HTTP 200', testedAt: new Date().toISOString() });
@@ -2220,14 +2225,20 @@ export async function runSingleAiReply(params: {
                 lastStatus = 429;
                 lastError = `${modelId}: HTTP 429 quota depășită`;
                 diagBatch.push({ keyLabel, model: modelId, statusCode: 'HTTP 429', testedAt: new Date().toISOString() });
-                if (key) setGeminiKeyCooldown(key, 60_000);
+                if (key) {
+                  setGeminiKeyCooldown(key, 60_000);
+                  recordKeyCooldown('gemini', modelId, key, lastError, 60);
+                }
                 break; // try next key
               }
               if (statusNum === 401 || statusNum === 403 || msg.includes('401') || msg.includes('403') || msg.includes('API_KEY_INVALID')) {
                 lastStatus = statusNum === 403 || msg.includes('403') ? 403 : 401;
                 lastError = `${modelId}: HTTP ${lastStatus} cheie respinsă`;
                 diagBatch.push({ keyLabel, model: modelId, statusCode: `HTTP ${lastStatus}`, testedAt: new Date().toISOString() });
-                if (key) setGeminiKeyCooldown(key, 5 * 60_000);
+                if (key) {
+                  setGeminiKeyCooldown(key, 5 * 60_000);
+                  recordKeyCooldown('gemini', modelId, key, lastError, 300);
+                }
                 break; // try next key
               }
               if (
@@ -2262,7 +2273,7 @@ export async function runSingleAiReply(params: {
       id: 'github',
       configured: getAllGitHubTokens().length > 0,
       execute: async (remainingBudget) => {
-        const gh = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'gpt-4o', { maxBudgetCalls: remainingBudget });
+        const gh = await callGitHubModelsDirectOnly(cleanPrompt, cleanSys, 'gpt-4o', { maxBudgetCalls: remainingBudget });
         const ghAttempts = Math.max(0, gh.attemptedCalls ?? gh.diagnostics?.length ?? 0);
         if (gh.text) {
           return { text: gh.text, modelUsed: gh.modelUsed || 'GitHub Models AI', attemptedCalls: Math.max(1, ghAttempts) };
@@ -2285,8 +2296,8 @@ export async function runSingleAiReply(params: {
           'https://openrouter.ai/api/v1/chat/completions',
           process.env.OPENROUTER_API_KEY,
           'openai/gpt-4o-mini',
-          prompt,
-          systemInstruction,
+          cleanPrompt,
+          cleanSys,
           { 'X-Title': 'Alexia AI' }
         );
         return {
@@ -2301,7 +2312,7 @@ export async function runSingleAiReply(params: {
       id: 'ollama',
       configured: Boolean(process.env.OLLAMA_HOST && process.env.OLLAMA_HOST.trim()),
       execute: async () => {
-        const out = await callOllamaApiDetailed(prompt, systemInstruction);
+        const out = await callOllamaApiDetailed(cleanPrompt, cleanSys);
         return {
           text: out.text,
           modelUsed: `Ollama (${process.env.OLLAMA_MODEL || 'llama3'})`,
@@ -2318,8 +2329,8 @@ export async function runSingleAiReply(params: {
           'https://api.groq.com/openai/v1/chat/completions',
           process.env.GROQ_API_KEY,
           'llama-3.3-70b-versatile',
-          prompt,
-          systemInstruction
+          cleanPrompt,
+          cleanSys
         );
         return {
           text: out.text,
@@ -2337,8 +2348,8 @@ export async function runSingleAiReply(params: {
           'https://api.cerebras.ai/v1/chat/completions',
           process.env.CEREBRAS_API_KEY,
           'llama-3.3-70b',
-          prompt,
-          systemInstruction
+          cleanPrompt,
+          cleanSys
         );
         return {
           text: out.text,
@@ -2357,8 +2368,8 @@ export async function runSingleAiReply(params: {
           'https://router.huggingface.co/v1/chat/completions',
           hfToken,
           'Qwen/Qwen2.5-72B-Instruct',
-          prompt,
-          systemInstruction
+          cleanPrompt,
+          cleanSys
         );
         return {
           text: out.text,
@@ -2376,8 +2387,8 @@ export async function runSingleAiReply(params: {
           'https://api.openai.com/v1/chat/completions',
           process.env.OPENAI_API_KEY,
           'gpt-4o-mini',
-          prompt,
-          systemInstruction
+          cleanPrompt,
+          cleanSys
         );
         return { text: out.text, modelUsed: 'OpenAI GPT-4o-mini', status: out.status, error: out.error };
       },
@@ -2386,7 +2397,7 @@ export async function runSingleAiReply(params: {
       id: 'claude',
       configured: Boolean(process.env.ANTHROPIC_API_KEY),
       execute: async () => {
-        const out = await callAnthropicDirectDetailed(process.env.ANTHROPIC_API_KEY!, prompt, systemInstruction);
+        const out = await callAnthropicDirectDetailed(process.env.ANTHROPIC_API_KEY!, cleanPrompt, cleanSys);
         return {
           text: out.text,
           modelUsed: 'Anthropic Claude 3.7 Sonnet',
@@ -2403,8 +2414,8 @@ export async function runSingleAiReply(params: {
           'https://api.deepseek.com/chat/completions',
           process.env.DEEPSEEK_API_KEY,
           'deepseek-chat',
-          prompt,
-          systemInstruction
+          cleanPrompt,
+          cleanSys
         );
         return { text: out.text, modelUsed: 'DeepSeek Chat', status: out.status, error: out.error };
       },
@@ -2417,8 +2428,8 @@ export async function runSingleAiReply(params: {
           'https://api.mistral.ai/v1/chat/completions',
           process.env.MISTRAL_API_KEY,
           'mistral-large-latest',
-          prompt,
-          systemInstruction
+          cleanPrompt,
+          cleanSys
         );
         return { text: out.text, modelUsed: 'Mistral Large', status: out.status, error: out.error };
       },
@@ -2431,8 +2442,8 @@ export async function runSingleAiReply(params: {
           'https://api.x.ai/v1/chat/completions',
           process.env.XAI_API_KEY,
           'grok-3-mini',
-          prompt,
-          systemInstruction
+          cleanPrompt,
+          cleanSys
         );
         return { text: out.text, modelUsed: 'xAI Grok 3 Mini', status: out.status, error: out.error };
       },
@@ -2441,7 +2452,7 @@ export async function runSingleAiReply(params: {
       id: 'opensource',
       configured: true,
       execute: async (remainingBudget) => {
-        const out = await callPollinationsDirectDetailed(prompt, systemInstruction, { maxBudgetCalls: remainingBudget });
+        const out = await callPollinationsDirectDetailed(cleanPrompt, cleanSys, { maxBudgetCalls: remainingBudget });
         return {
           text: out.text,
           modelUsed: 'Pollinations Text (Fără cheie)',
@@ -2467,10 +2478,25 @@ export async function runSingleAiReply(params: {
         res && !res.ok && res.attemptsLog.length > 0
           ? res.attemptsLog.map((a) => `${a.providerId}: ${a.error || a.status || 'eșuat'}`).join('; ')
           : 'timeout global 90s';
+      recordAnswerAudit({
+        provider: 'rotational-chain',
+        model: 'none',
+        durationMs: Date.now() - start,
+        statusCode: 503,
+        profile: 'standard',
+      });
       const err: any = new Error(`Motorul AI este indisponibil momentan (${sanitizeProviderError(summaryErr)}).`);
       err.attemptedCalls = Math.max(0, res?.attemptedCalls ?? 0);
       throw err;
     }
+
+    recordAnswerAudit({
+      provider: 'world-ai',
+      model: res.modelUsed,
+      durationMs: Date.now() - start,
+      statusCode: 200,
+      profile: 'standard',
+    });
 
     return {
       text: res.text,
