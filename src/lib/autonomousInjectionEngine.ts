@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { execFileSync } from 'child_process';
 import { sanitizeProviderError } from './worldAiOrchestrator.ts';
+import { recordFactJournal } from './actionFactJournal.ts';
 
 export interface ClassroomDiscussionItem {
   id: string;
@@ -425,6 +426,7 @@ export async function handleInjectInstructionEndpoint(
       systemInstruction: 'Ești motorul central al clasei AI a Alexiei. Analizează solicitarea tehnic, fără secrete.',
       maxBudgetCalls: remainingBudget,
     });
+    recordFactJournal('Clasa AI', 'runSwarm', `Motoare: ${(swarmRes.enginesUsed || []).join(', ') || swarmRes.modelUsed || 'necunoscut'} · ${prompt.length} bytes.`);
 
     const successfulEnginesCount = Math.max(1, swarmRes.enginesUsed?.length || 1);
     const rawCountedCalls = Math.max(successfulEnginesCount, Number(swarmRes.attemptedCalls || 0));
@@ -451,10 +453,12 @@ export async function handleInjectInstructionEndpoint(
     deps.logAction(logMessage);
 
     const realChecks = await deps.runCodeChecks();
+    recordFactJournal('Clasa AI', 'runCodeChecks', realChecks.results.map((r) => `${r.check}:${r.status || (r.passed ? 'OK' : 'PICAT')}`).join(', '));
     const tRemy0 = Date.now();
     const allTestsPassed = !realChecks.hasFailed && !realChecks.hasUnverified;
 
     const remyVerdictStatus = allTestsPassed ? 'VERIFICAT' : realChecks.hasFailed ? 'PICAT' : 'NEVERIFICAT';
+    recordFactJournal('Remy', 'remyVerdict', `Verdict ${remyVerdictStatus} (${realChecks.results.length} verificări).`);
     const remyExplanation = sanitizeTextForClassroom(
       allTestsPassed
         ? `VERIFICAT (Remy verificator subșef): Analiza instrucțiunii și testele codului existent au trecut (${realChecks.results.map((r) => r.check).join(', ')}). Propunerea rămâne NEVERIFICAT până la aprobarea explicită și aplicarea cu teste.`

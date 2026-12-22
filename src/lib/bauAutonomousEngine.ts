@@ -12,6 +12,7 @@ import {
 } from './autonomousInjectionEngine.ts';
 import { isConfinedSafeWorkspaceFile } from './memoryManager.ts';
 import { extractErrorCodeFromMessage, sanitizeProviderError } from './worldAiOrchestrator.ts';
+import { recordFactJournal } from './actionFactJournal.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -714,12 +715,14 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
   try {
     // 1. Check subsystems (non-AI)
     const beforeSub = await deps.checkSubsystems();
+    recordFactJournal('Bau', 'checkSubsystems', `WA=${beforeSub.whatsapp.ok ? 'OK' : 'OFF'}, DB=${beforeSub.database.ok ? 'OK' : 'OFF'}, TG=${beforeSub.telegram.ok ? 'OK' : 'OFF'}, Tunel=${beforeSub.tunnel.ok ? 'OK' : 'OFF'}`);
     if (!bauState.enabled) return await abortedResult('reparațiile runtime');
 
     // Clear expired AI cooldowns automatically (safe small runtime repair)
     const clearedCooldowns = deps.clearExpiredAiCooldowns();
     if (clearedCooldowns > 0) {
       repairsPerformed.push(`Cooldown AI expirat curățat (${clearedCooldowns} motoare)`);
+      recordFactJournal('Bau', 'clearExpiredAiCooldowns', `Curățat ${clearedCooldowns} cooldown-uri expirate.`);
     }
 
     // Small runtime auto-repair without modifying code
@@ -727,6 +730,7 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
       if (!bauState.enabled) return await abortedResult('reconectarea WhatsApp');
       const waRep = await deps.repairWhatsAppSocket().catch((e) => ({ ok: false, detail: sanitizeProviderError(e?.message || '') }));
       repairsPerformed.push(`WhatsApp: ${waRep.detail}`);
+      recordFactJournal('Bau', 'repairWhatsAppSocket', `${waRep.ok ? 'OK' : 'EȘUAT'}: ${waRep.detail}`);
       deps.recordAutoRepair({
         subsystem: 'WhatsApp (Bau)',
         diagnosis: beforeSub.whatsapp.status,
@@ -741,6 +745,7 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
       if (!bauState.enabled) return await abortedResult('resetarea conexiunii DB');
       const dbRep = await deps.repairDatabasePool().catch((e) => ({ ok: false, detail: sanitizeProviderError(e?.message || '') }));
       repairsPerformed.push(`Bază de date: ${dbRep.detail}`);
+      recordFactJournal('Bau', 'repairDatabasePool', `${dbRep.ok ? 'OK' : 'EȘUAT'}: ${dbRep.detail}`);
       deps.recordAutoRepair({
         subsystem: 'Cloud SQL PostgreSQL (Bau)',
         diagnosis: beforeSub.database.status,
@@ -755,6 +760,7 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
       if (!bauState.enabled) return await abortedResult('repornirea tunelului');
       const tunRep = await deps.repairTunnel().catch((e) => ({ ok: false, detail: sanitizeProviderError(e?.message || '') }));
       repairsPerformed.push(`Tunel: ${tunRep.detail}`);
+      recordFactJournal('Bau', 'repairTunnel', `${tunRep.ok ? 'OK' : 'EȘUAT'}: ${tunRep.detail}`);
       deps.recordAutoRepair({
         subsystem: 'Tunel Public (Bau)',
         diagnosis: beforeSub.tunnel.status,
@@ -796,6 +802,7 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
         error: sanitizeProviderError(e?.message || 'Eroare verificare commituri'),
       }));
       bauState.lastCommitCheck = commitReport;
+      recordFactJournal('Bau', 'checkCommits', commitReport.ok ? `OK (${commitReport.sha || 'local'})` : `EȘUAT: ${commitReport.error || 'eroare'}`);
       if (!commitReport.ok && commitReport.error) {
         problemsFound.push(`GitHub commituri: ${commitReport.error}`);
       }
@@ -813,6 +820,7 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
         autoRepaired: [] as string[],
       }));
       totalAuditAreas = audit.checkedAreas || [];
+      recordFactJournal('Bau', 'runTotalSystemAudit', `${totalAuditAreas.length} zone · ${audit.issues?.length || 0} probleme · ${audit.autoRepaired?.length || 0} auto-reparații.`);
       for (const rep of audit.autoRepaired || []) {
         repairsPerformed.push(rep);
       }
@@ -849,6 +857,7 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
       cachedHeavyCodeChecks = codeChecks;
       bauState.lastHeavyChecksAt = nowIso;
       bauState.lastHeavyChecksCodeSig = codeSig;
+      recordFactJournal('Bau', 'runCodeChecks', codeChecks.results.map((r) => `${r.check}:${r.status}`).join(', '));
     }
 
     if (codeChecks.hasFailed) {
@@ -917,6 +926,7 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
       await persistBudgetNow();
 
       aiProbeResult = await deps.probeAiWithFailover(remainingForProbe);
+      recordFactJournal('Bau', 'probeAiWithFailover', aiProbeResult.ok ? `OK (${aiProbeResult.modelUsed || 'router'})` : `EȘUAT (${aiProbeResult.errorCode || 'AI_INDISPONIBIL'})`);
       const rawCounted = Math.max(0, Number(aiProbeResult.attemptedCalls || 0));
       const finalAfterProbe = Math.min(bauLimit, currentUsed + rawCounted);
       aiCallsAttemptedInCycle += Math.max(0, finalAfterProbe - currentUsed);
@@ -1148,6 +1158,7 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
 
           const proposalId = `bau-${Date.now().toString(36)}`;
           proposalCycleId = proposalId;
+          recordFactJournal('Bau', 'createProposal', `${proposalId}: ${validatedPatch ? `propunere safePatch (${validatedPatch.file})` : 'propunere diagnostic fără modificare aplicată'}`);
           const summaryText = sanitizeTextForClassroom(
             codeCandidate?.summary ||
               `Propunere Bau (neaplicată, așteaptă aprobarea lui Alexandru): ${problemsFound.join('; ')}`

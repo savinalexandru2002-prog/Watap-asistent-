@@ -2462,6 +2462,7 @@ test('Real Express HTTP endpoint simulation for /api/autonomous/inject-instructi
 });
 
 test('Pollinations HTTP 402 limit or timeout preserves honest status code and does not block Gemini', async () => {
+  resetAllProviderCooldownsForTest();
   const origFetch = globalThis.fetch;
   const prevK = process.env.GEMINI_API_KEY_1;
   process.env.GEMINI_API_KEY_1 = 'AIzaSyFakeTestKeyForPollinationsNonBlock999';
@@ -5140,82 +5141,488 @@ test('Zrok loguri sanitizate fără token (URL public păstrat), errorAt, ridica
 
 
 
-import { recordKeyUsage, isKeyAvailable, recordKeyCooldown, getKeyDiagnosticsList, resetKeyQuotasForTest } from '../src/lib/keyQuotaManager.ts';
-import { getProfileModelChain, getStickySessionAi, recordStickyMessage } from '../src/lib/routingProfiles.ts';
-import { recordAnswerAudit, recordFactJournal, getAnswerHistory, getFactJournal } from '../src/lib/actionFactJournal.ts';
-import { verifyIncomingVoice, setOwnerVoiceFingerprint, setUltronVoiceMode, applyUltronVoiceToneIfNeeded } from '../src/lib/voiceMatcher.ts';
+import {
+  recordKeyUsage,
+  isKeyAvailable,
+  recordKeyCooldown,
+  getKeyDiagnosticsList,
+  resetKeyQuotasForTest,
+  initKeyQuotaManager,
+  flushKeyQuotasToDb,
+  learnRateLimitFromHeaders,
+  setKeyQuotaLimits,
+  maskApiKey,
+  getEarliestAiResetLabel,
+} from '../src/lib/keyQuotaManager.ts';
+import {
+  getProfileModelChain,
+  getProfileRouteChain,
+  getStickySessionAi,
+  recordStickyMessage,
+  resetStickySessionsForTest,
+} from '../src/lib/routingProfiles.ts';
+import {
+  recordAnswerAudit,
+  recordFactJournal,
+  getAnswerHistory,
+  getAnswerHistoryByProvider,
+  getFactJournal,
+  formatFactJournalForTelegram,
+  initActionFactJournal,
+  flushJournalsToDb,
+  resetJournalsForTest,
+} from '../src/lib/actionFactJournal.ts';
+import {
+  verifyIncomingVoice,
+  setOwnerVoiceFingerprint,
+  clearOwnerVoiceFingerprint,
+  setUltronVoiceMode,
+  applyUltronVoiceToneIfNeeded,
+  WEAK_VOICE_CHECK_DISCLAIMER,
+} from '../src/lib/voiceMatcher.ts';
 import { redactSecretsBeforeAi } from '../src/lib/secretRedactor.ts';
 import { sanitizeZrokLogLine } from '../src/lib/zrokManager.ts';
+import { formatAllAisDownAlertMessage } from '../src/lib/worldAiOrchestrator.ts';
+import {
+  initClassroomExperiment,
+  resetClassroomExperimentForTest,
+  startExperiment,
+  pauseExperiment,
+  runExperimentRound,
+  trainFiicaClaseiFromPoems,
+  askFiicaClasei,
+  moveOwnerOnMap,
+  createOwnerInvitation,
+  getExperimentStatus,
+  formatExperimentStatusForTelegram,
+  FIICA_HONEST_DISCLAIMER,
+} from '../src/lib/classroomExperiment.ts';
 
-test('Points 1-11 OpenUltron / FreeLLMAPI features: key quotas, tired key cooldown, routing profiles, sticky session, answer audit, voice verification, fact journal, secret redactor, Ultron voice, and zrok sanitization', async () => {
+test('Points 1-5: Key quotas persist across DB restart, parse HTTP headers, hash-mask keys without prefix/suffix, skip tired keys, real routing profiles, sticky handover & real answer audit', async () => {
+  __clearMemorySettingsForTest();
   resetKeyQuotasForTest();
-  // 1. Key quota counters & tired key cooldown
-  const testKey = 'test-api-key-xyz-1234';
-  recordKeyUsage('gemini', 'gemini-3.5-flash-lite', testKey, 150);
-  const diagBefore = getKeyDiagnosticsList().find((d) => d.model === 'gemini-3.5-flash-lite');
-  assert.ok(diagBefore);
-  assert.equal(diagBefore.requestsDay >= 1, true);
-  assert.equal(diagBefore.tokensDay >= 150, true);
-  assert.match(diagBefore.keyMasked, /\*\*\*\*/);
+  resetStickySessionsForTest();
+  resetJournalsForTest();
+  resetAllProviderCooldownsForTest();
 
-  assert.equal(isKeyAvailable('gemini', 'gemini-3.5-flash-lite', testKey), true);
-  recordKeyCooldown('gemini', 'gemini-3.5-flash-lite', testKey, 'HTTP 429 quota exhausted retry after 45s', 45);
-  assert.equal(isKeyAvailable('gemini', 'gemini-3.5-flash-lite', testKey), false);
+  const fakeStore = new Map<string, string>();
+  __setSettingsAdapterForTest({
+    async readFromDb(k: string) {
+      return fakeStore.get(k) ?? null;
+    },
+    async writeToDb(k: string, v: string) {
+      fakeStore.set(k, v);
+    },
+  });
 
-  // 2. Routing profiles & sticky session (~30m)
-  const rapidChain = getProfileModelChain('rapid');
-  const desteptChain = getProfileModelChain('destept');
-  const pozeChain = getProfileModelChain('poze');
-  assert.ok(rapidChain.length > 0);
-  assert.ok(desteptChain.length > 0);
-  assert.ok(pozeChain.length > 0);
-  assert.ok(!desteptChain.includes('pollinations-flux')); // Bau/destept doesn't consume rapid/poze haphazardly
+  try {
+    // 1. Key masking exposes NO real prefix or suffix
+    const sampleSecret = 'AIzaSyTESTKEYVALUE987654321XYZ';
+    const masked = maskApiKey(sampleSecret);
+    assert.ok(masked.startsWith('cheie-****#'));
+    assert.ok(!masked.includes('AIza'));
+    assert.ok(!masked.includes('XYZ'));
+    assert.ok(!masked.includes('987'));
 
-  const sessionKey = 'conv-test-123';
-  const sticky1 = getStickySessionAi(sessionKey, 'rapid');
-  assert.ok(sticky1.aiId);
-  recordStickyMessage(sessionKey, 'user', 'Salut Alexia', sticky1.aiId);
-  const sticky2 = getStickySessionAi(sessionKey, 'rapid');
-  assert.equal(sticky2.aiId, sticky1.aiId); // same session within timeout
+    // 2. HTTP header rate-limit learning + Retry-After cooldown
+    const headers = new Headers({
+      'x-ratelimit-limit-requests': '2',
+      'x-ratelimit-limit-tokens': '500',
+      'x-ratelimit-remaining-requests': '0',
+      'Retry-After': '30',
+    });
+    recordKeyUsage('gemini', 'gemini-3.5-flash-lite', sampleSecret, 120);
+    recordKeyUsage('gemini', 'gemini-3.5-flash-lite', sampleSecret, 100);
+    learnRateLimitFromHeaders('gemini', 'gemini-3.5-flash-lite', sampleSecret, headers);
+    assert.equal(isKeyAvailable('gemini', 'gemini-3.5-flash-lite', sampleSecret), false);
 
-  // 3. Answer audit & Fact journal
-  recordAnswerAudit({ provider: 'gemini', model: 'gemini-3.5-flash-lite', durationMs: 250, statusCode: 200, profile: 'rapid' });
-  const ansHist = getAnswerHistory(5);
-  assert.equal(ansHist.length > 0, true);
-  assert.equal(ansHist[0].provider, 'gemini');
+    // 3. Persist quotas to DB, clear memory (simulate restart), reload
+    const persisted = await flushKeyQuotasToDb();
+    assert.equal(persisted, true);
+    resetKeyQuotasForTest();
+    assert.equal(getKeyDiagnosticsList().length, 0);
+    await initKeyQuotaManager();
+    const afterRestart = getKeyDiagnosticsList().find((d) => d.provider === 'gemini');
+    assert.ok(afterRestart);
+    assert.equal(afterRestart.requestsDay, 2);
+    assert.equal(afterRestart.limitRequestsMinute, 2);
+    assert.equal(afterRestart.inCooldown, true);
+    assert.ok(afterRestart.resetAtLabel);
+    assert.ok(getEarliestAiResetLabel());
 
-  recordFactJournal({ actor: 'Bau', toolName: 'safePatch', resultSummary: 'Modificat cu succes 1 fișier' });
-  const facts = getFactJournal(5);
-  assert.equal(facts.length > 0, true);
-  assert.equal(facts[0].actor, 'Bau');
+    // 4. All-AIs-down alert includes estimated reset hour
+    const alertMsg = formatAllAisDownAlertMessage('gemini: 429');
+    assert.ok(alertMsg.includes('reset estimat'));
+    assert.ok(alertMsg.includes('gemini: 429'));
 
-  // 4. Voice recognition & Ultron mode
-  const audioBuf = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]);
-  await setOwnerVoiceFingerprint(audioBuf);
-  const verMatch = verifyIncomingVoice(audioBuf);
-  assert.equal(verMatch.recognized, true);
+    // 5. Full quota check prevents using exhausted key
+    setKeyQuotaLimits('groq', 'llama-3.3-70b-versatile', 'fake-groq-key-1', { limitReqDay: 1 });
+    recordKeyUsage('groq', 'llama-3.3-70b-versatile', 'fake-groq-key-1', 50);
+    assert.equal(isKeyAvailable('groq', 'llama-3.3-70b-versatile', 'fake-groq-key-1'), false);
 
-  const alienBuf = Buffer.from([99, 88, 77, 66, 55, 44, 33, 22, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
-  const verAlien = verifyIncomingVoice(alienBuf);
-  // Alien voice should not match or should be flagged
-  assert.equal(verAlien.recognized, false);
+    // 6. Routing profiles contain ONLY real registry models (no invented names)
+    const rapidModels = getProfileModelChain('rapid');
+    const desteptModels = getProfileModelChain('destept');
+    const pozeModels = getProfileModelChain('poze');
+    assert.ok(rapidModels.some((m) => m.includes('gemini-3.5-flash-lite')));
+    assert.ok(desteptModels.length > 0);
+    assert.ok(pozeModels.some((m) => m.includes('imagen-3.0-generate-002')));
+    assert.ok(!rapidModels.includes('groq-llama3'));
+    assert.ok(!desteptModels.includes('github-gpt-4o'));
+    assert.ok(!desteptModels.includes('openrouter-claude-3-5-sonnet'));
+    assert.equal(getProfileRouteChain('rapid')[0].providerId, 'gemini');
 
-  await setUltronVoiceMode(true);
-  assert.equal(applyUltronVoiceToneIfNeeded('Sistem gata'), '[Ultron Voice Active]: Sistem operațional. Sistem gata');
-  await setUltronVoiceMode(false);
-  assert.equal(applyUltronVoiceToneIfNeeded('Sistem gata'), 'Sistem gata');
+    // 7. Sticky session stays on same AI within 30m and provides redacted handover summary on switch
+    const sKey = 'wa:test-contact';
+    recordStickyMessage(sKey, 'user', 'Salut cu parola mea e secret123', 'gemini');
+    recordStickyMessage(sKey, 'assistant', 'Bună!', 'gemini');
+    const sameAi = getStickySessionAi(sKey, 'rapid', Date.now(), ['gemini', 'groq']);
+    assert.equal(sameAi.providerId, 'gemini');
+    assert.equal(sameAi.switched, false);
+    const switchedAi = getStickySessionAi(sKey, 'rapid', Date.now(), ['groq']);
+    assert.equal(switchedAi.switched, true);
+    assert.ok((switchedAi.summaryContext || '').includes('[ASCUNS]'));
+    assert.ok(!(switchedAi.summaryContext || '').includes('secret123'));
 
-  // 5. Secret redactor before AI / logs
-  const rawSecretPrompt = 'Conectat cu cheia AIzaSyFakeGeminiKey999999999 și tokenul ghp_TestGithubToken123456789.';
-  const redacted = redactSecretsBeforeAi(rawSecretPrompt);
-  assert.ok(!redacted.includes('AIzaSyFakeGeminiKey999999999'));
-  assert.ok(!redacted.includes('ghp_TestGithubToken123456789'));
-  assert.ok(redacted.includes('[ASCUNS]'));
-
-  // 6. Zrok log sanitization for ?token=, Basic auth, user:pass@
-  const zrokDirtyLog = 'Starting agent with ?token=zrok_secret_token_abc123 and basic-auth user:mysecretpass@localhost or --token=foo';
-  const zrokClean = sanitizeZrokLogLine(zrokDirtyLog, ['zrok_secret_token_abc123']);
-  assert.ok(!zrokClean.includes('zrok_secret_token_abc123'));
-  assert.ok(!zrokClean.includes('mysecretpass'));
-  assert.ok(zrokClean.includes('[ASCUNS]'));
+    // 8. Real answer audit & fact journal persist across simulated restart
+    recordAnswerAudit({ provider: 'groq', model: 'llama-3.3-70b-versatile', durationMs: 190, statusCode: 200, profile: 'rapid' });
+    recordFactJournal('Bau', 'safePatch', 'Propunere cu Bearer topsecrettoken999');
+    await flushJournalsToDb();
+    resetJournalsForTest();
+    await initActionFactJournal();
+    const ans = getAnswerHistory(5);
+    assert.equal(ans[0].provider, 'groq');
+    assert.equal(ans[0].profile, 'rapid');
+    assert.notEqual(ans[0].provider, 'world-ai');
+    assert.notEqual(ans[0].profile, 'standard');
+    assert.ok(getAnswerHistoryByProvider(5).groq?.length === 1);
+    const facts = getFactJournal(5);
+    assert.equal(facts[0].actor, 'Bau');
+    assert.ok(!facts[0].resultSummary.includes('topsecrettoken999'));
+    assert.ok(formatFactJournalForTelegram(5).includes('Bau'));
+  } finally {
+    __setSettingsAdapterForTest(null);
+    __clearMemorySettingsForTest();
+    resetKeyQuotasForTest();
+    resetStickySessionsForTest();
+    resetJournalsForTest();
+  }
 });
+
+test('Points 6, 8, 9, 10: Telegram /voce, /fapte, /creatie owner-only & weak check, Ultron style without literal tag, secret redaction on council & transcription, zrok token-less scrubbing & 401 failover', async () => {
+  const sentMessages: Array<{ chatId: string; text: string }> = [];
+  const origSendText = telegramManager.sendTextMessage.bind(telegramManager);
+  (telegramManager as any).sendTextMessage = async (chatId: string, text: string) => {
+    sentMessages.push({ chatId: String(chatId), text: String(text) });
+    return true;
+  };
+
+  let creatieCalls = 0;
+  let factsCalls = 0;
+  telegramManager.configureForTest({
+    ownerChatId: '111222333',
+    enabled: true,
+    hooks: {
+      onChatReply: async () => ({ text: 'ok', modelUsed: 'gemini', durationMs: 10 }),
+      onStopCommand: async () => 'stopped',
+      onStartCommand: async () => 'started',
+      onStatusCommand: async () => 'status',
+      onTeamCommand: async () => 'team',
+      onVerdictCommand: async () => 'verdict',
+      onSummaryCommand: async () => 'summary',
+      onApproveCycle: async () => ({ ok: true, message: 'ok' }),
+      onRejectCycle: async () => ({ ok: true, message: 'ok' }),
+      onVoiceCommand: async ({ subcommand }) => {
+        if (subcommand === 'ultron') {
+          await setUltronVoiceMode(true);
+          return { reply: `ultron on. ${WEAK_VOICE_CHECK_DISCLAIMER}` };
+        }
+        if (subcommand === 'normal') {
+          await setUltronVoiceMode(false);
+          return { reply: 'normal on' };
+        }
+        return { reply: WEAK_VOICE_CHECK_DISCLAIMER, awaitNextAudio: subcommand === 'invata' };
+      },
+      onLearnVoiceAudio: async ({ audioBuffer }) => {
+        await setOwnerVoiceFingerprint(audioBuffer);
+        return `salvat local. ${WEAK_VOICE_CHECK_DISCLAIMER}`;
+      },
+      verifyVoiceBuffer: (buf) => verifyIncomingVoice(buf),
+      onFactsCommand: async () => {
+        factsCalls += 1;
+        return formatFactJournalForTelegram(10);
+      },
+      onCreatieCommand: async ({ subcommand }) => {
+        creatieCalls += 1;
+        return `creatie:${subcommand}`;
+      },
+    },
+  });
+
+  try {
+    // Non-owner rejected for /voce, /fapte, /creatie
+    for (const cmd of ['/voce invata', '/voce sterge', '/voce ultron', '/fapte', '/creatie start']) {
+      sentMessages.length = 0;
+      await telegramManager.handleIncomingUpdateForTest({
+        message: { chat: { id: 999888777 }, from: { first_name: 'Strain' }, text: cmd },
+      });
+      assert.ok(sentMessages.some((m) => m.text.includes('doar pentru contul proprietarului')));
+    }
+    assert.equal(factsCalls, 0);
+    assert.equal(creatieCalls, 0);
+
+    // Owner allowed for /voce ultron, /fapte, /creatie
+    sentMessages.length = 0;
+    await telegramManager.handleIncomingUpdateForTest({
+      message: { chat: { id: 111222333 }, from: { first_name: 'Alexandru' }, text: '/voce ultron' },
+    });
+    assert.ok(sentMessages.some((m) => m.text.includes('verificare slabă')));
+    const ultronOut = applyUltronVoiceToneIfNeeded('Sistem gata');
+    assert.ok(!ultronOut.includes('[Ultron Voice Active]'));
+    assert.ok(ultronOut.includes('Sistem gata'));
+
+    await setUltronVoiceMode(false);
+    assert.equal(applyUltronVoiceToneIfNeeded('Sistem gata'), 'Sistem gata');
+
+    // Weak voice check blocks unrecognized voice buffer
+    const ownerBuf = Buffer.alloc(64, 7);
+    await setOwnerVoiceFingerprint(ownerBuf);
+    assert.equal(verifyIncomingVoice(ownerBuf).recognized, true);
+    const badBuf = Buffer.alloc(200, 99);
+    const badCheck = verifyIncomingVoice(badBuf);
+    assert.equal(badCheck.recognized, false);
+    assert.ok(badCheck.reason?.includes('verificare slabă'));
+    await clearOwnerVoiceFingerprint();
+    assert.equal(verifyIncomingVoice(badBuf).recognized, true);
+
+    await telegramManager.handleIncomingUpdateForTest({
+      message: { chat: { id: 111222333 }, from: { first_name: 'Alexandru' }, text: '/fapte' },
+    });
+    assert.equal(factsCalls, 1);
+
+    await telegramManager.handleIncomingUpdateForTest({
+      message: { chat: { id: 111222333 }, from: { first_name: 'Alexandru' }, text: '/creatie start' },
+    });
+    assert.equal(creatieCalls, 1);
+
+    // Secret redaction covers Bearer, Basic, and natural-language Romanian password
+    const dirty = 'Authorization: Bearer my.secret.jwt.token și Basic dXNlcjpwYXNzMTIz și parola mea e supersecret99!';
+    const clean = redactSecretsBeforeAi(dirty);
+    assert.ok(!clean.includes('my.secret.jwt.token'));
+    assert.ok(!clean.includes('dXNlcjpwYXNzMTIz'));
+    assert.ok(!clean.includes('supersecret99'));
+    assert.ok(clean.includes('[ASCUNS]'));
+
+    // Council AI redacts secrets BEFORE reaching the AI client
+    let capturedCouncilPrompt = '';
+    const prevKey = process.env.GEMINI_API_KEY_1;
+    process.env.GEMINI_API_KEY_1 = 'AIzaSyFakeTestCouncilKey99999999';
+    __setGeminiClientFactoryForTest((() => ({
+      models: {
+        async generateContent(args: any) {
+          capturedCouncilPrompt = JSON.stringify(args);
+          return { text: 'OK analiza.' };
+        },
+      },
+    })) as any);
+    try {
+      await runAutonomousAiCouncilReview({
+        diagnosisContext: 'Eroare cu Bearer leakedCouncilTok123 și parola mea e councilpass77',
+        ai: null,
+        unavailableIds: new Set<string>(),
+      });
+      assert.ok(!capturedCouncilPrompt.includes('leakedCouncilTok123'));
+      assert.ok(!capturedCouncilPrompt.includes('councilpass77'));
+    } finally {
+      __setGeminiClientFactoryForTest(null);
+      if (prevKey === undefined) delete process.env.GEMINI_API_KEY_1;
+      else process.env.GEMINI_API_KEY_1 = prevKey;
+    }
+
+    // Transcription redacts promptHint before reaching AI
+    let capturedTransPrompt = '';
+    const prevKey2 = process.env.GEMINI_API_KEY_1;
+    process.env.GEMINI_API_KEY_1 = 'AIzaSyFakeTestTransKey999999999';
+    __setGeminiClientFactoryForTest((() => ({
+      models: {
+        async generateContent(args: any) {
+          capturedTransPrompt = JSON.stringify(args);
+          return { text: 'Salut' };
+        },
+      },
+    })) as any);
+    try {
+      await routeAudioTranscription({
+        audioBuffer: Buffer.from([1, 2, 3, 4]),
+        mimeType: 'audio/ogg',
+        promptHint: 'Cheie Basic c2VjcmV0OnBhc3M= și parola mea e voicepass44',
+        ai: null,
+      });
+      assert.ok(!capturedTransPrompt.includes('c2VjcmV0OnBhc3M='));
+      assert.ok(!capturedTransPrompt.includes('voicepass44'));
+    } finally {
+      __setGeminiClientFactoryForTest(null);
+      if (prevKey2 === undefined) delete process.env.GEMINI_API_KEY_1;
+      else process.env.GEMINI_API_KEY_1 = prevKey2;
+    }
+
+    // Zrok log sanitization WITHOUT extraSecrets list hides ?token=, Basic, user:parola@ while keeping clean public URL
+    const dirtyZrok = 'Tunnel https://demo.shares.zrok.io/app?token=rawQueryTok999 ready; proxy https://admin:secretPass@127.0.0.1:8080 header Basic YWJjOjEyMw==';
+    const cleanZrok = sanitizeZrokLogLine(dirtyZrok, []);
+    assert.ok(!cleanZrok.includes('rawQueryTok999'));
+    assert.ok(!cleanZrok.includes('secretPass'));
+    assert.ok(!cleanZrok.includes('YWJjOjEyMw=='));
+    assert.ok(cleanZrok.includes('https://demo.shares.zrok.io/app?token=[ASCUNS]'));
+
+    // Zrok enable with 401 fails over to Cloudflare when fallbackPort is passed
+    let cfStarted = false;
+    const fbRes = await enableZrok('fake-zrok-token-401', 'test-env', {
+      fallbackPort: 3000,
+      execFn: async (args) => {
+        if (args[0] === 'enable') throw new Error("401 unauthorized; check the account token");
+        return { stdout: '', stderr: '' };
+      },
+      isCfConfigured: () => true,
+      startCfFallback: async (_p, reason) => {
+        cfStarted = true;
+        return {
+          binaryInstalled: true,
+          version: null,
+          isEnabled: false,
+          isRunning: true,
+          publicUrl: 'https://demo.trycloudflare.com',
+          tunnelProvider: 'cloudflare',
+          fallbackNotice: reason,
+          customName: 'whatsomni',
+          autoStart: true,
+          hasToken: false,
+          maskedToken: null,
+          hasBasicAuth: false,
+          error: null,
+          errorAt: null,
+          logs: [],
+        };
+      },
+    });
+    assert.equal(cfStarted, true);
+    assert.equal(fbRes.tunnelProvider, 'cloudflare');
+  } finally {
+    (telegramManager as any).sendTextMessage = origSendText;
+    telegramManager.configureForTest({ hooks: null, ownerChatId: null, enabled: false });
+    clearZrokAuthPause();
+  }
+});
+
+test('Point 12: Experimentul clasei, Fiica clasei local Markov model, Nunta clasei movement, pause isolation, budget caps, secret scrubbing & owner-only invitation', async () => {
+  __clearMemorySettingsForTest();
+  const expStore = new Map<string, string>();
+  __setSettingsAdapterForTest({
+    async readFromDb(k: string) {
+      return expStore.get(k) ?? null;
+    },
+    async writeToDb(k: string, v: string) {
+      expStore.set(k, v);
+    },
+  });
+  resetClassroomExperimentForTest();
+  await initClassroomExperiment([
+    { id: 'gemini', name: 'Gemini' },
+    { id: 'groq', name: 'Groq' },
+    { id: 'github', name: 'GitHub' },
+  ]);
+
+  const initialState = getExperimentStatus();
+  const initialGemini = initialState.agents.find((a) => a.id === 'ai:gemini')!;
+  const startX = initialGemini.x;
+  const startY = initialGemini.y;
+
+  // 1. Paused round makes ZERO AI calls and does NOT move agents
+  let calls = 0;
+  const pausedRound = await runExperimentRound({
+    configuredAis: [{ id: 'gemini', name: 'Gemini' }],
+    callAgentAi: async ({ providerId }) => {
+      calls += 1;
+      return { ok: true, text: 'Nu ar trebui să ruleze', providerId };
+    },
+  });
+  assert.equal(pausedRound.ok, false);
+  assert.equal(calls, 0);
+  assert.equal(getExperimentStatus().agents.find((a) => a.id === 'ai:gemini')!.x, startX);
+
+  // 2. Start round: enforces budget/message cap, scrubs secrets, stores real author, trains Fiica clasei from saved poem
+  await startExperiment([
+    { id: 'gemini', name: 'Gemini' },
+    { id: 'groq', name: 'Groq' },
+    { id: 'github', name: 'GitHub' },
+  ]);
+  const r1 = await runExperimentRound({
+    configuredAis: [
+      { id: 'gemini', name: 'Gemini' },
+      { id: 'groq', name: 'Groq' },
+      { id: 'github', name: 'GitHub' },
+    ],
+    budgetLimitOverride: 2,
+    maxMessagesOverride: 3,
+    callAgentAi: async ({ providerId, kind }) => {
+      calls += 1;
+      if (kind === 'poezie') {
+        return { ok: true, text: 'Stele blânde peste clasă lumina prieteniei crește cu parola mea e ascunsa123', providerId };
+      }
+      return { ok: true, text: 'Salut colegi! Bearer tokensecret999', providerId };
+    },
+  });
+  assert.equal(r1.budgetUsedInRound, 2);
+  assert.equal(r1.messagesAdded, 2);
+  assert.ok(r1.stoppedReason?.includes('Bugetul separat'));
+  const boardJson = JSON.stringify(r1.board);
+  assert.ok(!boardJson.includes('ascunsa123'));
+  assert.ok(!boardJson.includes('tokensecret999'));
+  assert.ok(r1.board.some((b) => b.authorName === 'Gemini' && b.kind === 'poezie'));
+
+  // 3. Fiica clasei answers locally from saved poem with ZERO AI calls & honest disclaimer
+  trainFiicaClaseiFromPoems(['Stele blânde peste clasă lumina prieteniei crește mereu']);
+  const callsBeforeFiica = calls;
+  const fiicaRes = askFiicaClasei('stele');
+  assert.equal(fiicaRes.aiCallsUsed, 0);
+  assert.equal(calls, callsBeforeFiica);
+  assert.ok(fiicaRes.disclaimer.includes('nu este un AI mare'));
+  assert.ok(fiicaRes.disclaimer.includes('nu este viu'));
+  assert.ok(fiicaRes.reply.includes(FIICA_HONEST_DISCLAIMER));
+
+  // 4. Owner moves on Nunta clasei map; pause stops future agent movement & rounds
+  const ownerAfterMove = await moveOwnerOnMap(1, 0);
+  assert.equal(ownerAfterMove.x, 6);
+  assert.equal(ownerAfterMove.y, 1);
+
+  await pauseExperiment('Pauză test');
+  const posAfterPause = getExperimentStatus().agents.find((a) => a.id === 'ai:gemini')!;
+  const afterPauseRound = await runExperimentRound({
+    configuredAis: [{ id: 'gemini', name: 'Gemini' }],
+    callAgentAi: async ({ providerId }) => {
+      calls += 1;
+      return { ok: true, text: 'nu rulează', providerId };
+    },
+  });
+  assert.equal(afterPauseRound.ok, false);
+  assert.equal(calls, callsBeforeFiica);
+  assert.equal(getExperimentStatus().agents.find((a) => a.id === 'ai:gemini')!.x, posAfterPause.x);
+  assert.equal(getExperimentStatus().agents.find((a) => a.id === 'ai:gemini')!.y, posAfterPause.y);
+
+  // 5. 429 stops round honestly with error code & hour
+  await startExperiment([{ id: 'gemini', name: 'Gemini' }]);
+  const r429 = await runExperimentRound({
+    configuredAis: [{ id: 'gemini', name: 'Gemini' }],
+    callAgentAi: async ({ providerId }) => ({ ok: false, text: '', providerId, statusCode: 429, error: 'Too many requests' }),
+  });
+  assert.equal(r429.ok, false);
+  assert.ok(r429.stoppedReason?.includes('429'));
+
+  // 6. Owner-only invitation
+  const inv = await createOwnerInvitation('Invitație privată pentru proprietar');
+  assert.equal(inv.ownerOnly, true);
+  assert.ok(formatExperimentStatusForTelegram().includes('Experimentul clasei'));
+  assert.ok(startY >= 0);
+  __setSettingsAdapterForTest(null);
+  __clearMemorySettingsForTest();
+});
+

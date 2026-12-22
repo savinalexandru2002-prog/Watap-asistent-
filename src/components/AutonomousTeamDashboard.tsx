@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { authedFetch } from '../lib/authedFetch.ts';
+import { ClassroomExperimentPanel } from './ClassroomExperimentPanel.tsx';
 
 export interface SubsystemLight {
   light?: 'green' | 'yellow' | 'red';
@@ -1884,6 +1885,7 @@ export function AutonomousTeamDashboard() {
           </div>
         </div>
       )}
+      <ClassroomExperimentPanel />
     </div>
   );
 }

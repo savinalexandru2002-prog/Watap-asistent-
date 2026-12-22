@@ -134,6 +134,11 @@ export interface TelegramHooks {
   onRejectCycle: (cycleId: string) => Promise<{ ok: boolean; message: string }>;
   onApproveGithubUpdate?: (params: { sha: string; senderName: string; chatId: string }) => Promise<{ ok: boolean; message: string; rolledBack?: boolean }>;
   onRejectGithubUpdate?: (params: { sha: string; senderName: string; chatId: string }) => Promise<{ ok: boolean; message: string }>;
+  onVoiceCommand?: (params: { subcommand: string; senderName: string; chatId: string }) => Promise<{ reply: string; awaitNextAudio?: boolean }>;
+  onLearnVoiceAudio?: (params: { audioBuffer: Buffer; senderName: string; chatId: string }) => Promise<string>;
+  verifyVoiceBuffer?: (audioBuffer: Buffer) => { recognized: boolean; hasFingerprint: boolean; reason?: string; disclaimer: string };
+  onFactsCommand?: () => Promise<string>;
+  onCreatieCommand?: (params: { subcommand: string; senderName: string; chatId: string }) => Promise<string>;
 }
 
 const TELEGRAM_COMMANDS_LIST = [
@@ -149,6 +154,9 @@ const TELEGRAM_COMMANDS_LIST = [
   { command: '/echipa', description: 'Scara ierarhică și activitatea echipei azi', ownerOnly: true },
   { command: '/verdict', description: 'Ultimul verdict Remy și justificarea', ownerOnly: true },
   { command: '/rezumat', description: 'Rezumatul zilnic complet în română', ownerOnly: true },
+  { command: '/fapte', description: 'Jurnalul faptelor și uneltelor folosite de Bau/Clasa AI', ownerOnly: true },
+  { command: '/voce', description: 'Amprentă vocală locală slabă și stil: invata/sterge/ultron/normal', ownerOnly: true },
+  { command: '/creatie', description: 'Experimentul clasei: start/pauza/status/invita', ownerOnly: true },
   { command: '/memento', description: 'Creează un memento (ex: /memento mâine la 9 să sun...)', ownerOnly: true },
   { command: '/secret', description: 'Codează/decodează în Alfabetul Militar (L\'Alphabet Militaire)', ownerOnly: true },
   { command: '/scrie', description: 'Rescrie un fișier de cod: /scrie cale\\n[cod]', ownerOnly: true },
@@ -251,12 +259,14 @@ class TelegramManager {
   private ownerPairingCode: string | null = null;
   private ownerPairingExpiresAt: number = 0;
   private lastPendingApproval: { kind: 'cycle' | 'rewrite'; id: string } | null = null;
+  private awaitingVoiceLearn: { chatId: string; expiresAt: number } | null = null;
 
   public resetAlertStateForTest(): void {
     this.activeIncidents.clear();
     this.alertCooldowns.clear();
     this.incidentSyncChain = Promise.resolve();
     this.lastPendingApproval = null;
+    this.awaitingVoiceLearn = null;
   }
 
   public configureForTest(params: { hooks: TelegramHooks | null; ownerChatId: string | null; enabled?: boolean }): void {
@@ -264,6 +274,7 @@ class TelegramManager {
     this.persistedOwnerChatId = params.ownerChatId;
     this.enabledByAdmin = params.enabled ?? true;
     this.lastPendingApproval = null;
+    this.awaitingVoiceLearn = null;
   }
 
   public getLastPendingApproval(): { kind: 'cycle' | 'rewrite'; id: string } | null {
@@ -929,7 +940,7 @@ class TelegramManager {
         return;
       }
 
-      if (hasAudio && this.hooks.onAudioReply) {
+      if (hasAudio) {
         const src = voiceObj || audioObj || docObj;
         const fileSize = typeof src?.file_size === 'number' ? src.file_size : undefined;
         const durationSeconds = typeof src?.duration === 'number' ? src.duration : undefined;
@@ -938,6 +949,55 @@ class TelegramManager {
           await this.sendTextMessage(chatId, dl.error || 'Nu am putut descărca fișierul audio.');
           return;
         }
+
+        // Check if owner asked to learn voice (either via caption "/voce invata" or pending next voice note)
+        const wantsLearnVoice =
+          /^\/voce(?:@[A-Za-z0-9_]+)?\s+invat[aă]\b/i.test(caption.trim()) ||
+          Boolean(this.awaitingVoiceLearn && this.awaitingVoiceLearn.chatId === chatId && this.awaitingVoiceLearn.expiresAt > Date.now());
+        if (wantsLearnVoice && this.hooks.onLearnVoiceAudio) {
+          this.awaitingVoiceLearn = null;
+          const learnReply = await this.hooks.onLearnVoiceAudio({
+            audioBuffer: dl.buffer,
+            senderName,
+            chatId,
+          });
+          await this.sendTextMessage(chatId, learnReply);
+          this.addLog({
+            timestamp: new Date().toISOString(),
+            chatId: maskChatId(chatId) || 'owner',
+            senderName,
+            username,
+            isOwner: true,
+            direction: 'in',
+            action: 'command',
+            incomingText: '[Audio Telegram — învățare amprentă locală]',
+            replyText: learnReply,
+            durationMs: Date.now() - t0,
+          });
+          return;
+        }
+
+        // Local weak voice verification (fingerprint never leaves server and is never sent to AI)
+        const voiceCheck = this.hooks.verifyVoiceBuffer ? this.hooks.verifyVoiceBuffer(dl.buffer) : null;
+        if (voiceCheck && voiceCheck.hasFingerprint && !voiceCheck.recognized) {
+          const blockedMsg = voiceCheck.reason || `Voce nerecunoscută — comenzile de control sunt blocate. ${voiceCheck.disclaimer}`;
+          await this.sendTextMessage(chatId, blockedMsg);
+          this.addLog({
+            timestamp: new Date().toISOString(),
+            chatId: maskChatId(chatId) || 'owner',
+            senderName,
+            username,
+            isOwner: true,
+            direction: 'in',
+            action: 'command_denied',
+            incomingText: '[Audio Telegram — voce nerecunoscută, control blocat]',
+            replyText: blockedMsg,
+            durationMs: Date.now() - t0,
+          });
+          return;
+        }
+
+        if (!this.hooks.onAudioReply) return;
         const mimeType = String(src?.mime_type || (voiceObj ? 'audio/ogg' : 'audio/mpeg'));
         const filename = String(src?.file_name || dl.filePath?.split('/').pop() || (voiceObj ? 'voice.ogg' : 'audio.mp3'));
         const aiRes = await this.hooks.onAudioReply({
@@ -1055,6 +1115,10 @@ class TelegramManager {
         '/echipa',
         '/verdict',
         '/rezumat',
+        '/fapte',
+        '/voce',
+        '/creatie',
+        '/creație',
         '/memento',
         '/secret',
         '/scrie',
@@ -1185,7 +1249,27 @@ class TelegramManager {
         else if (normalizedCmd === '/echipa') reply = await this.hooks.onTeamCommand();
         else if (normalizedCmd === '/verdict') reply = await this.hooks.onVerdictCommand();
         else if (normalizedCmd === '/rezumat') reply = await this.hooks.onSummaryCommand();
-        else if (normalizedCmd === '/memento') {
+        else if (normalizedCmd === '/fapte') {
+          reply = this.hooks.onFactsCommand
+            ? await this.hooks.onFactsCommand()
+            : 'Jurnalul faptelor nu este configurat în server.';
+        } else if (normalizedCmd === '/voce') {
+          const sub = text.replace(/^\/voce(?:@[A-Za-z0-9_]+)?\s*/i, '').trim().toLowerCase();
+          if (this.hooks.onVoiceCommand) {
+            const vRes = await this.hooks.onVoiceCommand({ subcommand: sub, senderName, chatId });
+            reply = vRes.reply;
+            if (vRes.awaitNextAudio) {
+              this.awaitingVoiceLearn = { chatId, expiresAt: Date.now() + 2 * 60_000 };
+            }
+          } else {
+            reply = 'Modulul vocal nu este configurat în server.';
+          }
+        } else if (normalizedCmd === '/creatie' || normalizedCmd === '/creație') {
+          const sub = text.replace(/^\/crea[tț]ie(?:@[A-Za-z0-9_]+)?\s*/i, '').trim().toLowerCase();
+          reply = this.hooks.onCreatieCommand
+            ? await this.hooks.onCreatieCommand({ subcommand: sub, senderName, chatId })
+            : 'Experimentul clasei nu este configurat în server.';
+        } else if (normalizedCmd === '/memento') {
           const remReply = this.hooks.onCreateReminder
             ? await this.hooks.onCreateReminder({ text, senderName, chatId })
             : null;

@@ -2,72 +2,227 @@ import { redactSecretsBeforeAi } from './secretRedactor.ts';
 
 export type RoutingProfileName = 'rapid' | 'destept' | 'poze';
 
+export interface ProfileRouteStep {
+  providerId: string;
+  model: string;
+}
+
 interface StickySession {
-  aiId: string;
-  provider: string;
+  providerId: string;
+  modelId: string;
   lastActiveAt: number;
   recentMessages: Array<{ role: 'user' | 'assistant'; text: string }>;
 }
 
 const stickySessions = new Map<string, StickySession>();
-const STICKY_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
+export const STICKY_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
 
-export function getProfileModelChain(profile: RoutingProfileName): string[] {
+/**
+ * REAL provider/model chains matching the registry in worldAiOrchestrator.ts.
+ * Gemini remains first with gemini-3.5-flash-lite, then gemini-3.8-flash.
+ * No invented model names.
+ * - rapid: fast WhatsApp & Telegram replies
+ * - destept: Bau & Clasa AI (separate order/preference so Bau doesn't burn the rapid chain first)
+ * - poze: media generation/vision
+ */
+export function getProfileRouteChain(profile: RoutingProfileName): ProfileRouteStep[] {
   switch (profile) {
     case 'rapid':
-      return ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'groq-llama3', 'github-gpt-4o-mini'];
+      return [
+        { providerId: 'gemini', model: 'gemini-3.5-flash-lite' },
+        { providerId: 'groq', model: 'llama-3.3-70b-versatile' },
+        { providerId: 'cerebras', model: 'llama-3.3-70b' },
+        { providerId: 'gemini', model: 'gemini-3.8-flash' },
+        { providerId: 'github', model: 'openai/gpt-4o-mini' },
+        { providerId: 'openrouter', model: 'openai/gpt-4o-mini' },
+        { providerId: 'ollama', model: 'llama3' },
+        { providerId: 'huggingface', model: 'Qwen/Qwen2.5-72B-Instruct' },
+        { providerId: 'openai', model: 'gpt-4o-mini' },
+        { providerId: 'deepseek', model: 'deepseek-chat' },
+        { providerId: 'xai', model: 'grok-3-mini' },
+        { providerId: 'opensource', model: 'openai' },
+      ];
     case 'destept':
-      return ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'github-gpt-4o', 'openrouter-claude-3-5-sonnet'];
+      return [
+        { providerId: 'claude', model: 'claude-3-7-sonnet-latest' },
+        { providerId: 'deepseek', model: 'deepseek-chat' },
+        { providerId: 'mistral', model: 'mistral-large-latest' },
+        { providerId: 'github', model: 'openai/gpt-4o' },
+        { providerId: 'openrouter', model: 'openai/gpt-4o-mini' },
+        { providerId: 'gemini', model: 'gemini-3.8-flash' },
+        { providerId: 'gemini', model: 'gemini-3.5-flash-lite' },
+        { providerId: 'openai', model: 'gpt-4o-mini' },
+        { providerId: 'groq', model: 'llama-3.3-70b-versatile' },
+        { providerId: 'cerebras', model: 'llama-3.3-70b' },
+        { providerId: 'huggingface', model: 'Qwen/Qwen2.5-72B-Instruct' },
+        { providerId: 'ollama', model: 'llama3' },
+        { providerId: 'xai', model: 'grok-3-mini' },
+        { providerId: 'opensource', model: 'openai' },
+      ];
     case 'poze':
-      return ['pollinations-flux', 'gemini-2.5-flash', 'openrouter-flux-schnell'];
+      return [
+        { providerId: 'gemini', model: 'imagen-3.0-generate-002' },
+        { providerId: 'openai', model: 'gpt-image-1' },
+        { providerId: 'huggingface', model: 'black-forest-labs/FLUX.1-schnell' },
+        { providerId: 'opensource', model: 'flux' },
+      ];
     default:
-      return ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+      return [
+        { providerId: 'gemini', model: 'gemini-3.5-flash-lite' },
+        { providerId: 'gemini', model: 'gemini-3.8-flash' },
+      ];
   }
 }
 
-export function getStickySessionAi(conversationKey: string, profile: RoutingProfileName): { aiId: string; summaryContext?: string } {
-  const now = Date.now();
-  const session = stickySessions.get(conversationKey);
-  const chain = getProfileModelChain(profile);
+export function getProfileProviderOrder(profile: RoutingProfileName): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const step of getProfileRouteChain(profile)) {
+    if (!seen.has(step.providerId)) {
+      seen.add(step.providerId);
+      out.push(step.providerId);
+    }
+  }
+  return out;
+}
 
-  if (session && now - session.lastActiveAt < STICKY_TIMEOUT_MS && chain.includes(session.aiId)) {
-    session.lastActiveAt = now;
-    return { aiId: session.aiId };
+export function getProfileModelChain(profile: RoutingProfileName): string[] {
+  return getProfileRouteChain(profile).map((s) => `${s.providerId}/${s.model}`);
+}
+
+export function resetStickySessionsForTest(): void {
+  stickySessions.clear();
+}
+
+export function getStickySessionAi(
+  conversationKey: string,
+  profile: RoutingProfileName,
+  now: number = Date.now(),
+  availableProviderIds?: string[]
+): {
+  aiId: string;
+  providerId: string;
+  modelId: string;
+  switched: boolean;
+  summaryContext?: string;
+} {
+  const chain = getProfileRouteChain(profile);
+  const filteredChain =
+    availableProviderIds && availableProviderIds.length > 0
+      ? chain.filter((c) => availableProviderIds.includes(c.providerId))
+      : chain;
+  const effectiveChain = filteredChain.length > 0 ? filteredChain : chain;
+
+  const session = stickySessions.get(conversationKey);
+
+  // Keep conversation sticky on same AI for ~30 minutes if still valid for this profile/availability
+  if (session && now - session.lastActiveAt < STICKY_TIMEOUT_MS) {
+    const matchInChain = effectiveChain.find(
+      (c) => c.providerId === session.providerId && (!availableProviderIds || availableProviderIds.includes(c.providerId))
+    );
+    if (matchInChain) {
+      session.lastActiveAt = now;
+      return {
+        aiId: `${session.providerId}/${session.modelId}`,
+        providerId: session.providerId,
+        modelId: session.modelId,
+        switched: false,
+      };
+    }
   }
 
-  // Pick new model from chain
-  const newAiId = chain[0] || 'gemini-3.5-flash-lite';
+  const next = effectiveChain[0] || { providerId: 'gemini', model: 'gemini-3.5-flash-lite' };
+  const prevLabel = session ? `${session.providerId}/${session.modelId}` : null;
+  const nextLabel = `${next.providerId}/${next.model}`;
   let summaryContext: string | undefined;
+  let switched = false;
 
-  if (session && session.aiId !== newAiId && session.recentMessages.length > 0) {
+  if (session && prevLabel !== nextLabel && session.recentMessages.length > 0) {
+    switched = true;
     const joined = session.recentMessages
       .slice(-6)
-      .map((m) => `${m.role === 'user' ? 'Utilizator' : 'Asistent'}: ${m.text}`)
+      .map((m) => `${m.role === 'user' ? 'Utilizator' : 'Asistent'}: ${redactSecretsBeforeAi(m.text).slice(0, 180)}`)
       .join('\n');
-    summaryContext = redactSecretsBeforeAi(`[Rezumat sesiune anterioară pe ${session.aiId}]:\n${joined}`);
+    summaryContext = redactSecretsBeforeAi(
+      `[Predare sesiune anterioară de la ${prevLabel} către ${nextLabel} — rezumat scurt fără secrete]:\n${joined}`
+    );
   }
 
   stickySessions.set(conversationKey, {
-    aiId: newAiId,
-    provider: 'auto',
+    providerId: next.providerId,
+    modelId: next.model,
     lastActiveAt: now,
     recentMessages: session?.recentMessages || [],
   });
 
-  return { aiId: newAiId, summaryContext };
+  return {
+    aiId: nextLabel,
+    providerId: next.providerId,
+    modelId: next.model,
+    switched,
+    summaryContext,
+  };
 }
 
-export function recordStickyMessage(conversationKey: string, role: 'user' | 'assistant', text: string, aiId: string): void {
-  const now = Date.now();
+export function recordStickyMessage(
+  conversationKey: string,
+  role: 'user' | 'assistant',
+  text: string,
+  aiId: string,
+  now: number = Date.now(),
+  providerId?: string
+): string | undefined {
+  const safeText = redactSecretsBeforeAi(String(text || '').slice(0, 500));
+  const splitIdx = aiId.indexOf('/');
+  const resolvedProvider = providerId || (splitIdx > 0 ? aiId.slice(0, splitIdx) : aiId.toLowerCase());
+  const resolvedModel = splitIdx > 0 ? aiId.slice(splitIdx + 1) : aiId;
+
   let session = stickySessions.get(conversationKey);
-  if (!session) {
-    session = { aiId, provider: 'auto', lastActiveAt: now, recentMessages: [] };
-    stickySessions.set(conversationKey, session);
+  let handoverSummary: string | undefined;
+
+  if (session && session.providerId !== resolvedProvider && session.recentMessages.length > 0) {
+    const joined = session.recentMessages
+      .slice(-6)
+      .map((m) => `${m.role === 'user' ? 'Utilizator' : 'Asistent'}: ${m.text.slice(0, 180)}`)
+      .join('\n');
+    handoverSummary = redactSecretsBeforeAi(
+      `[Predare sesiune de la ${session.providerId}/${session.modelId} către ${resolvedProvider}/${resolvedModel}]:\n${joined}`
+    );
   }
-  session.lastActiveAt = now;
-  session.aiId = aiId;
-  session.recentMessages.push({ role, text: redactSecretsBeforeAi(text) });
+
+  if (!session) {
+    session = {
+      providerId: resolvedProvider,
+      modelId: resolvedModel,
+      lastActiveAt: now,
+      recentMessages: [],
+    };
+    stickySessions.set(conversationKey, session);
+  } else {
+    session.providerId = resolvedProvider;
+    session.modelId = resolvedModel;
+    session.lastActiveAt = now;
+  }
+
+  session.recentMessages.push({ role, text: safeText });
   if (session.recentMessages.length > 20) {
     session.recentMessages = session.recentMessages.slice(-20);
   }
+  return handoverSummary;
+}
+
+export function getStickySessionSnapshot(conversationKey: string): {
+  providerId: string;
+  modelId: string;
+  lastActiveAt: number;
+  messageCount: number;
+} | null {
+  const s = stickySessions.get(conversationKey);
+  if (!s) return null;
+  return {
+    providerId: s.providerId,
+    modelId: s.modelId,
+    lastActiveAt: s.lastActiveAt,
+    messageCount: s.recentMessages.length,
+  };
 }

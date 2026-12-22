@@ -1,7 +1,16 @@
 import { GoogleGenAI } from '@google/genai';
 import { redactSecretsBeforeAi } from './secretRedactor.ts';
 import { recordAnswerAudit } from './actionFactJournal.ts';
-import { isKeyAvailable, recordKeyUsage, recordKeyCooldown } from './keyQuotaManager.ts';
+import {
+  isKeyAvailable,
+  recordKeyUsage,
+  recordKeyCooldown,
+  learnRateLimitFromHeaders,
+  getEarliestAiResetLabel,
+  getKeyDiagnosticsList,
+  resetKeyQuotasForTest,
+} from './keyQuotaManager.ts';
+import { getProfileProviderOrder, RoutingProfileName } from './routingProfiles.ts';
 
 export type AiCapability = 'text' | 'vision' | 'audio' | 'image';
 
@@ -151,6 +160,16 @@ export function shouldTriggerAllAisDownAlert(params: {
   return true;
 }
 
+export function formatAllAisDownAlertMessage(baseMessage?: string): string {
+  const msg = baseMessage
+    ? (baseMessage.includes('Alertă Alexia') ? baseMessage : `⚠️ Alertă Alexia: Niciun motor AI configurat nu a răspuns (${baseMessage}).`)
+    : '⚠️ Alertă Alexia: Niciun motor AI configurat nu a răspuns la ultima verificare.';
+  const resetAt = getEarliestAiResetLabel();
+  return resetAt
+    ? `${msg} (reset estimat: ora ${resetAt}).`
+    : msg;
+}
+
 export function sanitizeProviderError(raw: string): string {
   let safe = String(raw || '');
   const tokens = [...getAllGitHubTokens(), ...getAllGeminiKeys()];
@@ -246,6 +265,7 @@ export function resetAllProviderCooldownsForTest(): void {
   geminiQuotaCooldownUntil = 0;
   lastGemini200At = 0;
   lastAudioTranscriptionDiagnostics = [];
+  resetKeyQuotasForTest();
 }
 
 export function extractErrorCodeFromMessage(raw?: string): string | undefined {
@@ -305,6 +325,8 @@ export interface CouncilOpinion {
 export interface WorldAiResult {
   text: string;
   modelUsed: string;
+  providerId?: string;
+  profile?: string;
   routedVia: string;
   enginesUsed: string[];
   opinions?: CouncilOpinion[];
@@ -605,14 +627,48 @@ interface OpenAICallOutcome {
   attemptedCalls?: number;
 }
 
+function inferProviderFromEndpoint(endpoint: string, explicitProvider?: string): string {
+  if (explicitProvider) return explicitProvider.toLowerCase();
+  const l = endpoint.toLowerCase();
+  if (l.includes('models.github.ai') || l.includes('models.inference.ai.azure.com')) return 'github';
+  if (l.includes('openrouter.ai')) return 'openrouter';
+  if (l.includes('api.groq.com')) return 'groq';
+  if (l.includes('api.cerebras.ai')) return 'cerebras';
+  if (l.includes('huggingface.co')) return 'huggingface';
+  if (l.includes('api.openai.com')) return 'openai';
+  if (l.includes('api.deepseek.com')) return 'deepseek';
+  if (l.includes('api.mistral.ai')) return 'mistral';
+  if (l.includes('api.x.ai')) return 'xai';
+  if (l.includes('api.perplexity.ai')) return 'perplexity';
+  if (l.includes('dashscope')) return 'qwen';
+  if (l.includes('cohere')) return 'cohere';
+  if (l.includes('pollinations.ai')) return 'opensource';
+  return 'openai-compat';
+}
+
+function estimateTokensFromStrings(prompt: string, reply?: string | null): number {
+  const chars = (prompt?.length || 0) + (reply?.length || 0);
+  return Math.max(1, Math.ceil(chars / 4));
+}
+
 async function callOpenAICompatibleDetailed(
   endpoint: string,
   apiKey: string | undefined,
   model: string,
   prompt: string,
   systemInstruction?: string,
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string>,
+  providerOverride?: string
 ): Promise<OpenAICallOutcome> {
+  const providerId = inferProviderFromEndpoint(endpoint, providerOverride);
+  const keyVal = apiKey || 'no-key';
+  if (!isKeyAvailable(providerId, model, keyVal)) {
+    return { text: null, status: 429, error: `Cheie ${providerId}/${model} în pauză sau limită atinsă`, attemptedCalls: 0 };
+  }
+
+  const safePrompt = redactSecretsBeforeAi(prompt);
+  const safeSys = systemInstruction ? redactSecretsBeforeAi(systemInstruction) : undefined;
+
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...extraHeaders,
@@ -621,10 +677,10 @@ async function callOpenAICompatibleDetailed(
     headers.Authorization = `Bearer ${apiKey}`;
   }
   const messages: Array<{ role: 'system' | 'user'; content: string }> = [];
-  if (systemInstruction) {
-    messages.push({ role: 'system', content: systemInstruction });
+  if (safeSys) {
+    messages.push({ role: 'system', content: safeSys });
   }
-  messages.push({ role: 'user', content: prompt });
+  messages.push({ role: 'user', content: safePrompt });
 
   try {
     const res = await fetch(endpoint, {
@@ -637,18 +693,25 @@ async function callOpenAICompatibleDetailed(
       }),
       signal: AbortSignal.timeout(9000),
     });
+    const learned = learnRateLimitFromHeaders(providerId, model, keyVal, res.headers, res.status);
     if (!res.ok) {
-      return { text: null, status: res.status, error: `HTTP ${res.status}` };
+      recordKeyUsage(providerId, model, keyVal, estimateTokensFromStrings(safePrompt, ''));
+      if (res.status === 429) {
+        recordKeyCooldown(providerId, model, keyVal, `HTTP 429`, learned.retryAfterSeconds ?? 60, res.headers?.get?.('retry-after'));
+      }
+      return { text: null, status: res.status, error: `HTTP ${res.status}`, attemptedCalls: 1 };
     }
     const json: any = await res.json().catch(() => null);
     const content = json?.choices?.[0]?.message?.content;
+    const totalTokens = Number(json?.usage?.total_tokens || 0) || estimateTokensFromStrings(safePrompt, typeof content === 'string' ? content : '');
+    recordKeyUsage(providerId, model, keyVal, totalTokens);
     if (typeof content === 'string' && content.trim()) {
-      return { text: content.trim(), status: res.status };
+      return { text: content.trim(), status: res.status, attemptedCalls: 1 };
     }
-    return { text: null, status: res.status, error: 'Răspuns gol' };
+    return { text: null, status: res.status, error: 'Răspuns gol', attemptedCalls: 1 };
   } catch (err: any) {
     const msg = String(err?.name === 'TimeoutError' ? 'timeout' : err?.message || 'Eroare rețea');
-    return { text: null, error: sanitizeProviderError(msg) };
+    return { text: null, error: sanitizeProviderError(msg), attemptedCalls: 1 };
   }
 }
 
@@ -658,9 +721,10 @@ async function callOpenAICompatible(
   model: string,
   prompt: string,
   systemInstruction?: string,
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string>,
+  providerOverride?: string
 ): Promise<string | null> {
-  const out = await callOpenAICompatibleDetailed(endpoint, apiKey, model, prompt, systemInstruction, extraHeaders);
+  const out = await callOpenAICompatibleDetailed(endpoint, apiKey, model, prompt, systemInstruction, extraHeaders, providerOverride);
   return out.text;
 }
 
@@ -669,6 +733,12 @@ async function callAnthropicDirectDetailed(
   prompt: string,
   systemInstruction?: string
 ): Promise<OpenAICallOutcome> {
+  const model = 'claude-3-7-sonnet-latest';
+  if (!isKeyAvailable('claude', model, apiKey)) {
+    return { text: null, status: 429, error: `Cheie claude/${model} în pauză sau limită atinsă`, attemptedCalls: 0 };
+  }
+  const safePrompt = redactSecretsBeforeAi(prompt);
+  const safeSys = systemInstruction ? redactSecretsBeforeAi(systemInstruction) : undefined;
   try {
     const res = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
@@ -678,25 +748,36 @@ async function callAnthropicDirectDetailed(
         'anthropic-version': '2023-06-01',
       },
       body: JSON.stringify({
-        model: 'claude-3-7-sonnet-latest',
+        model,
         max_tokens: 800,
-        ...(systemInstruction ? { system: systemInstruction } : {}),
-        messages: [{ role: 'user', content: prompt }],
+        ...(safeSys ? { system: safeSys } : {}),
+        messages: [{ role: 'user', content: safePrompt }],
       }),
       signal: AbortSignal.timeout(9000),
     });
-    if (!res.ok) return { text: null, status: res.status, error: `HTTP ${res.status}` };
+    const learned = learnRateLimitFromHeaders('claude', model, apiKey, res.headers, res.status);
+    if (!res.ok) {
+      recordKeyUsage('claude', model, apiKey, estimateTokensFromStrings(safePrompt, ''));
+      if (res.status === 429) {
+        recordKeyCooldown('claude', model, apiKey, 'HTTP 429', learned.retryAfterSeconds ?? 60, res.headers?.get?.('retry-after'));
+      }
+      return { text: null, status: res.status, error: `HTTP ${res.status}`, attemptedCalls: 1 };
+    }
     const json: any = await res.json().catch(() => null);
     const textPart = Array.isArray(json?.content)
       ? json.content.find((c: any) => c?.type === 'text')?.text
       : null;
+    const totalTokens =
+      Number(json?.usage?.input_tokens || 0) + Number(json?.usage?.output_tokens || 0) ||
+      estimateTokensFromStrings(safePrompt, typeof textPart === 'string' ? textPart : '');
+    recordKeyUsage('claude', model, apiKey, totalTokens);
     if (typeof textPart === 'string' && textPart.trim()) {
-      return { text: textPart.trim(), status: res.status };
+      return { text: textPart.trim(), status: res.status, attemptedCalls: 1 };
     }
-    return { text: null, status: res.status, error: 'Răspuns gol' };
+    return { text: null, status: res.status, error: 'Răspuns gol', attemptedCalls: 1 };
   } catch (err: any) {
     const msg = String(err?.name === 'TimeoutError' ? 'timeout' : err?.message || 'Eroare rețea');
-    return { text: null, error: sanitizeProviderError(msg) };
+    return { text: null, error: sanitizeProviderError(msg), attemptedCalls: 1 };
   }
 }
 
@@ -706,28 +787,39 @@ export async function callOllamaApiDetailed(
   model?: string
 ): Promise<OpenAICallOutcome> {
   const host = process.env.OLLAMA_HOST;
-  if (!host) return { text: null, error: 'OLLAMA_HOST neconfigurat' };
+  if (!host) return { text: null, error: 'OLLAMA_HOST neconfigurat', attemptedCalls: 0 };
   const targetModel = model || process.env.OLLAMA_MODEL || 'llama3';
+  if (!isKeyAvailable('ollama', targetModel, host)) {
+    return { text: null, status: 429, error: `Ollama ${targetModel} în pauză temporară`, attemptedCalls: 0 };
+  }
+  const safePrompt = redactSecretsBeforeAi(prompt);
+  const safeSys = systemInstruction ? redactSecretsBeforeAi(systemInstruction) : undefined;
   try {
     const res = await fetch(`${host.replace(/\/$/, '')}/api/generate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         model: targetModel,
-        prompt: systemInstruction ? `${systemInstruction}\n\n${prompt}` : prompt,
+        prompt: safeSys ? `${safeSys}\n\n${safePrompt}` : safePrompt,
         stream: false,
       }),
       signal: AbortSignal.timeout(10000),
     });
-    if (!res.ok) return { text: null, status: res.status, error: `HTTP ${res.status}` };
+    recordKeyUsage('ollama', targetModel, host, estimateTokensFromStrings(safePrompt, ''));
+    if (!res.ok) {
+      if (res.status === 429) {
+        recordKeyCooldown('ollama', targetModel, host, 'HTTP 429', 60, res.headers?.get?.('retry-after'));
+      }
+      return { text: null, status: res.status, error: `HTTP ${res.status}`, attemptedCalls: 1 };
+    }
     const json: any = await res.json();
     if (typeof json?.response === 'string' && json.response.trim()) {
-      return { text: json.response.trim(), status: res.status };
+      return { text: json.response.trim(), status: res.status, attemptedCalls: 1 };
     }
-    return { text: null, status: res.status, error: 'Răspuns gol' };
+    return { text: null, status: res.status, error: 'Răspuns gol', attemptedCalls: 1 };
   } catch (err: any) {
     const msg = String(err?.name === 'TimeoutError' ? 'timeout' : err?.message || 'Eroare rețea');
-    return { text: null, error: sanitizeProviderError(msg) };
+    return { text: null, error: sanitizeProviderError(msg), attemptedCalls: 1 };
   }
 }
 
@@ -837,12 +929,29 @@ export async function callPollinationsDirectDetailed(
     };
   }
 
-  const fullPrompt = systemInstruction ? `${systemInstruction}\n\n${prompt}` : prompt;
+  const safePrompt = redactSecretsBeforeAi(prompt);
+  const safeSys = systemInstruction ? redactSecretsBeforeAi(systemInstruction) : undefined;
+  const fullPrompt = safeSys ? `${safeSys}\n\n${safePrompt}` : safePrompt;
   let lastStatus: number | undefined;
   let lastError: string | undefined;
   let totalAttempts = 0;
 
   const tryOpenAiPost = async (modelName: string, timeoutMs: number = 5000): Promise<OpenAICallOutcome> => {
+    if (!isKeyAvailable('opensource', modelName, 'no-key')) {
+      const cooldownInfo = getKeyDiagnosticsList().find(
+        (d) => d.provider === 'opensource' && d.model === modelName
+      );
+      const preservedCode =
+        cooldownInfo?.lastError && /\b402\b/.test(cooldownInfo.lastError)
+          ? 402
+          : 429;
+      return {
+        text: null,
+        status: preservedCode,
+        error: `HTTP ${preservedCode} (Pollinations ${modelName} în pauză temporară${cooldownInfo?.resetAtLabel ? `, reset ${cooldownInfo.resetAtLabel}` : ''})`,
+        attemptedCalls: totalAttempts,
+      };
+    }
     if (!tryReserveBudgetCall(localTracker, 1)) {
       return {
         text: null,
@@ -859,13 +968,19 @@ export async function callPollinationsDirectDetailed(
         body: JSON.stringify({ model: modelName, messages: [{ role: 'user', content: fullPrompt }] }),
         signal: AbortSignal.timeout(timeoutMs),
       });
+      const learned = learnRateLimitFromHeaders('opensource', modelName, 'no-key', res.headers, res.status);
       if (res.ok) {
         const json: any = await res.json().catch(() => null);
         const text = json?.choices?.[0]?.message?.content || json?.text || (typeof json === 'string' ? json : null);
+        recordKeyUsage('opensource', modelName, 'no-key', estimateTokensFromStrings(fullPrompt, typeof text === 'string' ? text : ''));
         if (text && typeof text === 'string' && text.trim()) {
           return { text: text.trim(), status: res.status, attemptedCalls: totalAttempts };
         }
         return { text: null, status: res.status || 502, error: 'Pollinations răspuns gol', attemptedCalls: totalAttempts };
+      }
+      recordKeyUsage('opensource', modelName, 'no-key', estimateTokensFromStrings(fullPrompt, ''));
+      if (res.status === 429 || res.status === 402) {
+        recordKeyCooldown('opensource', modelName, 'no-key', `HTTP ${res.status}`, learned.retryAfterSeconds ?? 120, res.headers?.get?.('retry-after'));
       }
       const errBody = await res.text().catch(() => '');
       return {
@@ -1184,6 +1299,17 @@ export async function callGitHubModelsDirectOnly(
     for (const cfg of endpointConfigs) {
       if (tokenDead || budgetHit) break;
       for (const m of cfg.models) {
+        if (!isKeyAvailable('github', m, token)) {
+          tokenDead = true;
+          diagnostics.push({
+            tokenLabel,
+            endpoint: cfg.endpoint.includes('models.github.ai') ? 'models.github.ai' : 'models.inference.ai.azure.com',
+            model: m,
+            statusCode: 'pauză 429',
+            testedAt: new Date().toISOString(),
+          });
+          break;
+        }
         if (!tryReserveBudgetCall(localBudget, 1)) {
           budgetHit = true;
           break;
@@ -1194,7 +1320,8 @@ export async function callGitHubModelsDirectOnly(
           m,
           prompt,
           systemInstruction,
-          { Authorization: `Bearer ${token}` }
+          { Authorization: `Bearer ${token}` },
+          'github'
         );
         const statusCode = out.text ? `HTTP ${out.status || 200}` : out.status ? `HTTP ${out.status}` : sanitizeProviderError(out.error || 'error');
         diagnostics.push({
@@ -1216,6 +1343,7 @@ export async function callGitHubModelsDirectOnly(
 
         // Immediately rotate to the next token on 429 rate-limit or 401/403 rejected token
         if (status === 429 || status === 401 || status === 403) {
+          recordKeyCooldown('github', m, token, `HTTP ${status}`, status === 429 ? 60 : 300);
           tokenDead = true;
           break;
         }
@@ -1247,19 +1375,28 @@ export async function callGeminiSafe(
   systemInstruction?: string,
   attemptCounter?: BudgetAttemptTracker
 ): Promise<{ text: string; modelId: string } | null> {
+  const safePrompt = redactSecretsBeforeAi(prompt);
+  const safeSys = systemInstruction ? redactSecretsBeforeAi(systemInstruction) : undefined;
+
   const keys = getAllGeminiKeys();
-  const allInCooldown = keys.length > 0 && keys.every((k) => isGeminiKeyInCooldown(k));
+  const baseModels = preferredModels.length > 0 ? preferredModels : [...GEMINI_TEXT_MODELS];
+  const filtered = baseModels.filter((m) => !unavailableIds.has(m));
+  const list = filtered.length > 0 ? filtered : [...GEMINI_TEXT_MODELS];
+
+  const allInCooldown =
+    keys.length > 0 &&
+    keys.every((k) => isGeminiKeyInCooldown(k) || list.every((m) => !isKeyAvailable('gemini', m, k)));
   if (allInCooldown) {
     markProviderTestResult('gemini', false, 'Toate cheile Gemini sunt în cooldown temporar (HTTP 429)', 'HTTP 429');
     if (canSpendBudget(attemptCounter, 1)) {
-      const ghDirect = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'gpt-4o', { budget: attemptCounter });
+      const ghDirect = await callGitHubModelsDirectOnly(safePrompt, safeSys, 'gpt-4o', { budget: attemptCounter });
       if (ghDirect.text) {
         markProviderTestResult('github', true);
         return { text: ghDirect.text, modelId: 'github/models-failover (Quota Limit Protected)' };
       }
     }
     if (canSpendBudget(attemptCounter, 1)) {
-      const openRes = await callOpenSourcePollinations(prompt, systemInstruction, { budget: attemptCounter });
+      const openRes = await callOpenSourcePollinations(safePrompt, safeSys, { budget: attemptCounter });
       if (openRes) {
         markProviderTestResult('opensource', true);
         return { text: openRes, modelId: 'opensource/pollinations-failover' };
@@ -1283,10 +1420,6 @@ export async function callGeminiSafe(
     clientEntries.push({ client: ai, keyLabel: 'Cheie implicită' });
   }
 
-  const baseModels = preferredModels.length > 0 ? preferredModels : [...GEMINI_TEXT_MODELS];
-  const filtered = baseModels.filter((m) => !unavailableIds.has(m));
-  const list = filtered.length > 0 ? filtered : [...GEMINI_TEXT_MODELS];
-
   const diagBatch: GeminiModelDiagnosticEntry[] = [];
   let lastFailureSummary = '';
   let lastFailureCode = '';
@@ -1296,9 +1429,14 @@ export async function callGeminiSafe(
 
   for (let clientIdx = 0; clientIdx < clientEntries.length; clientIdx++) {
     const { client, key, keyLabel } = clientEntries[clientIdx];
+    const keyVal = key || 'default';
     if (budgetReached) break;
     for (let modelIdx = 0; modelIdx < list.length; modelIdx++) {
       const modelId = list[modelIdx];
+      if (!isKeyAvailable('gemini', modelId, keyVal)) {
+        diagBatch.push({ keyLabel, model: modelId, statusCode: 'pauză 429', testedAt: new Date().toISOString() });
+        continue;
+      }
       if (!tryReserveBudgetCall(attemptCounter, 1)) {
         budgetReached = true;
         break;
@@ -1306,9 +1444,10 @@ export async function callGeminiSafe(
       try {
         const res = await client.models.generateContent({
           model: modelId,
-          contents: prompt,
-          config: systemInstruction ? { systemInstruction } : undefined,
+          contents: safePrompt,
+          config: safeSys ? { systemInstruction: safeSys } : undefined,
         });
+        recordKeyUsage('gemini', modelId, keyVal, estimateTokensFromStrings(safePrompt, res.text || ''));
         if (res.text && res.text.trim()) {
           diagBatch.push({ keyLabel, model: modelId, statusCode: 'HTTP 200', testedAt: new Date().toISOString() });
           lastGeminiDiagnostics = [...lastGeminiDiagnostics, ...diagBatch].slice(-20);
@@ -1318,6 +1457,7 @@ export async function callGeminiSafe(
       } catch (err: any) {
         const msg = String(err?.message || err);
         const statusNum = Number(err?.status || err?.code || 0);
+        recordKeyUsage('gemini', modelId, keyVal, estimateTokensFromStrings(safePrompt, ''));
         if (
           statusNum === 429 ||
           msg.includes('429') ||
@@ -1328,14 +1468,20 @@ export async function callGeminiSafe(
           lastFailureCode = 'HTTP 429';
           lastFailureSummary = `${modelId}: HTTP 429`;
           diagBatch.push({ keyLabel, model: modelId, statusCode: 'HTTP 429', testedAt: new Date().toISOString() });
-          if (key) setGeminiKeyCooldown(key, 60_000);
+          if (key) {
+            setGeminiKeyCooldown(key, 60_000);
+          }
+          recordKeyCooldown('gemini', modelId, keyVal, msg, 60);
           break; // try next key immediately without delay
         }
         if (statusNum === 401 || statusNum === 403 || msg.includes('401') || msg.includes('403') || msg.includes('API_KEY_INVALID')) {
           lastFailureCode = statusNum === 403 || msg.includes('403') ? 'HTTP 403' : 'HTTP 401';
           lastFailureSummary = `${modelId}: ${lastFailureCode}`;
           diagBatch.push({ keyLabel, model: modelId, statusCode: lastFailureCode, testedAt: new Date().toISOString() });
-          if (key) setGeminiKeyCooldown(key, 5 * 60_000);
+          if (key) {
+            setGeminiKeyCooldown(key, 5 * 60_000);
+          }
+          recordKeyCooldown('gemini', modelId, keyVal, msg, 300);
           break; // try next key immediately
         }
         if (
@@ -2145,13 +2291,19 @@ export async function runSingleAiReply(params: {
   ai: GoogleGenAI | null;
   unavailableIds: Set<string>;
   maxBudgetCalls?: number;
+  profile?: RoutingProfileName;
+  preferredProviderId?: string;
 }): Promise<WorldAiResult> {
   const start = Date.now();
-  const { prompt, systemInstruction, ai, unavailableIds, maxBudgetCalls } = params;
+  const { prompt, systemInstruction, ai, maxBudgetCalls, preferredProviderId } = params;
+  const profile: RoutingProfileName = params.profile || 'rapid';
   const cleanPrompt = redactSecretsBeforeAi(prompt);
   const cleanSys = systemInstruction ? redactSecretsBeforeAi(systemInstruction) : undefined;
 
-  const candidates: RotationCandidate[] = [
+  const geminiModelsOrder =
+    profile === 'destept' ? ['gemini-3.8-flash', 'gemini-3.5-flash-lite'] : [...GEMINI_TEXT_MODELS];
+
+  const baseCandidates: RotationCandidate[] = [
     {
       id: 'gemini',
       configured: getAllGeminiKeys().length > 0 || Boolean(ai),
@@ -2188,7 +2340,7 @@ export async function runSingleAiReply(params: {
           };
         }
 
-        const modelsToTry = [...GEMINI_TEXT_MODELS];
+        const modelsToTry = geminiModelsOrder;
         let lastStatus: number | undefined;
         let lastModelFailed = modelsToTry[0];
         let lastError = 'Gemini nu a returnat răspuns cu nicio cheie';
@@ -2196,8 +2348,13 @@ export async function runSingleAiReply(params: {
         let gemAttempts = 0;
 
         for (const { client, key, keyLabel } of clientEntries) {
+          const keyVal = key || 'default';
           if (typeof remainingBudget === 'number' && gemAttempts >= remainingBudget) break;
           for (const modelId of modelsToTry) {
+            if (!isKeyAvailable('gemini', modelId, keyVal)) {
+              diagBatch.push({ keyLabel, model: modelId, statusCode: 'pauză 429', testedAt: new Date().toISOString() });
+              continue;
+            }
             if (typeof remainingBudget === 'number' && gemAttempts >= remainingBudget) break;
             gemAttempts++;
             try {
@@ -2206,6 +2363,7 @@ export async function runSingleAiReply(params: {
                 contents: cleanPrompt,
                 config: cleanSys ? { systemInstruction: cleanSys } : undefined,
               });
+              recordKeyUsage('gemini', modelId, keyVal, estimateTokensFromStrings(cleanPrompt, res.text || ''));
               if (res.text && res.text.trim()) {
                 diagBatch.push({ keyLabel, model: modelId, statusCode: 'HTTP 200', testedAt: new Date().toISOString() });
                 lastGeminiDiagnostics = [...lastGeminiDiagnostics, ...diagBatch].slice(-20);
@@ -2214,6 +2372,7 @@ export async function runSingleAiReply(params: {
             } catch (err: any) {
               const msg = String(err?.message || err);
               const statusNum = Number(err?.status || err?.code || 0);
+              recordKeyUsage('gemini', modelId, keyVal, estimateTokensFromStrings(cleanPrompt, ''));
               lastModelFailed = modelId;
               if (
                 statusNum === 429 ||
@@ -2464,6 +2623,21 @@ export async function runSingleAiReply(params: {
     },
   ];
 
+  // Order candidates according to routing profile (rapid vs destept vs poze),
+  // promoting preferredProviderId first for sticky sessions (~30m continuity).
+  const profileOrder = getProfileProviderOrder(profile);
+  const candidates = [...baseCandidates].sort((a, b) => {
+    if (preferredProviderId) {
+      if (a.id === preferredProviderId && b.id !== preferredProviderId) return -1;
+      if (b.id === preferredProviderId && a.id !== preferredProviderId) return 1;
+    }
+    const idxA = profileOrder.indexOf(a.id);
+    const idxB = profileOrder.indexOf(b.id);
+    const normA = idxA === -1 ? 999 : idxA;
+    const normB = idxB === -1 ? 999 : idxB;
+    return normA - normB;
+  });
+
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const res = await Promise.race([
@@ -2474,34 +2648,43 @@ export async function runSingleAiReply(params: {
     ]);
 
     if (!res || !res.ok) {
+      const lastAttempt = res && !res.ok && res.attemptsLog.length > 0
+        ? res.attemptsLog[res.attemptsLog.length - 1]
+        : null;
       const summaryErr =
         res && !res.ok && res.attemptsLog.length > 0
           ? res.attemptsLog.map((a) => `${a.providerId}: ${a.error || a.status || 'eșuat'}`).join('; ')
           : 'timeout global 90s';
+      const resetHint = getEarliestAiResetLabel();
       recordAnswerAudit({
-        provider: 'rotational-chain',
+        provider: lastAttempt?.providerId || 'none',
         model: 'none',
         durationMs: Date.now() - start,
-        statusCode: 503,
-        profile: 'standard',
+        statusCode: lastAttempt?.status || 503,
+        profile,
       });
-      const err: any = new Error(`Motorul AI este indisponibil momentan (${sanitizeProviderError(summaryErr)}).`);
+      const err: any = new Error(
+        `Motorul AI este indisponibil momentan (${sanitizeProviderError(summaryErr)})${resetHint ? ` · revine estimativ la ${resetHint}` : ''}.`
+      );
       err.attemptedCalls = Math.max(0, res?.attemptedCalls ?? 0);
+      err.resetAtLabel = resetHint;
       throw err;
     }
 
     recordAnswerAudit({
-      provider: 'world-ai',
+      provider: res.providerId,
       model: res.modelUsed,
       durationMs: Date.now() - start,
       statusCode: 200,
-      profile: 'standard',
+      profile,
     });
 
     return {
       text: res.text,
       modelUsed: res.modelUsed,
-      routedVia: 'single-call',
+      providerId: res.providerId,
+      profile,
+      routedVia: `single-call:${profile}`,
       enginesUsed: [res.modelUsed],
       attemptedCalls: Math.max(1, res.attemptedCalls),
       durationMs: Date.now() - start,
@@ -2604,8 +2787,10 @@ export async function runAutonomousAiCouncilReview(params: {
   unavailableIds: Set<string>;
 }): Promise<AutonomousCouncilReviewOutput> {
   const { diagnosisContext, ai, unavailableIds } = params;
+  const safeDiagnosisContext = redactSecretsBeforeAi(diagnosisContext);
 
-  const configuredEngines: Array<{ id: string; label: string }> = [
+  const desteptOrder = getProfileProviderOrder('destept');
+  const rawConfiguredEngines: Array<{ id: string; label: string }> = [
     ...(getAllGeminiKeys().length > 0 || ai ? [{ id: 'gemini', label: 'Google Gemini' }] : []),
     ...(getAllGitHubTokens().length > 0 ? [{ id: 'github', label: 'GitHub Models' }] : []),
     ...(process.env.OPENROUTER_API_KEY ? [{ id: 'openrouter', label: 'OpenRouter' }] : []),
@@ -2620,6 +2805,11 @@ export async function runAutonomousAiCouncilReview(params: {
     ...(process.env.XAI_API_KEY ? [{ id: 'xai', label: 'xAI Grok' }] : []),
     { id: 'opensource', label: 'Pollinations Text' },
   ];
+  const configuredEngines = [...rawConfiguredEngines].sort((a, b) => {
+    const ia = desteptOrder.indexOf(a.id);
+    const ib = desteptOrder.indexOf(b.id);
+    return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+  });
 
   const participatingEngines: string[] = [];
   const proposerFailedAttempts: string[] = [];
@@ -2629,7 +2819,7 @@ export async function runAutonomousAiCouncilReview(params: {
 
   const proposerPrompt = `Ești Proposer în Consiliul AI al aplicației Alexia.
 Context diagnostic curent (fără secrete):
-${diagnosisContext}
+${safeDiagnosisContext}
 
 Returnează STRICT JSON valid:
 {"title":"titlu scurt","cause":"cauza reală","reason":"de ce e necesar","safePatch":null,"expectedImpact":"impact așteptat","romanianaCheck":"naturală"}
@@ -2905,8 +3095,11 @@ export async function routeVisionAnalysis(params: {
   ai?: GoogleGenAI | null;
 }): Promise<VisionRouteResult> {
   const mimeType = params.mimeType || 'image/jpeg';
+  const safeVisionPrompt = redactSecretsBeforeAi(params.prompt);
+  const safeVisionSys = params.systemInstruction ? redactSecretsBeforeAi(params.systemInstruction) : undefined;
   const base64 = params.imageBuffer.toString('base64');
   const attemptsLog: Array<{ providerId: string; status?: number; error?: string }> = [];
+  params = { ...params, prompt: safeVisionPrompt, systemInstruction: safeVisionSys };
 
   const geminiKeys = getAllGeminiKeys();
   const hasGemini = geminiKeys.length > 0 || Boolean(params.ai);
@@ -3178,6 +3371,8 @@ export async function routeAudioTranscription(params: {
 }): Promise<AudioTranscriptionRouteResult> {
   const { baseMime, geminiMime, ext } = normalizeAudioFormat(params.mimeType, params.filename);
   const filename = params.filename || `voice.${ext}`;
+  const safeHint = params.promptHint ? redactSecretsBeforeAi(params.promptHint) : undefined;
+  params = { ...params, promptHint: safeHint };
   const attemptsLog: Array<{ providerId: string; status?: number; error?: string }> = [];
   const errorCodesByProvider: Record<string, string> = {};
   const audioDiagBatch: AudioProviderDiagnosticEntry[] = [];
@@ -3518,6 +3713,8 @@ export async function routeImageGeneration(params: {
 }): Promise<ImageGenerationRouteResult> {
   const width = Math.max(512, Math.min(1024, Number(params.width || 1024)));
   const height = Math.max(512, Math.min(1024, Number(params.height || 1024)));
+  const safeImgPrompt = redactSecretsBeforeAi(params.prompt);
+  params = { ...params, prompt: safeImgPrompt };
   const hfToken = process.env.HUGGINGFACE_API_KEY || process.env.HF_TOKEN;
   const geminiKeys = getAllGeminiKeys();
   const attemptsLog: Array<{ providerId: string; status?: number; error?: string }> = [];

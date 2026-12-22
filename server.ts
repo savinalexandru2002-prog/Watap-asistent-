@@ -46,6 +46,7 @@ import {
   extractErrorCodeFromMessage,
   ensurePollinationsProbed,
   routeImageGeneration,
+  formatAllAisDownAlertMessage,
   AutonomousRepairReport,
   AiEvolutionRecord,
   WorldProviderDescriptor,
@@ -164,6 +165,47 @@ import {
   formatLinkInspectionContext,
   formatLinkInspectionFallbackReply,
 } from './src/lib/linkInspector.ts';
+import {
+  initKeyQuotaManager,
+  getKeyDiagnosticsList,
+  getEarliestAiResetLabel,
+} from './src/lib/keyQuotaManager.ts';
+import {
+  getStickySessionAi,
+  recordStickyMessage,
+} from './src/lib/routingProfiles.ts';
+import {
+  initActionFactJournal,
+  getAnswerHistory,
+  getAnswerHistoryByProvider,
+  getFactJournal,
+  formatFactJournalForTelegram,
+  recordFactJournal,
+} from './src/lib/actionFactJournal.ts';
+import {
+  initVoiceMatcher,
+  setOwnerVoiceFingerprint,
+  clearOwnerVoiceFingerprint,
+  verifyIncomingVoice,
+  setUltronVoiceMode,
+  applyUltronVoiceToneIfNeeded,
+  getUltronVoiceStylePromptInstruction,
+  getVoiceStatusMessage,
+  WEAK_VOICE_CHECK_DISCLAIMER,
+} from './src/lib/voiceMatcher.ts';
+import { redactSecretsBeforeAi } from './src/lib/secretRedactor.ts';
+import {
+  initClassroomExperiment,
+  getExperimentStatus,
+  startExperiment,
+  pauseExperiment,
+  runExperimentRound,
+  askFiicaClasei,
+  moveOwnerOnMap,
+  createOwnerInvitation,
+  formatExperimentStatusForTelegram,
+  syncExperimentAgentsWithConfiguredAis,
+} from './src/lib/classroomExperiment.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -1617,23 +1659,34 @@ async function initWhatsAppSocket() {
         // Răspuns normal cu UN SINGUR apel AI reușit (rotație automată între toate motoarele configurate)
         try {
           const tAi0 = Date.now();
+          const safeWaBody = redactSecretsBeforeAi(body);
+          const availableRapidIds = getWorldAiProvidersStatus()
+            .filter((p) => p.id !== 'swarm' && (p.isDirectKeyConfigured || p.id === 'opensource') && !unavailableModelIds.has(p.id))
+            .map((p) => p.id);
+          const stickyWa = getStickySessionAi(`wa:${contactMemKey}`, 'rapid', Date.now(), availableRapidIds);
           const customSys = [
             aiSettings.systemInstruction || 'Ești Alexandru pe WhatsApp. Răspunde cald, natural, concis (1-2 propoziții) și politicos în limba română, exact cum vorbește Alexandru cu apropiații săi.',
             memoryContext,
             waLinkContext,
+            stickyWa.summaryContext,
             wantsTranslation ? 'Dacă utilizatorul a cerut explicit o traducere, identifică limba și oferă traducerea solicitată în mod natural.' : '',
           ].filter(Boolean).join('\n');
 
           const aiResponse = await runSingleAiReply({
-            prompt: `Mesaj de la ${senderName}: "${body}"`,
+            prompt: `Mesaj de la ${senderName}: "${safeWaBody}"`,
             systemInstruction: customSys,
             ai,
             unavailableIds: unavailableModelIds,
+            profile: 'rapid',
+            preferredProviderId: stickyWa.providerId,
           });
           const durationMs = Date.now() - tAi0;
 
           if (aiResponse && aiResponse.text) {
             trackAiCallUsage(aiResponse.modelUsed);
+            const usedId = aiResponse.providerId || aiResponse.modelUsed;
+            recordStickyMessage(`wa:${contactMemKey}`, 'user', safeWaBody, usedId);
+            recordStickyMessage(`wa:${contactMemKey}`, 'assistant', aiResponse.text, usedId);
 
             // Aprobare cu un tap pentru non-VIP (dacă e activată în setări)
             if (!isVip && aiSettings.requireNonVipApproval) {
@@ -1760,10 +1813,12 @@ async function initWhatsAppSocket() {
           }
         } catch (err: any) {
           const safeErr = sanitizeProviderError(err?.message || String(err));
-          addWaLog(`⚠️ Toate motoarele AI au eșuat pentru "${body.slice(0, 30)}": ${safeErr}`);
+          const safeLogPreview = redactSecretsBeforeAi(body).slice(0, 30);
+          addWaLog(`⚠️ Toate motoarele AI au eșuat pentru "${safeLogPreview}": ${safeErr}`);
           console.error('[AUTO-REPLY-ALL-AIS-FAILED]:', safeErr);
           const aiErrCode = extractErrorCodeFromMessage(safeErr) || 'indisponibil';
-          let unavailableText = `Motorul AI este indisponibil momentan (${aiErrCode}).`;
+          const resetLabel = getEarliestAiResetLabel();
+          let unavailableText = `Motorul AI este indisponibil momentan (${aiErrCode})${resetLabel ? ` · reset estimat: ${resetLabel}` : ''}.`;
           try {
             if (!isVip && aiSettings.requireNonVipApproval) {
               const pendingItem: PendingWaReply = {
@@ -3321,6 +3376,7 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
         systemInstruction: remyInstruction,
         ai,
         unavailableIds: unavailableModelIds,
+        profile: 'destept',
       });
       autonomousBudgetUsedToday += Math.max(1, Number(remyRes.attemptedCalls || 1));
       remyEngineUsed = `${remyRes.modelUsed} (Remy intern Alexia)`;
@@ -4017,7 +4073,7 @@ async function checkAndDispatchTelegramAlerts() {
       {
         key: 'all-ais-down',
         active: allAisDown,
-        text: `⚠️ Alertă Alexia: Niciun motor AI configurat nu a răspuns la ultima verificare.${aiErrorCodesSummary ? ` (Coduri: ${aiErrorCodesSummary})` : ''}`,
+        text: formatAllAisDownAlertMessage(aiErrorCodesSummary || undefined),
       },
       {
         key: 'tunnel-down',
@@ -4409,6 +4465,7 @@ async function startServer() {
             ai,
             unavailableIds: unavailableModelIds,
             maxBudgetCalls,
+            profile: 'destept',
           });
           return {
             ok: Boolean(res.text),
@@ -4478,6 +4535,7 @@ async function startServer() {
             ai,
             unavailableIds: unavailableModelIds,
             maxBudgetCalls,
+            profile: 'destept',
           });
           const usedCalls = Math.max(0, Number(res.attemptedCalls ?? 1));
 
@@ -7423,7 +7481,7 @@ Text de tradus:
   app.post('/api/zrok/enable', requireAdmin, async (req, res) => {
     try {
       const { token } = req.body || {};
-      const status = await enableZrok(token);
+      const status = await enableZrok(token, undefined, { fallbackPort: Number(port) });
       res.json({ success: true, status });
     } catch (e: any) {
       res.status(500).json({ error: e?.message || 'Error enabling zrok' });
@@ -7602,6 +7660,118 @@ Text de tradus:
     }
   });
 
+  // ==================== 8b. DIAGNOSTICE CHEI, JURNALE & EXPERIMENTUL CLASEI ====================
+  app.get('/api/diagnostics/keys', requireAdmin, (_req, res) => {
+    res.json({
+      success: true,
+      keys: getKeyDiagnosticsList(),
+      earliestResetLabel: getEarliestAiResetLabel(),
+    });
+  });
+
+  app.get('/api/journals/answers', requireAdmin, (req, res) => {
+    const limit = Math.max(1, Math.min(120, Number(req.query.limit || 60)));
+    res.json({
+      success: true,
+      answers: getAnswerHistory(limit),
+      byProvider: getAnswerHistoryByProvider(15),
+    });
+  });
+
+  app.get('/api/journals/facts', requireAdmin, (req, res) => {
+    const limit = Math.max(1, Math.min(120, Number(req.query.limit || 60)));
+    res.json({
+      success: true,
+      facts: getFactJournal(limit),
+    });
+  });
+
+  const getConfiguredExperimentAis = () =>
+    getWorldAiProvidersStatus()
+      .filter((p) => p.id !== 'swarm' && (p.isDirectKeyConfigured || p.id === 'opensource'))
+      .map((p) => ({ id: p.id, name: p.name }));
+
+  const executeExperimentRoundNow = async () => {
+    return await runExperimentRound({
+      configuredAis: getConfiguredExperimentAis(),
+      callAgentAi: async ({ providerId, prompt, systemInstruction }) => {
+        try {
+          const single = await runSingleAiReply({
+            prompt: redactSecretsBeforeAi(prompt),
+            systemInstruction,
+            ai,
+            unavailableIds: unavailableModelIds,
+            profile: 'destept',
+            preferredProviderId: providerId,
+          });
+          return {
+            ok: Boolean(single.text),
+            text: single.text,
+            providerId: single.providerId || providerId,
+            modelUsed: single.modelUsed,
+            statusCode: 200,
+          };
+        } catch (err: any) {
+          const msg = sanitizeProviderError(err?.message || 'eroare');
+          const codeMatch = msg.match(/\b(401|402|403|429|500|502|503|504)\b/);
+          return {
+            ok: false,
+            text: '',
+            providerId,
+            statusCode: codeMatch ? Number(codeMatch[1]) : 503,
+            error: msg,
+          };
+        }
+      },
+    });
+  };
+
+  app.get('/api/classroom-experiment/status', requireAdmin, (_req, res) => {
+    syncExperimentAgentsWithConfiguredAis(getConfiguredExperimentAis());
+    res.json({ success: true, state: getExperimentStatus() });
+  });
+
+  app.post('/api/classroom-experiment/start', requireAdmin, async (req, res) => {
+    try {
+      const started = await startExperiment(getConfiguredExperimentAis());
+      const runNow = req.body?.runRound !== false;
+      const round = runNow ? await executeExperimentRoundNow() : null;
+      res.json({ success: true, state: round?.state || started, round });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: sanitizeProviderError(err?.message || 'Eroare pornire experiment') });
+    }
+  });
+
+  app.post('/api/classroom-experiment/pause', requireAdmin, async (_req, res) => {
+    const paused = await pauseExperiment('Pauză manuală din dashboard (WA/TG rămân active).');
+    res.json({ success: true, state: paused });
+  });
+
+  app.post('/api/classroom-experiment/move-owner', requireAdmin, async (req, res) => {
+    const dx = Number(req.body?.dx || 0);
+    const dy = Number(req.body?.dy || 0);
+    const owner = await moveOwnerOnMap(dx, dy);
+    res.json({ success: true, owner, state: getExperimentStatus() });
+  });
+
+  app.post('/api/classroom-experiment/fiica', requireAdmin, (req, res) => {
+    const prompt = String(req.body?.prompt || '').trim();
+    const reply = askFiicaClasei(prompt);
+    recordFactJournal('Fiica clasei', 'local_markov_reply', `Răspuns local (0 apeluri AI, ${reply.corpusCount} poezii).`);
+    res.json({ success: true, ...reply });
+  });
+
+  app.post('/api/classroom-experiment/invite', requireAdmin, async (req, res) => {
+    const inv = await createOwnerInvitation(req.body?.message);
+    await telegramManager.sendOwnerAlert(
+      'classroom-owner-invite',
+      inv.id,
+      `💌 Invitație exclusivă pentru proprietar: ${inv.message}`,
+      0
+    ).catch(() => {});
+    res.json({ success: true, invitation: inv, state: getExperimentStatus() });
+  });
+
   // ==================== 9. VITE SPA MIDDLEWARE ====================
   const vite = await createViteServer({
     server: { middlewareMode: true },
@@ -7615,6 +7785,10 @@ Text de tradus:
     // Warm up DB pool once before concurrent subsystem DB reads to avoid cold-start timeout thundering herd
     await warmDbPoolOnce().catch(() => {});
     await loadAutonomousPersistedState().catch(() => {});
+    await initKeyQuotaManager().catch(() => {});
+    await initActionFactJournal().catch(() => {});
+    await initVoiceMatcher().catch(() => {});
+    await initClassroomExperiment(getConfiguredExperimentAis()).catch(() => {});
     await resumeBauLoopOnStartupIfEnabled({
       getBauCycleDeps: buildBauCycleDeps,
       getTodayKey: () => getBucharestDateKey(),
@@ -7638,10 +7812,16 @@ Text de tradus:
           const tgLinkResults = await inspectUrlsInMessage(text).catch(() => []);
           const tgLinkContext = formatLinkInspectionContext(tgLinkResults);
 
+          const safeTgText = redactSecretsBeforeAi(text);
+          const availTgIds = getWorldAiProvidersStatus()
+            .filter((p) => p.id !== 'swarm' && (p.isDirectKeyConfigured || p.id === 'opensource') && !unavailableModelIds.has(p.id))
+            .map((p) => p.id);
+          const stickyTg = getStickySessionAi(`tg:${chatId}`, 'rapid', Date.now(), availTgIds);
+          const ultronToneHint = getUltronVoiceStylePromptInstruction();
           const sys = `${
             aiSettings.systemInstruction ||
             'Ești Alexia (asistentul lui Alexandru). Răspunde în limba română, scurt, cald și practic.'
-          }\n(Aceasta este conversația separată pe Telegram cu proprietarul.${tgContext})${tgLinkContext}`;
+          }\n(Aceasta este conversația separată pe Telegram cu proprietarul.${tgContext})${tgLinkContext}${stickyTg.summaryContext ? `\n${stickyTg.summaryContext}` : ''}${ultronToneHint ? `\n${ultronToneHint}` : ''}`;
 
           const wantsVoice = detectVoiceReplyIntent(text);
           const wantsImageGen = !wantsVoice && detectImageRequestIntent(text);
@@ -7652,12 +7832,17 @@ Text de tradus:
           let textAiError = '';
           try {
             const single = await runSingleAiReply({
-              prompt: `Mesaj Telegram de la ${senderName}: "${text}"`,
+              prompt: `Mesaj Telegram de la ${senderName}: "${safeTgText}"`,
               systemInstruction: sys,
               ai,
               unavailableIds: unavailableModelIds,
+              profile: 'rapid',
+              preferredProviderId: stickyTg.providerId,
             });
             trackAiCallUsage(single.modelUsed);
+            const usedTgId = single.providerId || single.modelUsed;
+            recordStickyMessage(`tg:${chatId}`, 'user', safeTgText, usedTgId);
+            recordStickyMessage(`tg:${chatId}`, 'assistant', single.text, usedTgId);
             singleText = single.text;
             modelUsed = single.modelUsed;
           } catch (aiErr: any) {
@@ -7673,8 +7858,9 @@ Text de tradus:
                   durationMs: Date.now() - t0,
                 };
               }
+              const resetLabel = getEarliestAiResetLabel();
               return {
-                text: `Motorul AI este indisponibil momentan (${textAiError}). Te rog încearcă mai târziu.`,
+                text: `Motorul AI este indisponibil momentan (${textAiError})${resetLabel ? ` · reset estimat: ${resetLabel}` : ''}. Te rog încearcă mai târziu.`,
                 modelUsed: 'Eroare AI',
                 durationMs: Date.now() - t0,
               };
@@ -7688,7 +7874,8 @@ Text de tradus:
 
           if (wantsVoice) {
             try {
-              const voice = await generateWhatsAppVoiceNote(singleText, ai);
+              const ttsInput = applyUltronVoiceToneIfNeeded(singleText);
+              const voice = await generateWhatsAppVoiceNote(ttsInput, ai);
               voiceNote = { buffer: voice.buffer, mimetype: voice.mimetype };
             } catch (vErr: any) {
               const vCode = extractErrorCodeFromMessage(vErr?.message || '') || vErr?.message || 'eroare TTS';
@@ -7776,18 +7963,27 @@ Text de tradus:
           await recordTelegramMemoryTurn(chatId, 'user', combinedPrompt);
           const tgContext = formatTelegramMemoryContext(telegramOwnerMemory);
           try {
+            const availTgVisIds = getWorldAiProvidersStatus()
+              .filter((p) => p.id !== 'swarm' && (p.isDirectKeyConfigured || p.id === 'opensource') && !unavailableModelIds.has(p.id))
+              .map((p) => p.id);
+            const stickyTgVis = getStickySessionAi(`tg:${chatId}`, 'rapid', Date.now(), availTgVisIds);
             const single = await runSingleAiReply({
-              prompt: `Proprietarul ${senderName} a trimis o poză: ${combinedPrompt}`,
-              systemInstruction: `${aiSettings.systemInstruction || 'Ești Alexia, asistentul personal al lui Alexandru.'}\nRăspunde natural la ce e în poză și la mesaj.${tgContext}`,
+              prompt: `Proprietarul ${senderName} a trimis o poză: ${redactSecretsBeforeAi(combinedPrompt)}`,
+              systemInstruction: `${aiSettings.systemInstruction || 'Ești Alexia, asistentul personal al lui Alexandru.'}\nRăspunde natural la ce e în poză și la mesaj.${tgContext}${stickyTgVis.summaryContext ? `\n${stickyTgVis.summaryContext}` : ''}`,
               ai,
               unavailableIds: unavailableModelIds,
+              profile: 'rapid',
+              preferredProviderId: stickyTgVis.providerId,
             });
             trackAiCallUsage(single.modelUsed);
+            const usedVisId = single.providerId || single.modelUsed;
+            recordStickyMessage(`tg:${chatId}`, 'user', redactSecretsBeforeAi(caption || 'poză'), usedVisId);
+            recordStickyMessage(`tg:${chatId}`, 'assistant', single.text, usedVisId);
             await recordTelegramMemoryTurn(chatId, 'assistant', single.text);
             const wantsVoice = detectVoiceReplyIntent(caption);
             let voiceNote: { buffer: Buffer; mimetype: string } | null = null;
             if (wantsVoice) {
-              const v = await generateWhatsAppVoiceNote(single.text, ai).catch(() => null);
+              const v = await generateWhatsAppVoiceNote(applyUltronVoiceToneIfNeeded(single.text), ai).catch(() => null);
               if (v) voiceNote = { buffer: v.buffer, mimetype: v.mimetype };
             }
             return {
@@ -7836,18 +8032,29 @@ Text de tradus:
           await recordTelegramMemoryTurn(chatId, 'user', userTurn);
           const tgContext = formatTelegramMemoryContext(telegramOwnerMemory);
           try {
+            const safeSpoken = redactSecretsBeforeAi(spoken);
+            const safeCap = redactSecretsBeforeAi(caption);
+            const availTgAudIds = getWorldAiProvidersStatus()
+              .filter((p) => p.id !== 'swarm' && (p.isDirectKeyConfigured || p.id === 'opensource') && !unavailableModelIds.has(p.id))
+              .map((p) => p.id);
+            const stickyTgAud = getStickySessionAi(`tg:${chatId}`, 'rapid', Date.now(), availTgAudIds);
             const single = await runSingleAiReply({
-              prompt: `Mesaj vocal de la ${senderName}: "${spoken}"${caption ? ` (notă: "${caption}")` : ''}`,
-              systemInstruction: `${aiSettings.systemInstruction || 'Ești Alexia, asistentul personal al lui Alexandru.'}\nRăspunde direct la ce a spus în mesajul vocal, natural în limba română.${tgContext}`,
+              prompt: `Mesaj vocal de la ${senderName}: "${safeSpoken}"${safeCap ? ` (notă: "${safeCap}")` : ''}`,
+              systemInstruction: `${aiSettings.systemInstruction || 'Ești Alexia, asistentul personal al lui Alexandru.'}\nRăspunde direct la ce a spus în mesajul vocal, natural în limba română.${tgContext}${stickyTgAud.summaryContext ? `\n${stickyTgAud.summaryContext}` : ''}${getUltronVoiceStylePromptInstruction() ? `\n${getUltronVoiceStylePromptInstruction()}` : ''}`,
               ai,
               unavailableIds: unavailableModelIds,
+              profile: 'rapid',
+              preferredProviderId: stickyTgAud.providerId,
             });
             trackAiCallUsage(single.modelUsed);
+            const usedAudId = single.providerId || single.modelUsed;
+            recordStickyMessage(`tg:${chatId}`, 'user', safeSpoken, usedAudId);
+            recordStickyMessage(`tg:${chatId}`, 'assistant', single.text, usedAudId);
             await recordTelegramMemoryTurn(chatId, 'assistant', single.text);
             const wantsVoice = detectVoiceReplyIntent(`${spoken} ${caption}`);
             let voiceNote: { buffer: Buffer; mimetype: string } | null = null;
             if (wantsVoice) {
-              const v = await generateWhatsAppVoiceNote(single.text, ai).catch(() => null);
+              const v = await generateWhatsAppVoiceNote(applyUltronVoiceToneIfNeeded(single.text), ai).catch(() => null);
               if (v) voiceNote = { buffer: v.buffer, mimetype: v.mimetype };
             }
             return {
@@ -8096,6 +8303,7 @@ Text de tradus:
                 ai,
                 unavailableIds: unavailableModelIds,
                 maxBudgetCalls: remAfterSwarm,
+                profile: 'destept',
               });
               usedCalls += Math.min(remAfterSwarm, Math.max(0, Number(propRes.attemptedCalls ?? 1)));
               const jsonMatch = propRes.text?.match(/\{[\s\S]*\}/);
@@ -8425,6 +8633,14 @@ Text de tradus:
             gemDiags.length > 0
               ? `\n✨ Gemini diag: ${gemDiags.map((d) => `${d.keyLabel}/${d.model}:${d.statusCode}`).join(', ')}`
               : '';
+          const keyQuotaLines = getKeyDiagnosticsList()
+            .slice(0, 8)
+            .map(
+              (k) =>
+                `  • ${k.provider}/${k.model} [${k.keyMasked}]: ${k.requestsDay}/${k.limitRequestsDay ?? '∞'} zi, ${k.requestsMinute}/${k.limitRequestsMinute ?? '∞'} min${k.resetAtLabel ? ` (reset ${k.resetAtLabel})` : ''}`
+            );
+          const quotaBlock =
+            keyQuotaLines.length > 0 ? `\n📊 Contoare chei:\n${keyQuotaLines.join('\n')}` : '';
           return [
             `🩺 Sănătate reală: ${health.score}/100 (${health.overallStatus})`,
             `🤖 Alexia Auto-Reply: ${settings.autoUpdateEnabled !== false ? 'PORNITĂ' : 'OPRITĂ'}`,
@@ -8435,6 +8651,7 @@ Text de tradus:
             ...(configuredAiLines.length > 0 ? configuredAiLines : ['  ⚪ Niciun AI cu cheie activă']),
             ghDiagStr,
             gemDiagStr,
+            quotaBlock,
           ]
             .filter(Boolean)
             .join('\n');
@@ -8511,6 +8728,52 @@ Text de tradus:
             ok: true,
             message: `👎 Actualizarea GitHub (${sha.slice(0, 7)}) a fost respinsă. Codul local a rămas neschimbat.${dbSynced ? '' : ' (⚠️ DB indisponibilă — stare salvată local cu reîncercare)'}`,
           };
+        },
+        onVoiceCommand: async ({ subcommand }) => {
+          const cmd = (subcommand || '').trim().toLowerCase();
+          if (cmd === 'invata' || cmd === 'învață') {
+            return {
+              awaitNextAudio: true,
+              reply: `🎙️ Trimite acum următorul mesaj vocal (sau trimite un audio cu descrierea "/voce invata") pentru a salva amprenta locală.\n${WEAK_VOICE_CHECK_DISCLAIMER}`,
+            };
+          }
+          if (cmd === 'sterge' || cmd === 'șterge') {
+            await clearOwnerVoiceFingerprint();
+            return { reply: `🗑️ Amprenta vocală locală a fost ștearsă. Comportamentul revine la implicit.\n${WEAK_VOICE_CHECK_DISCLAIMER}` };
+          }
+          if (cmd === 'ultron') {
+            await setUltronVoiceMode(true);
+            return { reply: '🗣️ Stil vocal opțional setat pe: ultron (ton calm, analitic, fără etichete rostite literal și fără a pretinde că e personaj din film).' };
+          }
+          if (cmd === 'normal') {
+            await setUltronVoiceMode(false);
+            return { reply: '🗣️ Stil vocal setat pe: normal.' };
+          }
+          return { reply: getVoiceStatusMessage() };
+        },
+        onLearnVoiceAudio: async ({ audioBuffer }) => {
+          await setOwnerVoiceFingerprint(audioBuffer);
+          recordFactJournal('Proprietar', 'voce:invata', 'Amprentă vocală locală salvată (fără trimitere la AI).');
+          return `✅ Amprentă vocală salvată local pe server (nu a fost trimisă niciunui AI).\n${WEAK_VOICE_CHECK_DISCLAIMER}`;
+        },
+        verifyVoiceBuffer: (audioBuffer) => verifyIncomingVoice(audioBuffer),
+        onFactsCommand: async () => formatFactJournalForTelegram(20),
+        onCreatieCommand: async ({ subcommand }) => {
+          const cmd = (subcommand || '').trim().toLowerCase();
+          if (cmd === 'start') {
+            await startExperiment(getConfiguredExperimentAis());
+            const round = await executeExperimentRoundNow();
+            return `▶️ Experimentul clasei PORNIT (nu afectează WA/TG).\nMesaje adăugate în rundă: ${round.messagesAdded} · Buget rundă: ${round.budgetUsedInRound}/${round.state.roundBudgetLimit}\n${round.stoppedReason ? `Status: ${round.stoppedReason}` : ''}`;
+          }
+          if (cmd === 'pauza' || cmd === 'pauză' || cmd === 'pause') {
+            await pauseExperiment('Pauză din Telegram (/creatie pauza). WA/TG și alertele continuă normal.');
+            return '⏸️ Experimentul clasei este pe PAUZĂ (agenții s-au oprit). WhatsApp, Telegram și alertele continuă normal.';
+          }
+          if (cmd === 'invita' || cmd === 'invită') {
+            const inv = await createOwnerInvitation();
+            return `💌 ${inv.message}`;
+          }
+          return formatExperimentStatusForTelegram();
         },
       })
       .catch(() => {});

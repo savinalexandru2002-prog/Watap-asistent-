@@ -135,7 +135,12 @@ export function sanitizeZrokLogLine(raw: string, extraSecrets: string[] = []): s
   let clean = String(raw || '').replace(/\x1b\[[0-9;]*m/g, '').trim();
   if (!clean) return '';
 
-  // Preserve public tunnel URLs verbatim before applying token redactions
+  // Scrub URL user:pass@ credentials and sensitive query parameters BEFORE preserving public tunnel URLs
+  clean = clean
+    .replace(/(https?:\/\/)([^\s/@:]+):([^\s/@]+)@/gi, '$1[ASCUNS]:[ASCUNS]@')
+    .replace(/([?&](?:token|access_token|auth|key|api_key|apikey|secret|password|sig|signature)=)([^&\s"'<>]+)/gi, '$1[ASCUNS]');
+
+  // Preserve clean public tunnel URLs (origin + path, query tokens already scrubbed)
   const preservedUrls: string[] = [];
   clean = clean.replace(/https:\/\/[a-zA-Z0-9._-]+(?:\.zrok\.io|\.trycloudflare\.com)[^\s"'<>]*/gi, (match) => {
     const idx = preservedUrls.push(match) - 1;
@@ -158,7 +163,9 @@ export function sanitizeZrokLogLine(raw: string, extraSecrets: string[] = []): s
   clean = clean
     .replace(/\b(zrok2?\s+enable)\s+(?!--|-d\b)(\S+)/gi, '$1 [ASCUNS]')
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[ASCUNS]')
-    .replace(/((?:--token|-t|--account-token|\?token=|token:|basic-auth)\s*=?\s*)(\S+)/gi, '$1[ASCUNS]')
+    .replace(/(Basic\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[ASCUNS]')
+    .replace(/(basic-auth(?:\s*[:=]\s*|\s+))(\S+)/gi, '$1[ASCUNS]')
+    .replace(/((?:--token|-t|--account-token|\?token=|&token=|token:)\s*=?\s*)(\S+)/gi, '$1[ASCUNS]')
     .replace(/((?:zrok_?token|cloudflare_?tunnel_?token|account_?token)\s*[:=]\s*["']?)([^\s"',;]+)/gi, '$1[ASCUNS]');
 
   preservedUrls.forEach((url, idx) => {
@@ -785,7 +792,7 @@ async function buildStatusSnapshot(): Promise<ZrokStatusSnapshot> {
   };
 }
 
-async function syncLocalEnvWithSettings(): Promise<void> {
+async function syncLocalEnvWithSettings(fallbackPort?: number): Promise<void> {
   if (syncInFlight) return syncInFlight;
   syncInFlight = (async () => {
     if (!fs.existsSync(ZROK_BIN_PATH)) return;
@@ -796,7 +803,8 @@ async function syncLocalEnvWithSettings(): Promise<void> {
     const localEnv = readLocalZrokEnv();
     if (!localEnv || localEnv.zrokToken !== configuredToken) {
       pushZrokLog('Token Zrok actualizat detectat; se sincronizează mediul local cu noul token...');
-      await enableZrok(configuredToken);
+      const resolvedFallback = Number.isFinite(fallbackPort) ? Number(fallbackPort) : Number(process.env.PORT || 3000);
+      await enableZrok(configuredToken, ZROK_ENV_DESC, { fallbackPort: resolvedFallback });
     }
   })().finally(() => {
     syncInFlight = null;
