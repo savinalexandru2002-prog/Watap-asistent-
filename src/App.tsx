@@ -296,6 +296,10 @@ function phonesMatchClient(aRaw?: string | null, bRaw?: string | null): boolean 
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppPageId>('connect');
+  const [bgTheme, setBgTheme] = useState<{ mode: 'normal' | 'gta6' | 'generated'; generatedDataUrl?: string | null }>({
+    mode: 'normal',
+    generatedDataUrl: null,
+  });
   const [zrokStatus, setZrokStatus] = useState<ZrokStatus | null>(null);
   const [zrokTokenInput, setZrokTokenInput] = useState('');
   const [zrokCustomNameInput, setZrokCustomNameInput] = useState('');
@@ -334,6 +338,39 @@ export default function App() {
       return true;
     }
   });
+
+  useEffect(() => {
+    const onThemeUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent).detail;
+      if (detail && typeof detail === 'object' && detail.mode) {
+        setBgTheme({
+          mode: detail.mode === 'gta6' || detail.mode === 'generated' ? detail.mode : 'normal',
+          generatedDataUrl: typeof detail.generatedDataUrl === 'string' ? detail.generatedDataUrl : null,
+        });
+      }
+    };
+    window.addEventListener('alexia-bg-theme-updated', onThemeUpdated);
+    return () => window.removeEventListener('alexia-bg-theme-updated', onThemeUpdated);
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    let cancelled = false;
+    authedFetch('/api/background-theme')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((d) => {
+        if (!cancelled && d?.theme?.mode) {
+          setBgTheme({
+            mode: d.theme.mode === 'gta6' || d.theme.mode === 'generated' ? d.theme.mode : 'normal',
+            generatedDataUrl: typeof d.theme.generatedDataUrl === 'string' ? d.theme.generatedDataUrl : null,
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [user]);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loginLoading, setLoginLoading] = useState(false);
 
@@ -2243,9 +2280,24 @@ export default function App() {
   });
 
   return (
-    <div className="min-h-screen bg-[#05070B] text-slate-100 flex selection:bg-emerald-500 selection:text-slate-950">
+    <div
+      className={`min-h-screen text-slate-100 flex selection:bg-emerald-500 selection:text-slate-950 relative ${
+        bgTheme.mode === 'gta6' ? 'alexia-bg-gta6' : 'bg-[#05070B]'
+      }`}
+    >
+      {bgTheme.mode === 'generated' && bgTheme.generatedDataUrl && (
+        <>
+          <img
+            src={bgTheme.generatedDataUrl}
+            alt=""
+            aria-hidden="true"
+            className="fixed inset-0 w-full h-full object-cover pointer-events-none z-0 print:hidden"
+          />
+          <div className="alexia-bg-scrim print:hidden" aria-hidden="true" />
+        </>
+      )}
       {/* ==================== DESKTOP 2027 LEFT COMMAND RAIL ==================== */}
-      <aside className="hidden lg:flex lg:w-[248px] lg:shrink-0 lg:flex-col lg:sticky lg:top-0 lg:h-screen bg-[#06080C] border-r border-white/[0.07]">
+      <aside className="hidden lg:flex lg:w-[248px] lg:shrink-0 lg:flex-col lg:sticky lg:top-0 lg:h-screen bg-[#06080C]/90 backdrop-blur-sm border-r border-white/[0.07] relative z-10 print:hidden">
         {/* Brand Anchor */}
         <div className="h-14 px-5 flex items-center justify-between border-b border-white/[0.07]">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -2402,6 +2454,27 @@ export default function App() {
 
           {/* Zone 3: Single Primary Action + Mobile Quick Toggle */}
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                const nextMode = bgTheme.mode === 'gta6' ? 'normal' : 'gta6';
+                setBgTheme((prev) => ({ ...prev, mode: nextMode }));
+                void authedFetch('/api/background-theme', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ mode: nextMode }),
+                }).catch(() => {});
+              }}
+              className={`h-8 px-2.5 rounded-lg border text-xs font-semibold cursor-pointer whitespace-nowrap hidden sm:inline-flex items-center gap-1 print:hidden ${
+                bgTheme.mode !== 'normal'
+                  ? 'bg-fuchsia-500/25 text-fuchsia-200 border-fuchsia-400/50'
+                  : 'bg-[#0B0E14] text-slate-300 border-white/[0.1] hover:text-white'
+              }`}
+              title="Schimbă între fundal normal și fundal stil GTA 6"
+            >
+              🌴 {bgTheme.mode === 'generated' ? 'GTA 6 (AI)' : bgTheme.mode === 'gta6' ? 'GTA 6' : 'Normal'}
+            </button>
+
             <button
               type="button"
               onClick={() => setMobileSimpleView((v) => !v)}

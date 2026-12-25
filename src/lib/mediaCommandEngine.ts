@@ -5,6 +5,7 @@ import { routeImageGeneration, ImageGenerationRouteResult } from './worldAiOrche
 import { generateWhatsAppVideoClip } from './mediaGenerator.ts';
 import { evaluateSmartAlert, evaluateSmartRecovery } from './smartAlerts.ts';
 import { formatRomaniaHour } from './romaniaClock.ts';
+import { isKeyAvailable, learnRateLimitFromHeaders, recordKeyCooldown, recordKeyUsage } from './keyQuotaManager.ts';
 
 export interface MediaPhotoResult {
   ok: boolean;
@@ -50,7 +51,121 @@ export interface MediaCommandDeps {
 }
 
 export function isRealVideoProviderConfigured(): boolean {
-  return Boolean(process.env.VIDEO_GEN_API_URL && process.env.VIDEO_GEN_API_KEY);
+  return Boolean(process.env.VIDEO_GEN_API_URL?.trim() && process.env.VIDEO_GEN_API_KEY?.trim());
+}
+
+async function callConfiguredRealVideoProvider(params: {
+  prompt: string;
+  sourcePhotoBuffer?: Buffer | null;
+}): Promise<{
+  ok: boolean;
+  buffer?: Buffer | null;
+  mimetype?: string;
+  providerId: string;
+  modelUsed: string;
+  statusCode?: number;
+  error?: string;
+}> {
+  const endpoint = String(process.env.VIDEO_GEN_API_URL || '').trim();
+  const apiKey = String(process.env.VIDEO_GEN_API_KEY || '').trim();
+  const modelId = String(process.env.VIDEO_GEN_MODEL || 'video-gen').trim();
+  const providerId = 'video-gen';
+
+  if (!isKeyAvailable(providerId, modelId, apiKey)) {
+    return {
+      ok: false,
+      providerId,
+      modelUsed: modelId,
+      statusCode: 429,
+      error: 'cheie în pauză/cotă',
+    };
+  }
+
+  try {
+    const body: Record<string, any> = {
+      model: modelId,
+      prompt: redactSecretsBeforeAi(params.prompt).slice(0, 800),
+    };
+    if (params.sourcePhotoBuffer && params.sourcePhotoBuffer.length > 256) {
+      body.image_base64 = params.sourcePhotoBuffer.toString('base64');
+    }
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(45_000),
+    });
+    const learned = learnRateLimitFromHeaders(providerId, modelId, apiKey, res.headers, res.status);
+    recordKeyUsage(providerId, modelId, apiKey, Math.max(10, Math.ceil(params.prompt.length / 4)));
+
+    if (!res.ok) {
+      if (res.status === 429 || res.status === 401 || res.status === 403) {
+        recordKeyCooldown(
+          providerId,
+          modelId,
+          apiKey,
+          `HTTP ${res.status}`,
+          learned.retryAfterSeconds ?? (res.status === 429 ? 60 : 300),
+          res.headers?.get?.('retry-after')
+        );
+      }
+      return {
+        ok: false,
+        providerId,
+        modelUsed: modelId,
+        statusCode: res.status,
+        error: `HTTP ${res.status}`,
+      };
+    }
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (contentType.includes('video/')) {
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > 1024) {
+        return {
+          ok: true,
+          buffer: buf,
+          mimetype: contentType.split(';')[0] || 'video/mp4',
+          providerId,
+          modelUsed: modelId,
+          statusCode: res.status || 200,
+        };
+      }
+    } else {
+      const json: any = await res.json().catch(() => null);
+      const b64 = json?.video_base64 || json?.data?.[0]?.b64_json || json?.b64_mp4;
+      if (typeof b64 === 'string' && b64.length > 500) {
+        return {
+          ok: true,
+          buffer: Buffer.from(b64, 'base64'),
+          mimetype: 'video/mp4',
+          providerId,
+          modelUsed: modelId,
+          statusCode: res.status || 200,
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      providerId,
+      modelUsed: modelId,
+      statusCode: 502,
+      error: 'răspuns video invalid',
+    };
+  } catch (err: any) {
+    recordKeyUsage(providerId, modelId, apiKey, Math.max(5, Math.ceil(params.prompt.length / 4)));
+    return {
+      ok: false,
+      providerId,
+      modelUsed: modelId,
+      statusCode: 500,
+      error: redactSecretsBeforeAi(err?.message || 'eroare rețea video'),
+    };
+  }
 }
 
 export async function generateOwnerPhoto(
@@ -74,6 +189,7 @@ export async function generateOwnerPhoto(
   }
 
   const t0 = Date.now();
+  const usedDefaultRouter = !deps.imageGenerator;
   const genFn = deps.imageGenerator || routeImageGeneration;
   const imgRes = await genFn({ prompt: safeDesc, width: 1024, height: 1024, ai: deps.ai || null });
   const durationMs = Date.now() - t0;
@@ -82,7 +198,10 @@ export async function generateOwnerPhoto(
     const provider = imgRes.providerId || 'poze';
     const model = imgRes.modelUsed || 'poze';
     evaluateSmartRecovery({ scope: 'media_photo', summary: `Generarea de poze a revenit (${provider}).`, now: nowFn() });
-    recordAnswerAudit({ provider, model, durationMs, statusCode: 200, profile: 'poze' });
+    // routeImageGeneration already records the audit entry when used directly; avoid double logging
+    if (!usedDefaultRouter) {
+      recordAnswerAudit({ provider, model, durationMs, statusCode: 200, profile: 'poze' });
+    }
     recordFactJournal('Media', 'poza:ok', `Poză generată via ${provider} (${durationMs}ms, descriere ${safeDesc.length} ch).`);
     return {
       ok: true,
@@ -110,13 +229,15 @@ export async function generateOwnerPhoto(
     whatOwnerCanDo: 'Verifică cota cheilor foto din profilul „poze” sau încearcă mai târziu.',
     now: nowFn(),
   });
-  recordAnswerAudit({
-    provider: lastAttempt?.providerId || 'poze',
-    model: 'image-gen',
-    durationMs,
-    statusCode: codeNum,
-    profile: 'poze',
-  });
+  if (!usedDefaultRouter || !imgRes.attemptsLog?.length) {
+    recordAnswerAudit({
+      provider: lastAttempt?.providerId || 'poze',
+      model: 'image-gen',
+      durationMs,
+      statusCode: codeNum,
+      profile: 'poze',
+    });
+  }
   recordFactJournal('Media', 'poza:eroare', `${codeStr} la ${hour}: ${errText}`);
 
   return {
@@ -135,9 +256,11 @@ export async function generateOwnerPhoto(
 
 /**
  * Generates a short video for the owner:
- * 1. If a real video provider is configured (or injected in tests), calls it and labels 'video real'.
+ * 1. If a real video provider is configured (VIDEO_GEN_API_URL + VIDEO_GEN_API_KEY) or injected in tests,
+ *    calls it with per-key quota/cooldowns and labels 'video real'.
  * 2. Otherwise (or if real video provider fails/quota is down), creates an honest composed MP4
- *    from generated image(s) / owner photo, ALWAYS labeled 'video compus'.
+ *    from generated image(s) or owner photo, ALWAYS labeled 'video compus'.
+ * Writes EXACTLY ONE recordAnswerAudit entry per generation.
  */
 export async function generateOwnerVideo(
   rawDescription: string,
@@ -167,17 +290,18 @@ export async function generateOwnerVideo(
 
   // 1. Real video provider path (only if explicitly configured or injected)
   let realVideoFailNote = '';
+  let realVideoAudited = false;
   if (deps.realVideoGenerator || isRealVideoProviderConfigured()) {
     try {
       const realRes = deps.realVideoGenerator
         ? await deps.realVideoGenerator({ prompt: effectiveDesc, sourcePhotoBuffer })
-        : null;
+        : await callConfiguredRealVideoProvider({ prompt: effectiveDesc, sourcePhotoBuffer });
       if (realRes && realRes.ok && realRes.buffer) {
         const durationMs = Date.now() - t0;
-        const provider = realRes.providerId || 'video-provider';
+        const provider = realRes.providerId || 'video-gen';
         const model = realRes.modelUsed || 'video-model';
         evaluateSmartRecovery({ scope: 'media_video', summary: `Generarea video a revenit (${provider}).`, now: nowFn() });
-        recordAnswerAudit({ provider, model, durationMs, statusCode: 200, profile: 'poze' });
+        recordAnswerAudit({ provider, model, durationMs, statusCode: realRes.statusCode || 200, profile: 'poze' });
         recordFactJournal('Media', 'video:real', `Video real generat via ${provider} (${durationMs}ms).`);
         return {
           ok: true,
@@ -193,7 +317,16 @@ export async function generateOwnerVideo(
         };
       }
       if (realRes && !realRes.ok) {
-        realVideoFailNote = ` (furnizor video real indisponibil: ${realRes.statusCode ? `HTTP ${realRes.statusCode}` : redactSecretsBeforeAi(realRes.error || 'eroare')})`;
+        const failCode = realRes.statusCode || 503;
+        realVideoAudited = true;
+        recordAnswerAudit({
+          provider: realRes.providerId || 'video-gen',
+          model: realRes.modelUsed || 'video-model',
+          durationMs: Date.now() - t0,
+          statusCode: failCode,
+          profile: 'poze',
+        });
+        realVideoFailNote = ` (furnizor video real indisponibil: HTTP ${failCode})`;
       }
     } catch (err: any) {
       realVideoFailNote = ` (eroare video real: ${redactSecretsBeforeAi(err?.message || 'eroare')})`;
@@ -201,16 +334,19 @@ export async function generateOwnerVideo(
   }
 
   // 2. Honest fallback: video compus from generated frame(s) or owner photo (NEVER pretends to be AI video)
+  const usedDefaultRouter = !deps.imageGenerator;
   const genFn = deps.imageGenerator || routeImageGeneration;
   const framesCollected: Array<{ buffer: Buffer; engine: string }> = [];
   let frameError = '';
   let lastStatus = 503;
   let lastProvider = 'poze';
+  let frameAlreadyAudited = false;
 
   if (sourcePhotoBuffer && sourcePhotoBuffer.length > 256) {
     framesCollected.push({ buffer: sourcePhotoBuffer, engine: 'Poză trimisă de proprietar' });
   } else {
     const img1 = await genFn({ prompt: effectiveDesc, width: 1024, height: 1024, ai: deps.ai || null });
+    frameAlreadyAudited = usedDefaultRouter && Boolean(img1.attemptsLog?.length || img1.ok);
     if (img1.ok && img1.buffer) {
       framesCollected.push({ buffer: img1.buffer, engine: `${img1.providerId || 'poze'} / ${img1.modelUsed || 'poze'}` });
       lastProvider = img1.providerId || 'poze';
@@ -235,7 +371,9 @@ export async function generateOwnerVideo(
       whatOwnerCanDo: 'Configurează un furnizor video real sau verifică cota foto din profilul „poze”.',
       now: nowFn(),
     });
-    recordAnswerAudit({ provider: lastProvider, model: 'video-compus', durationMs, statusCode: lastStatus, profile: 'poze' });
+    if (!frameAlreadyAudited && !realVideoAudited) {
+      recordAnswerAudit({ provider: lastProvider, model: 'video-compus', durationMs, statusCode: lastStatus, profile: 'poze' });
+    }
     recordFactJournal('Media', 'video:eroare', `${codeStr} la ${hour}: ${frameError}`);
     return {
       ok: false,
@@ -267,13 +405,16 @@ export async function generateOwnerVideo(
     const durationMs = Date.now() - t0;
     if (clip && clip.buffer) {
       evaluateSmartRecovery({ scope: 'media_video', summary: `Generarea de video compus a revenit (${lastProvider}).`, now: nowFn() });
-      recordAnswerAudit({
-        provider: lastProvider,
-        model: 'video compus (MP4)',
-        durationMs,
-        statusCode: 200,
-        profile: 'poze',
-      });
+      // Write exactly ONE audit entry per video generation
+      if (!frameAlreadyAudited && !realVideoAudited) {
+        recordAnswerAudit({
+          provider: lastProvider,
+          model: 'video compus (MP4)',
+          durationMs,
+          statusCode: 200,
+          profile: 'poze',
+        });
+      }
       recordFactJournal('Media', 'video:compus', `Video compus creat din ${framesCollected.length} cadru(e) (${durationMs}ms).`);
       return {
         ok: true,
@@ -301,7 +442,9 @@ export async function generateOwnerVideo(
       whatOwnerCanDo: 'Verifică disponibilitatea ffmpeg pe server sau trimite din nou comanda.',
       now: nowFn(),
     });
-    recordAnswerAudit({ provider: lastProvider, model: 'video-compus', durationMs, statusCode: 500, profile: 'poze' });
+    if (!frameAlreadyAudited && !realVideoAudited) {
+      recordAnswerAudit({ provider: lastProvider, model: 'video-compus', durationMs, statusCode: 500, profile: 'poze' });
+    }
     return {
       ok: false,
       buffer: null,

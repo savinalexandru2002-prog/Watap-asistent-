@@ -209,7 +209,7 @@ import {
   syncExperimentAgentsWithConfiguredAis,
 } from './src/lib/classroomExperiment.ts';
 import { getRomaniaClockSnapshot, formatRomaniaClockForTelegram } from './src/lib/romaniaClock.ts';
-import { evaluateSmartAlert, evaluateSmartRecovery, getActiveSmartAlerts } from './src/lib/smartAlerts.ts';
+import { initSmartAlerts, evaluateSmartAlert, evaluateSmartRecovery, getActiveSmartAlerts } from './src/lib/smartAlerts.ts';
 import {
   initElectricianReports,
   listElectricianReports,
@@ -223,6 +223,7 @@ import {
   formatReportForWhatsApp,
   formatReportsListForTelegram,
   parseQuickReportInput,
+  wasLastReportPersistOk,
 } from './src/lib/electricianReport.ts';
 import {
   initMorningDigestConfig,
@@ -4275,6 +4276,9 @@ async function applyGithubUpdateWithVerification(targetSha?: string): Promise<{
 
 async function runMorningBriefingIfDue() {
   try {
+    // Point 6: When the new unified morning digest is enabled, skip the legacy 07:00 briefing so owner receives only ONE digest.
+    if (getMorningDigestConfig().enabled) return;
+
     const now = new Date();
     const dateStr = getBucharestDateKey(now);
     const bucharestHour = getBucharestHour(now);
@@ -7871,13 +7875,10 @@ Text de tradus:
     res.json({ success: true, clock: getRomaniaClockSnapshot(new Date(), cfg.timeHHMM, cfg.enabled) });
   });
 
-  // Point 6: Dashboard media buttons (photo & video / honest video compus)
+  // Point 6: Dashboard media buttons (photo & video / honest video compus) — single error message per request
   app.post('/api/media/photo', requireAdmin, async (req, res) => {
     const description = String(req.body?.description || '').trim();
     const out = await generateOwnerPhoto(description, { ai });
-    if (out.alertMessage) {
-      await telegramManager.sendOwnerAlert('media-photo', out.providerId, out.alertMessage, 0).catch(() => {});
-    }
     if (!out.ok || !out.buffer) {
       return res.status(out.statusCode >= 400 ? out.statusCode : 503).json({
         success: false,
@@ -7908,9 +7909,6 @@ Text de tradus:
       if (b64) sourceBuf = Buffer.from(b64, 'base64');
     }
     const out = await generateOwnerVideo(description, sourceBuf, { ai });
-    if (out.alertMessage) {
-      await telegramManager.sendOwnerAlert('media-video', out.providerId, out.alertMessage, 0).catch(() => {});
-    }
     if (!out.ok || !out.buffer) {
       return res.status(out.statusCode >= 400 ? out.statusCode : 503).json({
         success: false,
@@ -7936,7 +7934,108 @@ Text de tradus:
     });
   });
 
+  // Point 8: GTA 6-style background theme persisted in DB (no external assets/logos)
+  const BG_THEME_DB_KEY = 'background_theme_v1';
+  const GTA6_BG_PROMPT =
+    'Oraș tropical neon la apus de soare, palmieri în siluetă pe marginea oceanului, cer roz-violet cu nori luminoși, reflexii calde și lumini de seară pe bulevard, atmosferă cinematică minimalistă, fără text, fără logo-uri, fără mărci';
+  type BgMode = 'normal' | 'gta6' | 'generated';
+  interface BgThemeState {
+    mode: BgMode;
+    generatedDataUrl: string | null;
+    generatedLabel: string | null;
+    updatedAt: string;
+  }
+  let backgroundThemeState: BgThemeState = {
+    mode: 'normal',
+    generatedDataUrl: null,
+    generatedLabel: null,
+    updatedAt: new Date().toISOString(),
+  };
+
+  const loadBackgroundTheme = async (): Promise<BgThemeState> => {
+    try {
+      const raw = await getSetting(BG_THEME_DB_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          const m = parsed.mode === 'gta6' || parsed.mode === 'generated' ? parsed.mode : 'normal';
+          const img =
+            typeof parsed.generatedDataUrl === 'string' && parsed.generatedDataUrl.startsWith('data:image/')
+              ? parsed.generatedDataUrl
+              : null;
+          backgroundThemeState = {
+            mode: m === 'generated' && !img ? 'gta6' : m,
+            generatedDataUrl: img,
+            generatedLabel: typeof parsed.generatedLabel === 'string' ? parsed.generatedLabel : null,
+            updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+          };
+        }
+      }
+    } catch {}
+    return { ...backgroundThemeState };
+  };
+
+  const saveBackgroundTheme = async (next: BgThemeState): Promise<boolean> => {
+    backgroundThemeState = { ...next, updatedAt: new Date().toISOString() };
+    try {
+      return await setSetting(BG_THEME_DB_KEY, JSON.stringify(backgroundThemeState));
+    } catch {
+      return false;
+    }
+  };
+
+  app.get('/api/background-theme', requireAdmin, (_req, res) => {
+    res.json({ success: true, theme: backgroundThemeState });
+  });
+
+  app.post('/api/background-theme', requireAdmin, async (req, res) => {
+    const rawMode = String(req.body?.mode || '').toLowerCase().trim();
+    const mode: BgMode =
+      rawMode === 'gta6' || rawMode === 'gta'
+        ? 'gta6'
+        : rawMode === 'generated' && backgroundThemeState.generatedDataUrl
+          ? 'generated'
+          : 'normal';
+    const saved = await saveBackgroundTheme({ ...backgroundThemeState, mode });
+    if (!saved) {
+      return res.status(500).json({ success: false, error: 'Nu s-a putut salva tema de fundal în baza de date.' });
+    }
+    res.json({ success: true, theme: backgroundThemeState });
+  });
+
+  app.post('/api/background-theme/generate', requireAdmin, async (_req, res) => {
+    const out = await generateOwnerPhoto(GTA6_BG_PROMPT, { ai });
+    if (!out.ok || !out.buffer) {
+      // Fallback honestly to local CSS/SVG GTA 6 sunset theme when no media provider answers
+      await saveBackgroundTheme({ ...backgroundThemeState, mode: 'gta6' });
+      return res.status(out.statusCode >= 400 ? out.statusCode : 503).json({
+        success: false,
+        fallback: 'local',
+        theme: backgroundThemeState,
+        error: out.caption,
+        statusCode: out.statusCode,
+      });
+    }
+    const dataUrl = `data:${out.mimetype || 'image/jpeg'};base64,${out.buffer.toString('base64')}`;
+    const saved = await saveBackgroundTheme({
+      mode: 'generated',
+      generatedDataUrl: dataUrl,
+      generatedLabel: `${out.providerId} · ${out.modelUsed}`,
+      updatedAt: new Date().toISOString(),
+    });
+    if (!saved) {
+      return res.status(500).json({ success: false, error: 'Fundal generat, dar salvarea în baza de date a eșuat.' });
+    }
+    res.json({ success: true, theme: backgroundThemeState, caption: out.caption });
+  });
+
   // Point 7: Electrician Daily Reports CRUD (owner-only, secret-redacted, persisted in DB)
+  const reportDbFail = (res: any) =>
+    res.status(500).json({
+      success: false,
+      error: 'Eroare la salvarea raportului în baza de date. Modificarea nu este garantată după restart.',
+    });
+
   app.get('/api/reports', requireAdmin, (_req, res) => {
     res.json({ success: true, reports: listElectricianReports() });
   });
@@ -7949,6 +8048,7 @@ Text de tradus:
 
   app.post('/api/reports', requireAdmin, async (req, res) => {
     const created = await createElectricianReport(req.body || {});
+    if (!wasLastReportPersistOk()) return reportDbFail(res);
     recordFactJournal('Proprietar', 'raport:nou', `Raport electrician #${created.number} creat.`);
     res.json({ success: true, report: created, whatsappText: formatReportForWhatsApp(created) });
   });
@@ -7956,6 +8056,7 @@ Text de tradus:
   app.put('/api/reports/:id', requireAdmin, async (req, res) => {
     const updated = await updateElectricianReport(req.params.id, req.body || {});
     if (!updated) return res.status(404).json({ success: false, error: 'Raport negăsit.' });
+    if (!wasLastReportPersistOk()) return reportDbFail(res);
     res.json({ success: true, report: updated, whatsappText: formatReportForWhatsApp(updated) });
   });
 
@@ -7963,6 +8064,7 @@ Text de tradus:
     const confirmed = req.body?.confirmed === true || req.query?.confirmed === 'true';
     const out = await deleteElectricianReport(req.params.id, confirmed);
     if (!out.ok) return res.status(confirmed ? 404 : 400).json({ success: false, error: out.error });
+    if (!wasLastReportPersistOk()) return reportDbFail(res);
     recordFactJournal('Proprietar', 'raport:sterge', `Raport ${req.params.id} șters cu confirmare.`);
     res.json({ success: true, deleted: true });
   });
@@ -7974,12 +8076,14 @@ Text de tradus:
       unit: String(req.body?.unit || 'buc'),
     });
     if (!updated) return res.status(404).json({ success: false, error: 'Raport negăsit.' });
+    if (!wasLastReportPersistOk()) return reportDbFail(res);
     res.json({ success: true, report: updated, whatsappText: formatReportForWhatsApp(updated) });
   });
 
   app.delete('/api/reports/:id/materials/:matId', requireAdmin, async (req, res) => {
     const updated = await removeMaterialFromReport(req.params.id, req.params.matId);
     if (!updated) return res.status(404).json({ success: false, error: 'Raport negăsit.' });
+    if (!wasLastReportPersistOk()) return reportDbFail(res);
     res.json({ success: true, report: updated, whatsappText: formatReportForWhatsApp(updated) });
   });
 
@@ -7990,6 +8094,7 @@ Text de tradus:
       dataUrl: String(req.body?.dataUrl || ''),
     });
     if (!updated) return res.status(404).json({ success: false, error: 'Raport negăsit.' });
+    if (!wasLastReportPersistOk()) return reportDbFail(res);
     res.json({ success: true, report: updated });
   });
 
@@ -8105,6 +8210,8 @@ Text de tradus:
     await initVoiceMatcher().catch(() => {});
     await initElectricianReports().catch(() => {});
     await initMorningDigestConfig().catch(() => {});
+    await initSmartAlerts().catch(() => {});
+    await loadBackgroundTheme().catch(() => {});
     await initClassroomExperiment(getConfiguredExperimentAis()).catch(() => {});
     await resumeBauLoopOnStartupIfEnabled({
       getBauCycleDeps: buildBauCycleDeps,
@@ -9101,9 +9208,6 @@ Text de tradus:
         },
         onPhotoCommand: async ({ description }) => {
           const out = await generateOwnerPhoto(description, { ai });
-          if (out.alertMessage) {
-            await telegramManager.sendOwnerAlert('media-photo', out.providerId, out.alertMessage, 0).catch(() => {});
-          }
           return {
             text: out.caption,
             modelUsed: out.modelUsed,
@@ -9111,16 +9215,53 @@ Text de tradus:
             photo: out.ok && out.buffer ? { buffer: out.buffer, mimetype: out.mimetype, caption: out.caption } : null,
           };
         },
-        onVideoCommand: async ({ description }) => {
-          const out = await generateOwnerVideo(description, null, { ai });
-          if (out.alertMessage) {
-            await telegramManager.sendOwnerAlert('media-video', out.providerId, out.alertMessage, 0).catch(() => {});
-          }
+        onVideoCommand: async ({ description, sourcePhotoBuffer }) => {
+          const out = await generateOwnerVideo(description, sourcePhotoBuffer || null, { ai });
           return {
             text: out.caption,
             modelUsed: out.modelUsed,
             durationMs: out.durationMs,
             video: out.ok && out.buffer ? { buffer: out.buffer, mimetype: out.mimetype, caption: out.caption } : null,
+          };
+        },
+        onBackgroundCommand: async ({ rawArgs }) => {
+          const low = String(rawArgs || '').trim().toLowerCase();
+          if (low === 'normal') {
+            await saveBackgroundTheme({ ...backgroundThemeState, mode: 'normal' });
+            return { text: '✅ Fundal setat pe: normal (salvat pentru după restart).', modelUsed: 'local', durationMs: 1 };
+          }
+          if (low === 'gta' || low === 'gta6') {
+            await saveBackgroundTheme({ ...backgroundThemeState, mode: 'gta6' });
+            return { text: '🌴 Fundal setat pe: stil GTA 6 local (neon sunset, palmieri, fără internet).', modelUsed: 'local', durationMs: 1 };
+          }
+          if (low === 'nou' || low === 'genereaza' || low === 'generează') {
+            const out = await generateOwnerPhoto(GTA6_BG_PROMPT, { ai });
+            if (!out.ok || !out.buffer) {
+              await saveBackgroundTheme({ ...backgroundThemeState, mode: 'gta6' });
+              return {
+                text: `${out.caption}\nAm păstrat fundalul local desenat stil GTA 6.`,
+                modelUsed: out.modelUsed,
+                durationMs: out.durationMs,
+              };
+            }
+            const dataUrl = `data:${out.mimetype || 'image/jpeg'};base64,${out.buffer.toString('base64')}`;
+            await saveBackgroundTheme({
+              mode: 'generated',
+              generatedDataUrl: dataUrl,
+              generatedLabel: `${out.providerId} · ${out.modelUsed}`,
+              updatedAt: new Date().toISOString(),
+            });
+            return {
+              text: `🌆 Fundal nou stil GTA 6 generat și salvat (${out.providerId} · ${out.modelUsed}).`,
+              modelUsed: out.modelUsed,
+              durationMs: out.durationMs,
+              photo: { buffer: out.buffer, mimetype: out.mimetype, caption: `🌆 Fundal nou stil GTA 6 (${out.providerId})` },
+            };
+          }
+          return {
+            text: `Tema curentă: ${backgroundThemeState.mode}. Folosește: /fundal gta, /fundal normal sau /fundal nou.`,
+            modelUsed: 'local',
+            durationMs: 1,
           };
         },
         onReportCommand: async ({ rawArgs }) => {
@@ -9197,11 +9338,19 @@ Text de tradus:
       checkForNewGithubCommitAndAlert().catch(() => {});
     }, 15 * 60_000);
 
-    // Initial total system verification after server stabilizes
+    // Initial total system verification & missed morning digest catch-up after server stabilizes
     setTimeout(() => {
       runHourlyTotalSystemVerificationAndTest().catch(() => {});
       checkAndDispatchTelegramAlerts().catch(() => {});
       checkForNewGithubCommitAndAlert().catch(() => {});
+      if (shouldSendScheduledDigest()) {
+        buildLiveMorningDigest()
+          .then(async (txt) => {
+            const ok = await telegramManager.sendOwnerAlert('morning-digest-daily', getRomaniaClockSnapshot().dateKey, txt, 0).catch(() => false);
+            if (ok) await markDigestSentForDate();
+          })
+          .catch(() => {});
+      }
     }, 4000);
 
     // Recurring total system verification every 1 hour (3600 seconds)

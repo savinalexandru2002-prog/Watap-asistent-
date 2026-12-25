@@ -91,7 +91,8 @@ export function shouldSendScheduledDigest(now: Date = new Date()): boolean {
   if (!config.enabled) return false;
   const clock = getRomaniaClockSnapshot(now, config.timeHHMM, config.enabled);
   if (config.lastSentDateKey === clock.dateKey) return false;
-  return clock.hhmm === config.timeHHMM;
+  // Catch-up: send at scheduled time OR at first startup later on the same day if the server was offline
+  return clock.hhmm >= config.timeHHMM;
 }
 
 export async function markDigestSentForDate(now: Date = new Date()): Promise<void> {

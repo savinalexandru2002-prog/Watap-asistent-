@@ -187,6 +187,8 @@ import {
   formatRomaniaClockForTelegram,
 } from '../src/lib/romaniaClock.ts';
 import {
+  initSmartAlerts,
+  flushSmartAlertsToDb,
   evaluateSmartAlert,
   evaluateSmartRecovery,
   resetSmartAlertsForTest,
@@ -201,6 +203,7 @@ import {
   deleteElectricianReport,
   formatReportForWhatsApp,
   parseQuickReportInput,
+  wasLastReportPersistOk,
 } from '../src/lib/electricianReport.ts';
 import {
   resetMorningDigestForTest,
@@ -208,6 +211,7 @@ import {
   setMorningDigestTime,
   setMorningDigestEnabled,
   shouldSendScheduledDigest,
+  markDigestSentForDate,
   buildMorningDigestText,
   getMorningDigestConfig,
 } from '../src/lib/morningDigest.ts';
@@ -1818,16 +1822,18 @@ test('Provider failure drops verifiedWorking immediately (no green after failure
   }
 });
 
-test('Vision analysis fails over from Gemini 429 to Groq Vision and fails honestly when all vision AIs fail', async () => {
+test('Vision analysis fails over from Gemini 429 to OpenAI Vision (exclusive poze profile) and fails honestly when all vision AIs fail', async () => {
   const origFetch = globalThis.fetch;
   const origGem = process.env.GEMINI_API_KEY;
+  const origOpenAi = process.env.OPENAI_API_KEY;
   const origGroq = process.env.GROQ_API_KEY;
   const origOr = process.env.OPENROUTER_API_KEY;
   resetAllProviderCooldownsForTest();
 
   try {
     process.env.GEMINI_API_KEY = 'gem-test-key-vision';
-    process.env.GROQ_API_KEY = 'gsk_test_vision_key';
+    process.env.OPENAI_API_KEY = 'sk-test-openai-vision-key';
+    process.env.GROQ_API_KEY = 'gsk_test_vision_outside_poze';
     delete process.env.OPENROUTER_API_KEY;
 
     __setGeminiClientFactoryForTest((() => ({
@@ -1840,8 +1846,14 @@ test('Vision analysis fails over from Gemini 429 to Groq Vision and fails honest
       },
     })) as any);
 
+    let groqVisionCalled = 0;
     globalThis.fetch = (async (input: any) => {
-      if (String(input).includes('api.groq.com')) {
+      const url = String(input);
+      if (url.includes('api.groq.com')) {
+        groqVisionCalled += 1;
+        return new Response('Must not call Groq outside poze profile', { status: 500 });
+      }
+      if (url.includes('api.openai.com/v1/chat/completions')) {
         return new Response(
           JSON.stringify({
             choices: [{ message: { content: 'În poză apare o pisică portocalie pe o canapea.' } }],
@@ -1855,22 +1867,26 @@ test('Vision analysis fails over from Gemini 429 to Groq Vision and fails honest
     const fakeImg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
     const okRes = await analyzePhotoBuffer({ buffer: fakeImg, mimeType: 'image/jpeg', senderName: 'Ana' });
     assert.equal(okRes.ok, true);
+    assert.equal(groqVisionCalled, 0);
     assert.ok(okRes.description?.includes('pisică'));
-    assert.equal(okRes.modelUsed, 'Groq Vision (Llama 4 Scout)');
+    assert.equal(okRes.modelUsed, 'OpenAI Vision (gpt-4o-mini)');
 
-    // Now simulate all vision AIs unconfigured -> honest failure message
+    // Now simulate all poze vision AIs unconfigured -> honest failure message (Groq still ignored)
     delete process.env.GEMINI_API_KEY;
-    delete process.env.GROQ_API_KEY;
+    delete process.env.OPENAI_API_KEY;
     resetAllProviderCooldownsForTest();
     const failRes = await analyzePhotoBuffer({ buffer: fakeImg, mimeType: 'image/jpeg', senderName: 'Ana' });
     assert.equal(failRes.ok, false);
     assert.equal(failRes.description, null);
+    assert.equal(groqVisionCalled, 0);
     assert.ok(failRes.honestMessage.toLowerCase().includes('nu pot vedea poza acum'));
   } finally {
     __setGeminiClientFactoryForTest(null);
     globalThis.fetch = origFetch;
     if (origGem === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = origGem;
+    if (origOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = origOpenAi;
     if (origGroq === undefined) delete process.env.GROQ_API_KEY;
     else process.env.GROQ_API_KEY = origGroq;
     if (origOr === undefined) delete process.env.OPENROUTER_API_KEY;
@@ -1883,6 +1899,7 @@ test('Video analysis enforces size/duration limits honestly and combines frames 
   const origFetch = globalThis.fetch;
   const origGroq = process.env.GROQ_API_KEY;
   const origOr = process.env.OPENROUTER_API_KEY;
+  const origOpenAiVid = process.env.OPENAI_API_KEY;
   resetAllProviderCooldownsForTest();
 
   try {
@@ -1904,9 +1921,10 @@ test('Video analysis enforces size/duration limits honestly and combines frames 
     assert.equal(longRes.limitExceeded, true);
     assert.ok(longRes.honestMessage.includes('60s'));
 
-    // 3. Valid video -> processes extracted frames + audio transcript
+    // 3. Valid video -> processes extracted frames (via 'poze' vision provider OpenAI) + audio transcript (via Groq Whisper)
     process.env.GROQ_API_KEY = 'gsk_test_video_audio';
-    process.env.OPENROUTER_API_KEY = 'sk-or-v1-test-video';
+    process.env.OPENAI_API_KEY = 'sk-test-openai-video-vision';
+    delete process.env.OPENROUTER_API_KEY;
     globalThis.fetch = (async (input: any) => {
       const url = String(input);
       if (url.includes('audio/transcriptions')) {
@@ -1915,7 +1933,7 @@ test('Video analysis enforces size/duration limits honestly and combines frames 
           headers: { 'Content-Type': 'application/json' },
         });
       }
-      if (url.includes('openrouter.ai')) {
+      if (url.includes('api.openai.com/v1/chat/completions')) {
         return new Response(
           JSON.stringify({ choices: [{ message: { content: 'Cer portocaliu de apus peste mare.' } }] }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -1984,6 +2002,8 @@ test('Video analysis enforces size/duration limits honestly and combines frames 
     else process.env.GROQ_API_KEY = origGroq;
     if (origOr === undefined) delete process.env.OPENROUTER_API_KEY;
     else process.env.OPENROUTER_API_KEY = origOr;
+    if (origOpenAiVid === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = origOpenAiVid;
     resetAllProviderCooldownsForTest();
   }
 });
@@ -5966,5 +5986,311 @@ test('Points 6-12: Media /poza & /video, electrician report CRUD, smart alerts d
   __setSettingsAdapterForTest(null);
   __clearMemorySettingsForTest();
 });
+
+test('Point 7: Real wiring tests for Points 1-6 (exclusive poze vision & gpt-image-1, telegram_logs secret scrubbing, real video provider & single audit entry, print isolation & DB fail, persistent smart alerts, missed morning digest)', async () => {
+  const prevFetch = globalThis.fetch;
+  const prevGem = process.env.GEMINI_API_KEY;
+  const prevGroq = process.env.GROQ_API_KEY;
+  const prevOr = process.env.OPENROUTER_API_KEY;
+  const prevMis = process.env.MISTRAL_API_KEY;
+  const prevGh = process.env.GITHUB_TOKEN;
+  const prevOpenAi = process.env.OPENAI_API_KEY;
+  const prevVidUrl = process.env.VIDEO_GEN_API_URL;
+  const prevVidKey = process.env.VIDEO_GEN_API_KEY;
+  const prevVidModel = process.env.VIDEO_GEN_MODEL;
+  const prevSend = telegramManager.sendTextMessage;
+  const prevSendVid = telegramManager.sendVideoMessage;
+
+  const memDb = new Map<string, string>();
+  __setSettingsAdapterForTest({
+    readFromDb: async (k) => memDb.get(k) ?? null,
+    writeToDb: async (k, v) => { memDb.set(k, v); },
+  });
+
+  try {
+    resetKeyQuotasForTest();
+    resetJournalsForTest();
+    resetAllProviderCooldownsForTest();
+    resetSmartAlertsForTest();
+    resetMorningDigestForTest();
+    resetElectricianReportsForTest();
+
+    // 1. Vision MUST ONLY use providers in the 'poze' profile (never groq/openrouter/mistral/github)
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    process.env.GROQ_API_KEY = 'gsk_FAKE_OUTSIDE_POZE_0000000000001';
+    process.env.OPENROUTER_API_KEY = 'sk-or-v1-FAKE_OUTSIDE_POZE_0000001';
+    process.env.MISTRAL_API_KEY = 'FAKE_MISTRAL_OUTSIDE_POZE_0000001';
+    process.env.GITHUB_TOKEN = 'ghp_FAKE_OUTSIDE_POZE_000000000001';
+
+    let outsideVisionCalls = 0;
+    globalThis.fetch = (async () => {
+      outsideVisionCalls += 1;
+      return new Response(JSON.stringify({ error: 'must not be called' }), { status: 500 });
+    }) as any;
+
+    const rawPattern = Buffer.alloc(128 * 128 * 3);
+    for (let i = 0; i < 128 * 128; i += 1) {
+      const x = i % 128;
+      const y = Math.floor(i / 128);
+      rawPattern[i * 3] = (x * 7 + y * 3) & 255;
+      rawPattern[i * 3 + 1] = (x * 5 + y * 11) & 255;
+      rawPattern[i * 3 + 2] = (x * 13 + y * 17) & 255;
+    }
+    const sampleImg = await sharp(rawPattern, {
+      raw: { width: 128, height: 128, channels: 3 },
+    })
+      .jpeg({ quality: 95 })
+      .toBuffer();
+
+    const visRes = await routeVisionAnalysis({
+      imageBuffer: sampleImg,
+      prompt: 'ce este în imagine?',
+      ai: null,
+    });
+    assert.equal(visRes.ok, false);
+    assert.equal(outsideVisionCalls, 0, 'Vision must NOT call providers outside the poze profile chain');
+    assert.ok(visRes.error?.includes('poze'));
+
+    // OpenAI image generation uses model from poze chain (gpt-image-1), NOT hardcoded dall-e-3
+    process.env.OPENAI_API_KEY = 'sk-FAKE_OPENAI_POZE_00000000000002';
+    let seenOpenAiModel = '';
+    globalThis.fetch = (async (url: string, init?: any) => {
+      if (String(url).includes('api.openai.com/v1/images/generations')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        seenOpenAiModel = body.model;
+        return new Response(
+          JSON.stringify({ data: [{ b64_json: sampleImg.toString('base64') }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('', { status: 404 });
+    }) as any;
+    const oaiImg = await routeImageGeneration({ prompt: 'apus calm neon', ai: null });
+    assert.equal(oaiImg.ok, true);
+    assert.equal(seenOpenAiModel, 'gpt-image-1', 'OpenAI generation must use model from poze chain');
+
+    // 2. telegram_logs saved in DB MUST NEVER contain raw secrets or parola=...
+    const tgSent: string[] = [];
+    telegramManager.sendTextMessage = (async (_cid: string, txt: string) => { tgSent.push(txt); return true; }) as any;
+    telegramManager.sendVideoMessage = (async () => true) as any;
+    telegramManager.configureForTest({
+      ownerChatId: '777111222',
+      enabled: true,
+      hooks: {
+        onChatReply: async () => ({ text: 'am notat', modelUsed: 'test', durationMs: 1 }),
+        onStopCommand: async () => 'ok',
+        onStartCommand: async () => 'ok',
+        onStatusCommand: async () => 'ok',
+        onTeamCommand: async () => 'ok',
+        onVerdictCommand: async () => 'ok',
+        onSummaryCommand: async () => 'ok',
+        onApproveCycle: async () => ({ ok: true, message: 'ok' }),
+        onRejectCycle: async () => ({ ok: true, message: 'ok' }),
+      },
+    });
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        message_id: 11,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 999888, type: 'private' },
+        from: { id: 999888, first_name: 'Strain' },
+        text: '/bau parola=SuperSecretPass999 ghp_FAKE_RAW_TOKEN_999999999999',
+      },
+    });
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        message_id: 12,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 777111222, type: 'private' },
+        from: { id: 777111222, first_name: 'Alexandru' },
+        text: 'nota mea: parola=OwnerFakePwd888',
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    const savedTgLogs = memDb.get('telegram_logs') || '';
+    assert.ok(savedTgLogs.length > 0, 'telegram_logs must be written to DB');
+    assert.ok(!savedTgLogs.includes('SuperSecretPass999'), 'Denied command secret must NOT enter telegram_logs');
+    assert.ok(!savedTgLogs.includes('OwnerFakePwd888'), 'Owner parola=... must NOT enter telegram_logs');
+    assert.ok(!savedTgLogs.includes('ghp_FAKE_RAW_TOKEN_999999999999'), 'Raw token must NOT enter telegram_logs');
+    assert.ok(savedTgLogs.includes('[ASCUNS]'));
+
+    // 3. /video with configured real video provider calls it, increments per-key counter, writes SINGLE audit entry
+    resetKeyQuotasForTest();
+    resetJournalsForTest();
+    process.env.VIDEO_GEN_API_URL = 'https://fake-video.local/generate';
+    process.env.VIDEO_GEN_API_KEY = 'vk_FAKE_TEST_VIDEO_KEY_00000001';
+    process.env.VIDEO_GEN_MODEL = 'veo-test-1';
+
+    let videoApiCalled = 0;
+    const fakeMp4 = Buffer.concat([Buffer.from('00000018667479706d703432', 'hex'), Buffer.alloc(2048, 7)]);
+    globalThis.fetch = (async (url: string) => {
+      if (String(url).includes('fake-video.local/generate')) {
+        videoApiCalled += 1;
+        return new Response(new Uint8Array(fakeMp4), { status: 200, headers: { 'content-type': 'video/mp4' } });
+      }
+      return new Response('', { status: 404 });
+    }) as any;
+
+    const realVid = await generateOwnerVideo('clasa Alexiei', null, {});
+    assert.equal(realVid.ok, true);
+    assert.equal(realVid.kind, 'video_real');
+    assert.equal(videoApiCalled, 1, 'Configured real video provider must be called');
+    const vidKeyDiag = getKeyDiagnosticsList().find((k) => k.provider === 'video-gen');
+    assert.ok(vidKeyDiag && vidKeyDiag.requestsDay === 1, 'Real video provider must update per-key counter');
+    assert.equal(getAnswerHistory(20).length, 1, 'Video generation must write EXACTLY ONE answer audit entry');
+
+    // Error reported ONCE (caption returned, no duplicate alert sent by Telegram handler)
+    resetJournalsForTest();
+    const errOnce = await generateOwnerPhoto('test fail', {
+      imageGenerator: async () => ({ ok: false, buffer: null, error: 'HTTP 429 limit', attemptsLog: [{ providerId: 'fake', status: 429, error: 'HTTP 429' }] }),
+    });
+    assert.equal(errOnce.ok, false);
+    assert.equal(getAnswerHistory(20).length, 1, 'Failed photo generation must write EXACTLY ONE audit entry');
+
+    // 4. Print isolation CSS + honest DB save failure on electrician reports
+    const cssText = fs.readFileSync(path.resolve(process.cwd(), 'src/index.css'), 'utf-8');
+    const reportTsx = fs.readFileSync(path.resolve(process.cwd(), 'src/components/ElectricianReportPanel.tsx'), 'utf-8');
+    assert.ok(cssText.includes('.electrician-print-root') && cssText.includes('visibility: hidden !important'), 'Print CSS must hide rest of dashboard');
+    assert.ok(reportTsx.includes('electrician-print-root'), 'ElectricianReportPanel must mark active report for isolated print');
+
+    __setSettingsAdapterForTest({
+      readFromDb: async () => null,
+      writeToDb: async () => { throw new Error('DB down simulated'); },
+    });
+    await createElectricianReport({ beneficiary: 'TestFail' });
+    assert.equal(wasLastReportPersistOk(), false, 'Failed DB save MUST report wasLastReportPersistOk() === false');
+
+    // 5. Smart alerts persist across simulated restart and deduplicate by causeKey + code (ignoring text changes)
+    __setSettingsAdapterForTest({
+      readFromDb: async (k) => memDb.get(k) ?? null,
+      writeToDb: async (k, v) => { memDb.set(k, v); },
+    });
+    resetSmartAlertsForTest();
+    const sa1 = evaluateSmartAlert({
+      scope: 'ai-down',
+      causeKey: 'gemini:quota',
+      code: '429',
+      whatBroke: 'Descrierea inițială A',
+      whatOwnerCanDo: 'Așteaptă resetul',
+    });
+    assert.equal(sa1.shouldNotify, true);
+    await flushSmartAlertsToDb();
+    // Simulate process restart
+    resetSmartAlertsForTest();
+    const loadedAlerts = await initSmartAlerts();
+    assert.equal(loadedAlerts, 1, 'Active alerts must reload from DB after restart');
+    const sa2 = evaluateSmartAlert({
+      scope: 'ai-down',
+      causeKey: 'gemini:quota',
+      code: '429',
+      whatBroke: 'Alt text de eroare B total diferit',
+      whatOwnerCanDo: 'Așteaptă resetul',
+    });
+    assert.equal(sa2.shouldNotify, false, 'Same causeKey+code after restart must NOT re-alert even if error text differs');
+
+    // 6. Missed morning digest catch-up sends ONCE on same day startup
+    resetMorningDigestForTest();
+    await setMorningDigestTime('08:00');
+    const d1015 = makeBucharestWallClockDate(2026, 12, 25, 10, 15);
+    assert.equal(shouldSendScheduledDigest(d1015), true, 'Missed 08:00 digest must send on 10:15 startup');
+    await markDigestSentForDate(d1015);
+    assert.equal(shouldSendScheduledDigest(d1015), false, 'Catch-up digest must NOT send twice on same day');
+    const d0730 = makeBucharestWallClockDate(2026, 12, 26, 7, 30);
+    assert.equal(shouldSendScheduledDigest(d0730), false, 'Digest must NOT send before scheduled time');
+  } finally {
+    globalThis.fetch = prevFetch;
+    telegramManager.sendTextMessage = prevSend;
+    telegramManager.sendVideoMessage = prevSendVid;
+    if (prevGem === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = prevGem;
+    if (prevGroq === undefined) delete process.env.GROQ_API_KEY; else process.env.GROQ_API_KEY = prevGroq;
+    if (prevOr === undefined) delete process.env.OPENROUTER_API_KEY; else process.env.OPENROUTER_API_KEY = prevOr;
+    if (prevMis === undefined) delete process.env.MISTRAL_API_KEY; else process.env.MISTRAL_API_KEY = prevMis;
+    if (prevGh === undefined) delete process.env.GITHUB_TOKEN; else process.env.GITHUB_TOKEN = prevGh;
+    if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = prevOpenAi;
+    if (prevVidUrl === undefined) delete process.env.VIDEO_GEN_API_URL; else process.env.VIDEO_GEN_API_URL = prevVidUrl;
+    if (prevVidKey === undefined) delete process.env.VIDEO_GEN_API_KEY; else process.env.VIDEO_GEN_API_KEY = prevVidKey;
+    if (prevVidModel === undefined) delete process.env.VIDEO_GEN_MODEL; else process.env.VIDEO_GEN_MODEL = prevVidModel;
+    __setSettingsAdapterForTest(null);
+    __clearMemorySettingsForTest();
+    resetAllProviderCooldownsForTest();
+    resetKeyQuotasForTest();
+    resetSmartAlertsForTest();
+  }
+});
+
+test('Point 8: GTA 6 background theme — /fundal owner-only, persisted mode reloads, and local CSS/SVG fallback when no media provider', async () => {
+  const tgDenied: string[] = [];
+  const prevSend = telegramManager.sendTextMessage;
+  telegramManager.sendTextMessage = (async (_cid: string, txt: string) => { tgDenied.push(txt); return true; }) as any;
+
+  let ownerBgCalls = 0;
+  let lastOwnerArg = '';
+  try {
+    telegramManager.configureForTest({
+      ownerChatId: '777111222',
+      enabled: true,
+      hooks: {
+        onChatReply: async () => ({ text: 'ok', modelUsed: 'test', durationMs: 1 }),
+        onStopCommand: async () => 'ok',
+        onStartCommand: async () => 'ok',
+        onStatusCommand: async () => 'ok',
+        onTeamCommand: async () => 'ok',
+        onVerdictCommand: async () => 'ok',
+        onSummaryCommand: async () => 'ok',
+        onApproveCycle: async () => ({ ok: true, message: 'ok' }),
+        onRejectCycle: async () => ({ ok: true, message: 'ok' }),
+        onBackgroundCommand: async ({ rawArgs }) => {
+          ownerBgCalls += 1;
+          lastOwnerArg = rawArgs;
+          return { text: `ok:${rawArgs}`, modelUsed: 'local', durationMs: 1 };
+        },
+      },
+    });
+
+    // Non-owner MUST be refused
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        message_id: 21,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 444555, type: 'private' },
+        from: { id: 444555, first_name: 'Strain' },
+        text: '/fundal gta',
+      },
+    });
+    assert.equal(ownerBgCalls, 0, '/fundal must be refused for non-owner');
+    assert.ok(tgDenied.some((m) => m.includes('doar pentru contul proprietarului')));
+
+    // Owner CAN invoke /fundal nou
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        message_id: 22,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 777111222, type: 'private' },
+        from: { id: 777111222, first_name: 'Alexandru' },
+        text: '/fundal nou',
+      },
+    });
+    assert.equal(ownerBgCalls, 1);
+    assert.equal(lastOwnerArg, 'nou');
+
+    // Local GTA 6 sunset theme exists as pure CSS/SVG with dark readability scrim and ZERO external URLs
+    const cssText = fs.readFileSync(path.resolve(process.cwd(), 'src/index.css'), 'utf-8');
+    assert.ok(cssText.includes('.alexia-bg-gta6'));
+    assert.ok(cssText.includes('.alexia-bg-scrim'));
+    assert.ok(cssText.includes('data:image/svg+xml'));
+    assert.ok(!cssText.match(/\.alexia-bg-gta6[\s\S]*url\(['"]?https?:/i), 'Local GTA 6 theme must NOT download external images');
+
+    // Saved choice reloads in server.ts and App.tsx
+    const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf-8');
+    const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf-8');
+    assert.ok(serverSrc.includes('background_theme_v1') && serverSrc.includes('loadBackgroundTheme'));
+    assert.ok(serverSrc.includes("fallback: 'local'"));
+    assert.ok(appSrc.includes('/api/background-theme') && appSrc.includes('alexia-bg-gta6'));
+  } finally {
+    telegramManager.sendTextMessage = prevSend;
+  }
+});
+
 
 

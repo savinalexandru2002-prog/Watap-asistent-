@@ -6,6 +6,7 @@ import {
   isSecretCommand,
   redactSecretForLog,
 } from './militaryAlphabet.ts';
+import { redactSecretsBeforeAi } from './secretRedactor.ts';
 
 export type TelegramConnectionState = 'unconfigured' | 'connected' | 'stopped' | 'error';
 
@@ -140,11 +141,12 @@ export interface TelegramHooks {
   onFactsCommand?: () => Promise<string>;
   onCreatieCommand?: (params: { subcommand: string; senderName: string; chatId: string }) => Promise<string>;
   onPhotoCommand?: (params: { description: string; senderName: string; chatId: string }) => Promise<TelegramMediaReplyResult>;
-  onVideoCommand?: (params: { description: string; senderName: string; chatId: string }) => Promise<TelegramMediaReplyResult>;
+  onVideoCommand?: (params: { description: string; sourcePhotoBuffer?: Buffer | null; senderName: string; chatId: string }) => Promise<TelegramMediaReplyResult>;
   onReportCommand?: (params: { rawArgs: string; senderName: string; chatId: string }) => Promise<string>;
   onDigestCommand?: (params: { rawArgs: string; senderName: string; chatId: string }) => Promise<string>;
   onFiicaCommand?: (params: { question: string; senderName: string; chatId: string }) => Promise<TelegramMediaReplyResult>;
   onClockCommand?: () => Promise<string>;
+  onBackgroundCommand?: (params: { rawArgs: string; senderName: string; chatId: string }) => Promise<TelegramMediaReplyResult>;
 }
 
 const TELEGRAM_COMMANDS_LIST = [
@@ -163,6 +165,7 @@ const TELEGRAM_COMMANDS_LIST = [
   { command: '/rezumat', description: 'Rezumat de dimineață: acum / ora HH:MM / oprit', ownerOnly: true },
   { command: '/poza', description: 'Generează o poză reală din profilul poze: /poza <descriere>', ownerOnly: true },
   { command: '/video', description: 'Generează video scurt (sau video compus): /video <descriere>', ownerOnly: true },
+  { command: '/fundal', description: 'Schimbă fundalul dashboardului: /fundal gta | normal | nou', ownerOnly: true },
   { command: '/raport', description: 'Raport zilnic electrician: nou / lista / <număr>', ownerOnly: true },
   { command: '/fiica', description: 'Întreabă Fiica clasei (model local Markov, fără cotă AI)', ownerOnly: true },
   { command: '/fapte', description: 'Jurnalul faptelor și uneltelor folosite de Bau/Clasa AI', ownerOnly: true },
@@ -239,7 +242,8 @@ function sanitizeForLogs(raw: string): string {
   if (token) {
     safe = safe.split(token).join('[TOKEN_ASCUNS]');
   }
-  safe = safe
+  safe = redactSecretsBeforeAi(safe)
+    .replace(/\b(parol[aă]|password|pass|pwd)\s*[:=]\s*[^\s,;]+/gi, '$1=[ASCUNS]')
     .replace(/\b\d{8,12}:[A-Za-z0-9_-]{25,}\b/g, '[TELEGRAM_TOKEN_ASCUNS]')
     .replace(/(AIza[A-Za-z0-9_-]{30,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,})/g, '[SECRET_ASCUNS]');
   return safe;
@@ -271,6 +275,7 @@ class TelegramManager {
   private ownerPairingExpiresAt: number = 0;
   private lastPendingApproval: { kind: 'cycle' | 'rewrite'; id: string } | null = null;
   private awaitingVoiceLearn: { chatId: string; expiresAt: number } | null = null;
+  private lastOwnerPhoto: { buffer: Buffer; at: number } | null = null;
 
   public resetAlertStateForTest(): void {
     this.activeIncidents.clear();
@@ -278,6 +283,7 @@ class TelegramManager {
     this.incidentSyncChain = Promise.resolve();
     this.lastPendingApproval = null;
     this.awaitingVoiceLearn = null;
+    this.lastOwnerPhoto = null;
   }
 
   public configureForTest(params: { hooks: TelegramHooks | null; ownerChatId: string | null; enabled?: boolean }): void {
@@ -916,7 +922,7 @@ class TelegramManager {
       }
 
       const t0 = Date.now();
-      if (hasPhoto && this.hooks.onVisionReply) {
+      if (hasPhoto && (this.hooks.onVisionReply || this.hooks.onVideoCommand)) {
         const bestPhoto = photoArr ? photoArr[photoArr.length - 1] : docObj;
         const dl = await this.downloadTelegramFile(String(bestPhoto.file_id), MAX_IMAGE_BYTES);
         if (!dl.ok || !dl.buffer) {
@@ -924,6 +930,39 @@ class TelegramManager {
           await this.sendTextMessage(chatId, errMsg);
           return;
         }
+        // Cache latest owner photo (in-memory, 10 min TTL) so follow-up /video can animate it
+        this.lastOwnerPhoto = { buffer: dl.buffer, at: Date.now() };
+
+        // If owner sent photo WITH caption starting with /video, route straight to /video with the photo buffer
+        if (/^\/video(?:@[A-Za-z0-9_]+)?\b/i.test(caption.trim()) && this.hooks.onVideoCommand) {
+          const desc = caption.replace(/^\/video(?:@[A-Za-z0-9_]+)?\s*/i, '').trim();
+          const vRes = await this.hooks.onVideoCommand({
+            description: desc,
+            sourcePhotoBuffer: dl.buffer,
+            senderName,
+            chatId,
+          });
+          if (vRes.video?.buffer) {
+            await this.sendVideoMessage(chatId, vRes.video.buffer, vRes.video.caption || vRes.text);
+          } else {
+            await this.sendTextMessage(chatId, vRes.text || 'Nu am putut genera videoclipul.');
+          }
+          this.addLog({
+            timestamp: new Date().toISOString(),
+            chatId: maskChatId(chatId) || 'owner',
+            senderName,
+            username,
+            isOwner: true,
+            direction: 'in',
+            action: 'media',
+            incomingText: `[/video cu poză — ${desc.length} caractere]`,
+            replyText: vRes.text,
+            durationMs: Date.now() - t0,
+          });
+          return;
+        }
+
+        if (!this.hooks.onVisionReply) return;
         const aiRes = await this.hooks.onVisionReply({
           imageBuffer: dl.buffer,
           mimeType: hasDocImage ? docMime : 'image/jpeg',
@@ -1129,6 +1168,7 @@ class TelegramManager {
         '/rezumat',
         '/poza',
         '/video',
+        '/fundal',
         '/raport',
         '/fiica',
         '/fapte',
@@ -1304,10 +1344,45 @@ class TelegramManager {
           if (!this.hooks.onVideoCommand) {
             reply = 'Generarea video nu este configurată în server.';
           } else {
-            const vRes = await this.hooks.onVideoCommand({ description: desc, senderName, chatId });
+            const recentPhoto =
+              this.lastOwnerPhoto && Date.now() - this.lastOwnerPhoto.at < 10 * 60_000
+                ? this.lastOwnerPhoto.buffer
+                : null;
+            if (recentPhoto) this.lastOwnerPhoto = null;
+            const vRes = await this.hooks.onVideoCommand({
+              description: desc,
+              sourcePhotoBuffer: recentPhoto,
+              senderName,
+              chatId,
+            });
             reply = vRes.text || '';
             if (vRes.video?.buffer) {
               await this.sendVideoMessage(chatId, vRes.video.buffer, vRes.video.caption || reply);
+              this.addLog({
+                timestamp: new Date().toISOString(),
+                chatId: maskChatId(chatId) || 'owner',
+                senderName,
+                username,
+                isOwner: true,
+                direction: 'in',
+                action: 'media',
+                incomingText: logIncomingText,
+                replyText: reply,
+                durationMs: Date.now() - t0,
+              });
+              return;
+            }
+          }
+        } else if (normalizedCmd === '/fundal') {
+          const rawArgs = text.replace(/^\/fundal(?:@[A-Za-z0-9_]+)?\s*/i, '').trim();
+          logIncomingText = `[/fundal — ${rawArgs.slice(0, 24) || 'status'}]`;
+          if (!this.hooks.onBackgroundCommand) {
+            reply = 'Tema de fundal nu este configurată în server.';
+          } else {
+            const bRes = await this.hooks.onBackgroundCommand({ rawArgs, senderName, chatId });
+            reply = bRes.text || '';
+            if (bRes.photo?.buffer) {
+              await this.sendPhotoMessage(chatId, bRes.photo.buffer, bRes.photo.caption || reply);
               this.addLog({
                 timestamp: new Date().toISOString(),
                 chatId: maskChatId(chatId) || 'owner',
@@ -1436,7 +1511,7 @@ class TelegramManager {
 
       // Unknown slash command
       const unknownMsg = isOwner
-        ? 'Comandă necunoscută. Folosește: /ceas, /poza, /video, /raport, /fiica, /secret, /bau, /aproba, /respinge, /bau_start, /bau_pauza, /status, /echipa, /verdict, /rezumat, /memento, /scrie, /rollback, /stop sau /porneste.'
+        ? 'Comandă necunoscută. Folosește: /ceas, /poza, /video, /fundal, /raport, /fiica, /secret, /bau, /aproba, /respinge, /bau_start, /bau_pauza, /status, /echipa, /verdict, /rezumat, /memento, /scrie, /rollback, /stop sau /porneste.'
         : 'Îmi poți scrie direct fără comenzi cu /.';
       await this.sendTextMessage(chatId, unknownMsg);
       this.addLog({

@@ -87,17 +87,27 @@ function cleanPhotos(raw: unknown): ElectricianPhotoItem[] {
     .slice(0, 12);
 }
 
+let lastPersistOk = true;
+
 async function persistReports(): Promise<boolean> {
   try {
-    return await setSetting(REPORTS_DB_KEY, JSON.stringify({ nextReportNumber, reports: reports.slice(0, 200) }));
+    const ok = await setSetting(REPORTS_DB_KEY, JSON.stringify({ nextReportNumber, reports: reports.slice(0, 200) }));
+    lastPersistOk = Boolean(ok);
+    return lastPersistOk;
   } catch {
+    lastPersistOk = false;
     return false;
   }
+}
+
+export function wasLastReportPersistOk(): boolean {
+  return lastPersistOk;
 }
 
 export function resetElectricianReportsForTest(): void {
   reports = [];
   nextReportNumber = 1;
+  lastPersistOk = true;
 }
 
 export async function initElectricianReports(): Promise<number> {

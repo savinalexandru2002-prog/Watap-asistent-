@@ -37,6 +37,7 @@ export function ElectricianReportPanel() {
   const [showList, setShowList] = useState(true);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [noticeIsError, setNoticeIsError] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Quick form inputs for editing
@@ -75,21 +76,28 @@ export function ElectricianReportPanel() {
   const handleCreate = async () => {
     setBusy(true);
     setNotice(null);
+    setNoticeIsError(false);
     try {
       const res = await authedFetch('/api/reports', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
       });
-      if (res.ok) {
-        const d = await res.json();
-        setActive(d.report);
-        setWorkersText('');
-        setWhatsappText(d.whatsappText || '');
-        setShowList(false);
-        await loadReports();
-        setNotice(`Raport #${d.report.number} creat (data automată azi).`);
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || !d.report) {
+        setNoticeIsError(true);
+        setNotice(d.error || 'Eroare la crearea raportului în baza de date.');
+        return;
       }
+      setActive(d.report);
+      setWorkersText('');
+      setWhatsappText(d.whatsappText || '');
+      setShowList(false);
+      await loadReports();
+      setNotice(`Raport #${d.report.number} creat (data automată azi).`);
+    } catch {
+      setNoticeIsError(true);
+      setNotice('Eroare rețea la crearea raportului.');
     } finally {
       setBusy(false);
     }
@@ -99,6 +107,7 @@ export function ElectricianReportPanel() {
     if (!active) return;
     setBusy(true);
     setNotice(null);
+    setNoticeIsError(false);
     try {
       const workers = workersText
         .split(/\r?\n/)
@@ -118,13 +127,19 @@ export function ElectricianReportPanel() {
           observations: active.observations,
         }),
       });
-      if (res.ok) {
-        const d = await res.json();
-        setActive(d.report);
-        setWhatsappText(d.whatsappText || '');
-        await loadReports();
-        setNotice('Raport salvat în baza de date (secrete mascate automat).');
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || !d.report) {
+        setNoticeIsError(true);
+        setNotice(d.error || 'Eroare la salvarea raportului în baza de date.');
+        return;
       }
+      setActive(d.report);
+      setWhatsappText(d.whatsappText || '');
+      await loadReports();
+      setNotice('Raport salvat în baza de date (secrete mascate automat).');
+    } catch {
+      setNoticeIsError(true);
+      setNotice('Eroare rețea la salvarea raportului.');
     } finally {
       setBusy(false);
     }
@@ -132,31 +147,49 @@ export function ElectricianReportPanel() {
 
   const handleAddMaterial = async () => {
     if (!active || !newMatName.trim()) return;
-    const res = await authedFetch(`/api/reports/${encodeURIComponent(active.id)}/materials`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: newMatName.trim(), quantity: newMatQty.trim() || '1', unit: newMatUnit.trim() || 'buc' }),
-    });
-    if (res.ok) {
-      const d = await res.json();
+    setNoticeIsError(false);
+    try {
+      const res = await authedFetch(`/api/reports/${encodeURIComponent(active.id)}/materials`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: newMatName.trim(), quantity: newMatQty.trim() || '1', unit: newMatUnit.trim() || 'buc' }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || !d.report) {
+        setNoticeIsError(true);
+        setNotice(d.error || 'Eroare la salvarea materialului în baza de date.');
+        return;
+      }
       setActive(d.report);
       setWhatsappText(d.whatsappText || '');
       setNewMatName('');
       setNewMatQty('1');
       await loadReports();
+    } catch {
+      setNoticeIsError(true);
+      setNotice('Eroare rețea la adăugarea materialului.');
     }
   };
 
   const handleDeleteMaterial = async (matId: string) => {
     if (!active) return;
-    const res = await authedFetch(`/api/reports/${encodeURIComponent(active.id)}/materials/${encodeURIComponent(matId)}`, {
-      method: 'DELETE',
-    });
-    if (res.ok) {
-      const d = await res.json();
+    setNoticeIsError(false);
+    try {
+      const res = await authedFetch(`/api/reports/${encodeURIComponent(active.id)}/materials/${encodeURIComponent(matId)}`, {
+        method: 'DELETE',
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || !d.report) {
+        setNoticeIsError(true);
+        setNotice(d.error || 'Eroare la ștergerea materialului din baza de date.');
+        return;
+      }
       setActive(d.report);
       setWhatsappText(d.whatsappText || '');
       await loadReports();
+    } catch {
+      setNoticeIsError(true);
+      setNotice('Eroare rețea la ștergerea materialului.');
     }
   };
 
@@ -167,27 +200,43 @@ export function ElectricianReportPanel() {
     reader.onload = async () => {
       const dataUrl = typeof reader.result === 'string' ? reader.result : '';
       if (!dataUrl.startsWith('data:image/')) return;
-      const res = await authedFetch(`/api/reports/${encodeURIComponent(active.id)}/photos`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ caption: file.name, mimeType: file.type || 'image/jpeg', dataUrl }),
-      });
-      if (res.ok) {
-        const d = await res.json();
+      setNoticeIsError(false);
+      try {
+        const res = await authedFetch(`/api/reports/${encodeURIComponent(active.id)}/photos`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ caption: file.name, mimeType: file.type || 'image/jpeg', dataUrl }),
+        });
+        const d = await res.json().catch(() => ({}));
+        if (!res.ok || !d.report) {
+          setNoticeIsError(true);
+          setNotice(d.error || 'Eroare la salvarea pozei în baza de date.');
+          return;
+        }
         setActive(d.report);
         setNotice('Poză atașată raportului.');
+      } catch {
+        setNoticeIsError(true);
+        setNotice('Eroare rețea la atașarea pozei.');
       }
     };
     reader.readAsDataURL(file);
   };
 
   const handleDeleteReport = async (id: string) => {
-    const res = await authedFetch(`/api/reports/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ confirmed: true }),
-    });
-    if (res.ok) {
+    setNoticeIsError(false);
+    try {
+      const res = await authedFetch(`/api/reports/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirmed: true }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setNoticeIsError(true);
+        setNotice(d.error || 'Eroare la ștergerea raportului din baza de date.');
+        return;
+      }
       setConfirmDeleteId(null);
       if (active?.id === id) {
         setActive(null);
@@ -195,6 +244,9 @@ export function ElectricianReportPanel() {
       }
       await loadReports();
       setNotice('Raport șters cu confirmare.');
+    } catch {
+      setNoticeIsError(true);
+      setNotice('Eroare rețea la ștergerea raportului.');
     }
   };
 
@@ -213,7 +265,7 @@ export function ElectricianReportPanel() {
   };
 
   return (
-    <div className="p-4 rounded-2xl bg-[#111620] border border-white/[0.08] space-y-3 print:bg-white print:text-black print:border-none print:p-2">
+    <div className={`p-4 rounded-2xl bg-[#111620] border border-white/[0.08] space-y-3 ${active && !showList ? 'electrician-print-root' : ''} print:bg-white print:text-black print:border-none print:p-2`}>
       <div className="flex flex-wrap items-center justify-between gap-2 print:hidden">
         <div>
           <h3 className="text-sm font-bold text-white">Raport Zilnic de Electrician</h3>
@@ -261,7 +313,15 @@ export function ElectricianReportPanel() {
         </div>
       </div>
 
-      {notice && <div className="p-2 rounded-lg bg-[#0B0E14] border border-white/[0.06] text-xs text-emerald-300 print:hidden">{notice}</div>}
+      {notice && (
+        <div
+          className={`p-2 rounded-lg bg-[#0B0E14] border text-xs print:hidden ${
+            noticeIsError ? 'border-rose-500/40 text-rose-300' : 'border-white/[0.06] text-emerald-300'
+          }`}
+        >
+          {notice}
+        </div>
+      )}
 
       {showList ? (
         <div className="space-y-1.5 max-h-60 overflow-y-auto print:hidden">

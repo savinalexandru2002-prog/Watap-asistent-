@@ -1,5 +1,8 @@
+import { getSetting, setSetting } from '../db/settings.ts';
 import { redactSecretsBeforeAi } from './secretRedactor.ts';
 import { formatRomaniaHour } from './romaniaClock.ts';
+
+const SMART_ALERTS_DB_KEY = 'smart_alerts_state_v1';
 
 export interface SmartAlertEvent {
   shouldNotify: boolean;
@@ -11,6 +14,7 @@ export interface SmartAlertEvent {
 }
 
 interface ActiveAlertState {
+  scope: string;
   causeKey: string;
   code: string;
   summary: string;
@@ -20,6 +24,48 @@ interface ActiveAlertState {
 }
 
 const activeAlerts = new Map<string, ActiveAlertState>();
+
+function normalizeKey(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+export async function flushSmartAlertsToDb(): Promise<boolean> {
+  try {
+    const rows = Array.from(activeAlerts.entries()).map(([scope, st]) => ({ ...st, scope }));
+    return await setSetting(SMART_ALERTS_DB_KEY, JSON.stringify(rows));
+  } catch {
+    return false;
+  }
+}
+
+export async function initSmartAlerts(): Promise<number> {
+  activeAlerts.clear();
+  try {
+    const raw = await getSetting(SMART_ALERTS_DB_KEY);
+    if (!raw) return 0;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        if (!item || typeof item !== 'object') continue;
+        const scope = String(item.scope || '').toLowerCase().trim();
+        if (!scope) continue;
+        activeAlerts.set(scope, {
+          scope,
+          causeKey: redactSecretsBeforeAi(String(item.causeKey || 'unknown')).slice(0, 100),
+          code: redactSecretsBeforeAi(String(item.code || 'eroare')).slice(0, 40),
+          summary: redactSecretsBeforeAi(String(item.summary || '')).slice(0, 180),
+          suggestion: redactSecretsBeforeAi(String(item.suggestion || '')).slice(0, 180),
+          alertedAt: String(item.alertedAt || new Date().toISOString()),
+          alertedHour: String(item.alertedHour || ''),
+        });
+      }
+    }
+  } catch {}
+  return activeAlerts.size;
+}
 
 export function resetSmartAlertsForTest(): void {
   activeAlerts.clear();
@@ -31,8 +77,8 @@ export function getActiveSmartAlerts(): ActiveAlertState[] {
 
 /**
  * Deduplicates failure alerts per scope (e.g. 'ai', 'media', 'whatsapp', 'tunnel'):
- * - Same causeKey + code stays silent until it recovers or changes.
- * - A new causeKey fires a new alert with code, Romania hour, and simple owner action.
+ * - Same causeKey + code stays silent until it recovers or changes (even across restarts!).
+ * - Error description wording changes do NOT re-trigger an alert if causeKey + code match.
  * - Independent of Bau Pause and Experiment Pause.
  */
 export function evaluateSmartAlert(params: {
@@ -52,7 +98,7 @@ export function evaluateSmartAlert(params: {
   const hour = formatRomaniaHour(now);
 
   const prev = activeAlerts.get(scope);
-  if (prev && prev.causeKey === safeCause && prev.code === safeCode) {
+  if (prev && normalizeKey(prev.causeKey) === normalizeKey(safeCause) && normalizeKey(prev.code) === normalizeKey(safeCode)) {
     return {
       shouldNotify: false,
       type: 'suppressed',
@@ -64,6 +110,7 @@ export function evaluateSmartAlert(params: {
   }
 
   activeAlerts.set(scope, {
+    scope,
     causeKey: safeCause,
     code: safeCode,
     summary: safeWhat,
@@ -71,6 +118,7 @@ export function evaluateSmartAlert(params: {
     alertedAt: now.toISOString(),
     alertedHour: hour,
   });
+  void flushSmartAlertsToDb();
 
   const message = [
     `🚨 Alertă (${scope}) la ${hour} · cod: ${safeCode}`,
@@ -113,6 +161,7 @@ export function evaluateSmartRecovery(params: {
   }
 
   activeAlerts.delete(scope);
+  void flushSmartAlertsToDb();
   const safeSummary = redactSecretsBeforeAi(
     String(params.summary || `Serviciul ${scope} și-a revenit și răspunde normal.`)
   ).slice(0, 180);

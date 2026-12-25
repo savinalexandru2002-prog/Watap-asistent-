@@ -99,10 +99,17 @@ export function ClassroomExperimentPanel() {
   const [fiicaAudioUrl, setFiicaAudioUrl] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Point 6: Media generator in Clasa AI
+  // Point 6: Media generator in Clasa AI (supports optional owner photo for video)
   const [mediaDesc, setMediaDesc] = useState('');
+  const [videoSourcePhoto, setVideoSourcePhoto] = useState<string | null>(null);
+  const [videoSourceName, setVideoSourceName] = useState<string | null>(null);
   const [mediaBusy, setMediaBusy] = useState(false);
   const [mediaResult, setMediaResult] = useState<{ kind: 'photo' | 'video'; label?: string; dataUrl?: string; caption: string } | null>(null);
+
+  // Point 8: Background theme controls (normal / GTA 6 local / generated)
+  const [bgMode, setBgMode] = useState<'normal' | 'gta6' | 'generated'>('normal');
+  const [bgBusy, setBgBusy] = useState(false);
+  const [bgNotice, setBgNotice] = useState<string | null>(null);
 
   // Point 9: Contact memory viewer & confirmed delete
   const [contactMemories, setContactMemories] = useState<ContactMemorySummary[]>([]);
@@ -156,6 +163,14 @@ export function ClassroomExperimentPanel() {
       if (dRes.ok) {
         const d = await dRes.json();
         if (d.config) setDigestCfg(d.config);
+      }
+      const bgRes = await authedFetch('/api/background-theme').catch(() => null);
+      if (bgRes && bgRes.ok) {
+        const b = await bgRes.json();
+        if (b.theme?.mode) {
+          setBgMode(b.theme.mode);
+          window.dispatchEvent(new CustomEvent('alexia-bg-theme-updated', { detail: b.theme }));
+        }
       }
     } catch {}
   }, []);
@@ -277,6 +292,19 @@ export function ClassroomExperimentPanel() {
     }
   };
 
+  const handleVideoPhotoPick = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string' && reader.result.startsWith('data:image/')) {
+        setVideoSourcePhoto(reader.result);
+        setVideoSourceName(file.name);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
   const handleGenerateVideo = async () => {
     setMediaBusy(true);
     setMediaResult(null);
@@ -284,7 +312,10 @@ export function ClassroomExperimentPanel() {
       const res = await authedFetch('/api/media/video', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ description: mediaDesc }),
+        body: JSON.stringify({
+          description: mediaDesc,
+          sourcePhotoDataUrl: videoSourcePhoto || undefined,
+        }),
       });
       const d = await res.json();
       setMediaResult({
@@ -298,6 +329,52 @@ export function ClassroomExperimentPanel() {
       setMediaResult({ kind: 'video', caption: 'Eroare rețea la generarea video.' });
     } finally {
       setMediaBusy(false);
+    }
+  };
+
+  const handleSetBackground = async (mode: 'normal' | 'gta6') => {
+    setBgBusy(true);
+    setBgNotice(null);
+    try {
+      const res = await authedFetch('/api/background-theme', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
+      });
+      const d = await res.json();
+      if (!res.ok || !d.theme) {
+        setBgNotice(d.error || 'Nu s-a putut salva fundalul.');
+        return;
+      }
+      setBgMode(d.theme.mode);
+      window.dispatchEvent(new CustomEvent('alexia-bg-theme-updated', { detail: d.theme }));
+      setBgNotice(mode === 'gta6' ? 'Fundal GTA 6 local activat și salvat.' : 'Fundal normal activat și salvat.');
+    } catch {
+      setBgNotice('Eroare rețea la schimbarea fundalului.');
+    } finally {
+      setBgBusy(false);
+    }
+  };
+
+  const handleGenerateBackground = async () => {
+    setBgBusy(true);
+    setBgNotice(null);
+    try {
+      const res = await authedFetch('/api/background-theme/generate', { method: 'POST' });
+      const d = await res.json();
+      if (d.theme) {
+        setBgMode(d.theme.mode);
+        window.dispatchEvent(new CustomEvent('alexia-bg-theme-updated', { detail: d.theme }));
+      }
+      if (!res.ok) {
+        setBgNotice(`${d.error || 'Eroare generare fundal.'} Am păstrat fundalul local desenat stil GTA 6.`);
+        return;
+      }
+      setBgNotice('Fundal nou stil GTA 6 generat și salvat.');
+    } catch {
+      setBgNotice('Eroare rețea la generarea fundalului.');
+    } finally {
+      setBgBusy(false);
     }
   };
 
@@ -367,6 +444,51 @@ export function ClassroomExperimentPanel() {
           </div>
           <div className="text-slate-300">{clock.switchCountdownLabel}</div>
           <div className="text-amber-300">{clock.digestCountdownLabel}</div>
+        </div>
+      </div>
+
+      {/* Point 8: Fundaluri stil GTA 6 (local CSS/SVG sau generat cu profilul poze, persistent în DB) */}
+      <div className="p-3.5 rounded-2xl bg-[#111620]/90 backdrop-blur-sm border border-white/[0.08] flex flex-wrap items-center justify-between gap-2 print:hidden">
+        <div>
+          <div className="text-xs font-bold text-white">Fundal Dashboard &amp; Clasa AI (Stil GTA 6)</div>
+          <div className="text-[10px] text-slate-400">
+            Apus neon cu palmieri, desenat local CSS/SVG (fără logo-uri/imagini copiate). Strat întunecat pentru lizibilitate.
+            {bgNotice ? <span className="text-emerald-300 ml-1">· {bgNotice}</span> : null}
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={bgBusy}
+            onClick={() => void handleSetBackground('normal')}
+            className={`h-8 px-3 rounded-lg text-xs font-semibold cursor-pointer border disabled:opacity-50 ${
+              bgMode === 'normal'
+                ? 'bg-emerald-500 text-slate-950 border-emerald-400'
+                : 'bg-white/[0.08] text-white border-white/[0.12]'
+            }`}
+          >
+            Fundal normal
+          </button>
+          <button
+            type="button"
+            disabled={bgBusy}
+            onClick={() => void handleSetBackground('gta6')}
+            className={`h-8 px-3 rounded-lg text-xs font-semibold cursor-pointer border disabled:opacity-50 ${
+              bgMode === 'gta6'
+                ? 'bg-fuchsia-500 text-white border-fuchsia-400'
+                : 'bg-white/[0.08] text-white border-white/[0.12]'
+            }`}
+          >
+            Fundal GTA 6
+          </button>
+          <button
+            type="button"
+            disabled={bgBusy}
+            onClick={() => void handleGenerateBackground()}
+            className="h-8 px-3 rounded-lg bg-gradient-to-r from-pink-500/80 to-violet-600/80 hover:from-pink-500 hover:to-violet-600 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+          >
+            Fundal generat nou
+          </button>
         </div>
       </div>
 
@@ -659,6 +781,22 @@ export function ClassroomExperimentPanel() {
             placeholder="Ex: clasa Alexiei cu Bau și Remy în bănci, luminițe și ninsoare"
             className="flex-1 min-w-[220px] h-9 px-3 rounded-lg bg-[#0B0E14] border border-white/[0.1] text-xs text-white"
           />
+          <label className="h-9 px-3 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] border border-white/[0.12] text-xs text-slate-200 flex items-center cursor-pointer">
+            {videoSourceName ? `Poză: ${videoSourceName.slice(0, 14)}` : '+ Poză pt video'}
+            <input type="file" accept="image/*" onChange={handleVideoPhotoPick} className="hidden" />
+          </label>
+          {videoSourcePhoto && (
+            <button
+              type="button"
+              onClick={() => {
+                setVideoSourcePhoto(null);
+                setVideoSourceName(null);
+              }}
+              className="h-9 px-2 rounded-lg bg-rose-500/20 text-rose-300 text-xs cursor-pointer"
+            >
+              Scoate poza
+            </button>
+          )}
           <button
             type="button"
             disabled={mediaBusy}

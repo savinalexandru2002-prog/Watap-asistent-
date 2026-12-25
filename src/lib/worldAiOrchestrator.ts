@@ -10,7 +10,7 @@ import {
   getKeyDiagnosticsList,
   resetKeyQuotasForTest,
 } from './keyQuotaManager.ts';
-import { getProfileProviderOrder, RoutingProfileName } from './routingProfiles.ts';
+import { getProfileProviderOrder, getProfileRouteChain, RoutingProfileName } from './routingProfiles.ts';
 
 export type AiCapability = 'text' | 'vision' | 'audio' | 'image';
 
@@ -3329,16 +3329,11 @@ export async function routeVisionAnalysis(params: {
     },
   ];
 
-  // Order vision candidates by the 'poze' routing profile first, keeping remaining configured vision providers after it
+  // Strictly follow ONLY the 'poze' routing profile from routingProfiles.ts (no extra providers outside the chain)
   const pozeOrder = getProfileProviderOrder('poze');
-  const orderedCandidates = [...candidates].sort((a, b) => {
-    const ia = pozeOrder.indexOf(a.id);
-    const ib = pozeOrder.indexOf(b.id);
-    if (ia >= 0 && ib >= 0) return ia - ib;
-    if (ia >= 0) return -1;
-    if (ib >= 0) return 1;
-    return 0;
-  });
+  const orderedCandidates = candidates
+    .filter((c) => pozeOrder.includes(c.id))
+    .sort((a, b) => pozeOrder.indexOf(a.id) - pozeOrder.indexOf(b.id));
 
   for (const cand of orderedCandidates) {
     if (!cand.configured) continue;
@@ -3396,13 +3391,13 @@ export async function routeVisionAnalysis(params: {
     }
   }
 
-  const configuredCount = candidates.filter((c) => c.configured).length;
+  const configuredCount = orderedCandidates.filter((c) => c.configured).length;
   return {
     ok: false,
     text: null,
     error:
       configuredCount === 0
-        ? 'Niciun AI cu vedere configurat (Gemini / OpenRouter / Groq / Mistral / GitHub / OpenAI).'
+        ? `Niciun AI cu vedere din profilul „poze” (${pozeOrder.join(', ')}) nu este configurat.`
         : attemptsLog.map((a) => `${a.providerId}: ${a.error || a.status || 'eșuat'}`).join('; '),
     attemptsLog,
   };
@@ -3964,30 +3959,34 @@ export async function routeImageGeneration(params: {
   const runOpenAiImage = async (): Promise<ImageGenerationRouteResult | null> => {
     const keyVal = process.env.OPENAI_API_KEY;
     if (!keyVal || isProviderInCooldown('openai')) return null;
-    if (!isKeyAvailable('openai', 'dall-e-3', keyVal)) {
+    const openAiModel = getProfileRouteChain('poze').find((s) => s.providerId === 'openai')?.model || 'gpt-image-1';
+    if (!isKeyAvailable('openai', openAiModel, keyVal)) {
       attemptsLog.push({ providerId: 'openai', status: 429, error: 'cheie în pauză/cotă' });
       return null;
     }
     const t0 = Date.now();
     try {
+      const payload: Record<string, any> = {
+        model: openAiModel,
+        prompt: params.prompt.slice(0, 1000),
+        n: 1,
+        size: '1024x1024',
+      };
+      if (openAiModel.startsWith('dall-e')) {
+        payload.response_format = 'b64_json';
+      }
       const res = await fetch('https://api.openai.com/v1/images/generations', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${keyVal}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({
-          model: 'dall-e-3',
-          prompt: params.prompt.slice(0, 1000),
-          n: 1,
-          size: '1024x1024',
-          response_format: 'b64_json',
-        }),
+        body: JSON.stringify(payload),
         signal: AbortSignal.timeout(30_000),
       });
       const durationMs = Date.now() - t0;
-      const learned = learnRateLimitFromHeaders('openai', 'dall-e-3', keyVal, res.headers, res.status);
-      recordKeyUsage('openai', 'dall-e-3', keyVal, estimateTokensFromStrings(params.prompt, 'image'));
+      const learned = learnRateLimitFromHeaders('openai', openAiModel, keyVal, res.headers, res.status);
+      recordKeyUsage('openai', openAiModel, keyVal, estimateTokensFromStrings(params.prompt, 'image'));
       if (res.ok) {
         const json: any = await res.json().catch(() => null);
         const b64 = json?.data?.[0]?.b64_json;
@@ -3998,7 +3997,7 @@ export async function routeImageGeneration(params: {
             markProviderTestResult('openai', true);
             recordAnswerAudit({
               provider: 'openai',
-              model: 'dall-e-3',
+              model: openAiModel,
               durationMs,
               statusCode: res.status || 200,
               profile: 'poze',
@@ -4007,25 +4006,25 @@ export async function routeImageGeneration(params: {
               ok: true,
               buffer: buf,
               mimetype: check.mimetype,
-              modelUsed: 'OpenAI DALL-E 3',
+              modelUsed: `OpenAI (${openAiModel})`,
               providerId: 'openai',
               attemptsLog,
             };
           }
         }
-        recordAnswerAudit({ provider: 'openai', model: 'dall-e-3', durationMs, statusCode: res.status, profile: 'poze' });
+        recordAnswerAudit({ provider: 'openai', model: openAiModel, durationMs, statusCode: res.status, profile: 'poze' });
         attemptsLog.push({ providerId: 'openai', status: res.status, error: 'imagine lipsă' });
       } else {
         if (res.status === 429 || res.status === 401 || res.status === 403) {
           setProviderCooldown('openai', `HTTP ${res.status}`, `HTTP ${res.status}`, res.status === 429 ? 60_000 : 300_000);
-          recordKeyCooldown('openai', 'dall-e-3', keyVal, `HTTP ${res.status}`, learned.retryAfterSeconds ?? (res.status === 429 ? 60 : 300), res.headers?.get?.('retry-after'));
+          recordKeyCooldown('openai', openAiModel, keyVal, `HTTP ${res.status}`, learned.retryAfterSeconds ?? (res.status === 429 ? 60 : 300), res.headers?.get?.('retry-after'));
         }
-        recordAnswerAudit({ provider: 'openai', model: 'dall-e-3', durationMs, statusCode: res.status, profile: 'poze' });
+        recordAnswerAudit({ provider: 'openai', model: openAiModel, durationMs, statusCode: res.status, profile: 'poze' });
         attemptsLog.push({ providerId: 'openai', status: res.status, error: `HTTP ${res.status}` });
       }
     } catch (err: any) {
-      recordKeyUsage('openai', 'dall-e-3', keyVal, estimateTokensFromStrings(params.prompt, ''));
-      recordAnswerAudit({ provider: 'openai', model: 'dall-e-3', durationMs: Date.now() - t0, statusCode: 500, profile: 'poze' });
+      recordKeyUsage('openai', openAiModel, keyVal, estimateTokensFromStrings(params.prompt, ''));
+      recordAnswerAudit({ provider: 'openai', model: openAiModel, durationMs: Date.now() - t0, statusCode: 500, profile: 'poze' });
       attemptsLog.push({ providerId: 'openai', error: sanitizeProviderError(err?.message || 'timeout') });
     }
     return null;
