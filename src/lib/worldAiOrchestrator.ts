@@ -710,6 +710,7 @@ async function callOpenAICompatibleDetailed(
     }
     return { text: null, status: res.status, error: 'Răspuns gol', attemptedCalls: 1 };
   } catch (err: any) {
+    recordKeyUsage(providerId, model, keyVal, estimateTokensFromStrings(safePrompt, ''));
     const msg = String(err?.name === 'TimeoutError' ? 'timeout' : err?.message || 'Eroare rețea');
     return { text: null, error: sanitizeProviderError(msg), attemptedCalls: 1 };
   }
@@ -3039,7 +3040,13 @@ async function callOpenAiCompatibleVision(params: {
   imageBase64: string;
   mimeType: string;
   extraHeaders?: Record<string, string>;
+  providerId?: string;
 }): Promise<OpenAICallOutcome> {
+  const providerId = inferProviderFromEndpoint(params.endpoint, params.providerId);
+  if (!isKeyAvailable(providerId, params.model, params.apiKey)) {
+    return { text: null, status: 429, error: `Cheie ${providerId}/${params.model} în pauză sau limită atinsă`, attemptedCalls: 0 };
+  }
+
   const dataUrl = `data:${params.mimeType || 'image/jpeg'};base64,${params.imageBase64}`;
   const messages: Array<any> = [];
   if (params.systemInstruction) {
@@ -3068,18 +3075,35 @@ async function callOpenAiCompatibleVision(params: {
       }),
       signal: AbortSignal.timeout(15_000),
     });
+    const learned = learnRateLimitFromHeaders(providerId, params.model, params.apiKey, res.headers, res.status);
     if (!res.ok) {
-      return { text: null, status: res.status, error: `HTTP ${res.status}` };
+      recordKeyUsage(providerId, params.model, params.apiKey, estimateTokensFromStrings(params.prompt, ''));
+      if (res.status === 429 || res.status === 401 || res.status === 403) {
+        recordKeyCooldown(
+          providerId,
+          params.model,
+          params.apiKey,
+          `HTTP ${res.status}`,
+          learned.retryAfterSeconds ?? (res.status === 429 ? 60 : 300),
+          res.headers?.get?.('retry-after')
+        );
+      }
+      return { text: null, status: res.status, error: `HTTP ${res.status}`, attemptedCalls: 1 };
     }
     const json: any = await res.json().catch(() => null);
     const content = json?.choices?.[0]?.message?.content;
+    const totalTokens =
+      Number(json?.usage?.total_tokens || 0) ||
+      estimateTokensFromStrings(params.prompt, typeof content === 'string' ? content : '');
+    recordKeyUsage(providerId, params.model, params.apiKey, totalTokens);
     if (typeof content === 'string' && content.trim()) {
-      return { text: content.trim(), status: res.status };
+      return { text: content.trim(), status: res.status, attemptedCalls: 1 };
     }
-    return { text: null, status: res.status, error: 'Răspuns gol' };
+    return { text: null, status: res.status, error: 'Răspuns gol', attemptedCalls: 1 };
   } catch (err: any) {
+    recordKeyUsage(providerId, params.model, params.apiKey, estimateTokensFromStrings(params.prompt, ''));
     const msg = String(err?.name === 'TimeoutError' ? 'timeout' : err?.message || 'Eroare rețea');
-    return { text: null, error: sanitizeProviderError(msg) };
+    return { text: null, error: sanitizeProviderError(msg), attemptedCalls: 1 };
   }
 }
 
@@ -3131,6 +3155,11 @@ export async function routeVisionAnalysis(params: {
         let lastErr = 'Gemini vision nu a returnat răspuns';
         for (const { client, key, keyLabel } of clientEntries) {
           for (const modelId of GEMINI_TEXT_MODELS) {
+            if (key && !isKeyAvailable('gemini', modelId, key)) {
+              lastStatus = 429;
+              lastErr = `${modelId}: cheie în pauză/cotă`;
+              continue;
+            }
             try {
               const res = await client.models.generateContent({
                 model: modelId,
@@ -3139,16 +3168,22 @@ export async function routeVisionAnalysis(params: {
                   params.systemInstruction ? `${params.systemInstruction}\n\n${params.prompt}` : params.prompt,
                 ],
               });
+              if (key) {
+                recordKeyUsage('gemini', modelId, key, estimateTokensFromStrings(params.prompt, res.text || ''));
+              }
               if (res.text && res.text.trim()) {
                 lastGeminiDiagnostics = [
                   ...lastGeminiDiagnostics,
                   { keyLabel, model: modelId, statusCode: 'HTTP 200', testedAt: new Date().toISOString() },
                 ].slice(-20);
-                return { text: res.text.trim(), modelUsed: `${modelId} (Vision)` };
+                return { text: res.text.trim(), modelUsed: `${modelId} (Vision)`, status: 200 };
               }
             } catch (err: any) {
               const msg = String(err?.message || err);
               const statusNum = Number(err?.status || err?.code || 0);
+              if (key) {
+                recordKeyUsage('gemini', modelId, key, estimateTokensFromStrings(params.prompt, ''));
+              }
               if (statusNum === 429 || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
                 lastStatus = 429;
                 lastErr = `${modelId}: HTTP 429`;
@@ -3156,7 +3191,10 @@ export async function routeVisionAnalysis(params: {
                   ...lastGeminiDiagnostics,
                   { keyLabel, model: modelId, statusCode: 'HTTP 429', testedAt: new Date().toISOString() },
                 ].slice(-20);
-                if (key) setGeminiKeyCooldown(key, 60_000);
+                if (key) {
+                  setGeminiKeyCooldown(key, 60_000);
+                  recordKeyCooldown('gemini', modelId, key, 'HTTP 429', 60);
+                }
                 break;
               }
               if (statusNum === 401 || statusNum === 403 || msg.includes('401') || msg.includes('403')) {
@@ -3166,7 +3204,10 @@ export async function routeVisionAnalysis(params: {
                   ...lastGeminiDiagnostics,
                   { keyLabel, model: modelId, statusCode: `HTTP ${lastStatus}`, testedAt: new Date().toISOString() },
                 ].slice(-20);
-                if (key) setGeminiKeyCooldown(key, 5 * 60_000);
+                if (key) {
+                  setGeminiKeyCooldown(key, 5 * 60_000);
+                  recordKeyCooldown('gemini', modelId, key, `HTTP ${lastStatus}`, 300);
+                }
                 break;
               }
               if (statusNum === 404 || msg.includes('404') || msg.includes('NOT_FOUND')) {
@@ -3198,6 +3239,7 @@ export async function routeVisionAnalysis(params: {
           imageBase64: base64,
           mimeType,
           extraHeaders: { 'X-Title': 'Alexia Vision' },
+          providerId: 'openrouter',
         });
         return { text: out.text, modelUsed: 'OpenRouter Vision (gpt-4o-mini)', status: out.status, error: out.error };
       },
@@ -3214,6 +3256,7 @@ export async function routeVisionAnalysis(params: {
           systemInstruction: params.systemInstruction,
           imageBase64: base64,
           mimeType,
+          providerId: 'groq',
         });
         return { text: out.text, modelUsed: 'Groq Vision (Llama 4 Scout)', status: out.status, error: out.error };
       },
@@ -3230,6 +3273,7 @@ export async function routeVisionAnalysis(params: {
           systemInstruction: params.systemInstruction,
           imageBase64: base64,
           mimeType,
+          providerId: 'mistral',
         });
         return { text: out.text, modelUsed: 'Mistral Pixtral 12B', status: out.status, error: out.error };
       },
@@ -3242,6 +3286,11 @@ export async function routeVisionAnalysis(params: {
         let lastErr = 'GitHub Vision eșuat';
         let lastStatus: number | undefined;
         for (const token of tokens) {
+          if (!isKeyAvailable('github', 'openai/gpt-4o-mini', token)) {
+            lastStatus = 429;
+            lastErr = 'Cheie github/openai/gpt-4o-mini în pauză sau limită atinsă';
+            continue;
+          }
           const out = await callOpenAiCompatibleVision({
             endpoint: 'https://models.github.ai/inference/chat/completions',
             apiKey: token,
@@ -3250,6 +3299,7 @@ export async function routeVisionAnalysis(params: {
             systemInstruction: params.systemInstruction,
             imageBase64: base64,
             mimeType,
+            providerId: 'github',
           });
           if (out.text) {
             return { text: out.text, modelUsed: 'GitHub Models Vision (gpt-4o-mini)', status: out.status };
@@ -3272,23 +3322,44 @@ export async function routeVisionAnalysis(params: {
           systemInstruction: params.systemInstruction,
           imageBase64: base64,
           mimeType,
+          providerId: 'openai',
         });
         return { text: out.text, modelUsed: 'OpenAI Vision (gpt-4o-mini)', status: out.status, error: out.error };
       },
     },
   ];
 
-  for (const cand of candidates) {
+  // Order vision candidates by the 'poze' routing profile first, keeping remaining configured vision providers after it
+  const pozeOrder = getProfileProviderOrder('poze');
+  const orderedCandidates = [...candidates].sort((a, b) => {
+    const ia = pozeOrder.indexOf(a.id);
+    const ib = pozeOrder.indexOf(b.id);
+    if (ia >= 0 && ib >= 0) return ia - ib;
+    if (ia >= 0) return -1;
+    if (ib >= 0) return 1;
+    return 0;
+  });
+
+  for (const cand of orderedCandidates) {
     if (!cand.configured) continue;
     if (isProviderInCooldown(cand.id)) {
       const cd = getProviderCooldownInfo(cand.id);
       attemptsLog.push({ providerId: cand.id, error: `cooldown (${cd?.code || 'activ'})` });
       continue;
     }
+    const t0 = Date.now();
     try {
       const res = await cand.execute();
+      const durationMs = Date.now() - t0;
       if (res.text) {
         markProviderTestResult(cand.id, true);
+        recordAnswerAudit({
+          provider: cand.id,
+          model: res.modelUsed,
+          durationMs,
+          statusCode: res.status || 200,
+          profile: 'poze',
+        });
         return {
           ok: true,
           text: res.text,
@@ -3298,13 +3369,28 @@ export async function routeVisionAnalysis(params: {
         };
       }
       const code = res.status ? `HTTP ${res.status}` : extractErrorCodeFromMessage(res.error);
+      recordAnswerAudit({
+        provider: cand.id,
+        model: res.modelUsed,
+        durationMs,
+        statusCode: res.status || 500,
+        profile: 'poze',
+      });
       if (res.status === 429 || res.status === 401 || res.status === 403) {
         setProviderCooldown(cand.id, code || 'HTTP error', res.error || 'failed', res.status === 429 ? 60_000 : 300_000);
       }
       markProviderTestResult(cand.id, false, res.error || code, code);
       attemptsLog.push({ providerId: cand.id, status: res.status, error: sanitizeProviderError(res.error || 'eșuat') });
     } catch (err: any) {
+      const durationMs = Date.now() - t0;
       const msg = sanitizeProviderError(err?.message || String(err));
+      recordAnswerAudit({
+        provider: cand.id,
+        model: `${cand.id}-vision`,
+        durationMs,
+        statusCode: 500,
+        profile: 'poze',
+      });
       markProviderTestResult(cand.id, false, msg, extractErrorCodeFromMessage(msg));
       attemptsLog.push({ providerId: cand.id, error: msg });
     }
@@ -3414,6 +3500,11 @@ export async function routeAudioTranscription(params: {
 
         for (const { client, key, keyLabel } of clientEntries) {
           for (const modelId of GEMINI_TEXT_MODELS) {
+            if (key && !isKeyAvailable('gemini', modelId, key)) {
+              lastStatus = 429;
+              lastErr = `${modelId}: cheie în pauză/cotă`;
+              continue;
+            }
             try {
               const res = await client.models.generateContent({
                 model: modelId,
@@ -3422,6 +3513,9 @@ export async function routeAudioTranscription(params: {
                   prompt,
                 ],
               });
+              if (key) {
+                recordKeyUsage('gemini', modelId, key, estimateTokensFromStrings(prompt, res.text || ''));
+              }
               if (res.text && res.text.trim()) {
                 lastGeminiDiagnostics = [
                   ...lastGeminiDiagnostics,
@@ -3438,6 +3532,9 @@ export async function routeAudioTranscription(params: {
               const msg = String(err?.message || err);
               const upper = msg.toUpperCase();
               const statusNum = Number(err?.status || err?.code || 0);
+              if (key) {
+                recordKeyUsage('gemini', modelId, key, estimateTokensFromStrings(prompt, ''));
+              }
               if (statusNum === 429 || msg.includes('429') || upper.includes('RESOURCE_EXHAUSTED')) {
                 lastStatus = 429;
                 lastErr = `${modelId}: HTTP 429`;
@@ -3445,7 +3542,10 @@ export async function routeAudioTranscription(params: {
                   ...lastGeminiDiagnostics,
                   { keyLabel, model: modelId, statusCode: 'HTTP 429', testedAt: new Date().toISOString() },
                 ].slice(-20);
-                if (key) setGeminiKeyCooldown(key, 60_000);
+                if (key) {
+                  setGeminiKeyCooldown(key, 60_000);
+                  recordKeyCooldown('gemini', modelId, key, 'HTTP 429', 60);
+                }
                 break;
               }
               if (
@@ -3463,7 +3563,10 @@ export async function routeAudioTranscription(params: {
                   ...lastGeminiDiagnostics,
                   { keyLabel, model: modelId, statusCode: `HTTP ${lastStatus}`, testedAt: new Date().toISOString() },
                 ].slice(-20);
-                if (key) setGeminiKeyCooldown(key, 5 * 60_000);
+                if (key) {
+                  setGeminiKeyCooldown(key, 5 * 60_000);
+                  recordKeyCooldown('gemini', modelId, key, `HTTP ${lastStatus}`, 300);
+                }
                 break;
               }
               if (statusNum === 404 || msg.includes('404') || upper.includes('NOT_FOUND')) {
@@ -3500,26 +3603,38 @@ export async function routeAudioTranscription(params: {
       id: 'groq',
       configured: Boolean(process.env.GROQ_API_KEY),
       execute: async () => {
+        const keyVal = process.env.GROQ_API_KEY!;
+        const modelId = 'whisper-large-v3-turbo';
+        if (!isKeyAvailable('groq', modelId, keyVal)) {
+          return { text: null, modelUsed: 'Groq Whisper v3 Turbo', status: 429, error: 'Cheie groq/whisper în pauză sau limită atinsă' };
+        }
         try {
           const form = new FormData();
           form.append('file', new Blob([new Uint8Array(params.audioBuffer)], { type: baseMime }), filename);
-          form.append('model', 'whisper-large-v3-turbo');
+          form.append('model', modelId);
           form.append('response_format', 'json');
           const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
             method: 'POST',
-            headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}` },
+            headers: { Authorization: `Bearer ${keyVal}` },
             body: form,
             signal: AbortSignal.timeout(20_000),
           });
+          const learned = learnRateLimitFromHeaders('groq', modelId, keyVal, res.headers, res.status);
           if (!res.ok) {
+            recordKeyUsage('groq', modelId, keyVal, Math.max(10, Math.ceil(params.audioBuffer.length / 1024)));
+            if (res.status === 429 || res.status === 401 || res.status === 403) {
+              recordKeyCooldown('groq', modelId, keyVal, `HTTP ${res.status}`, learned.retryAfterSeconds ?? (res.status === 429 ? 60 : 300), res.headers?.get?.('retry-after'));
+            }
             return { text: null, modelUsed: 'Groq Whisper v3 Turbo', status: res.status, error: `HTTP ${res.status}` };
           }
           const json: any = await res.json().catch(() => null);
           const txt = typeof json?.text === 'string' ? json.text.trim() : '';
+          recordKeyUsage('groq', modelId, keyVal, estimateTokensFromStrings(params.promptHint || '', txt));
           return txt
             ? { text: txt, modelUsed: 'Groq Whisper v3 Turbo', status: res.status }
             : { text: null, modelUsed: 'Groq Whisper v3 Turbo', status: res.status, error: 'Transcriere goală' };
         } catch (err: any) {
+          recordKeyUsage('groq', modelId, keyVal, Math.max(10, Math.ceil(params.audioBuffer.length / 1024)));
           return { text: null, modelUsed: 'Groq Whisper v3 Turbo', error: sanitizeProviderError(err?.message || 'timeout') };
         }
       },
@@ -3528,26 +3643,38 @@ export async function routeAudioTranscription(params: {
       id: 'openai',
       configured: Boolean(process.env.OPENAI_API_KEY),
       execute: async () => {
+        const keyVal = process.env.OPENAI_API_KEY!;
+        const modelId = 'whisper-1';
+        if (!isKeyAvailable('openai', modelId, keyVal)) {
+          return { text: null, modelUsed: 'OpenAI Whisper-1', status: 429, error: 'Cheie openai/whisper-1 în pauză sau limită atinsă' };
+        }
         try {
           const form = new FormData();
           form.append('file', new Blob([new Uint8Array(params.audioBuffer)], { type: baseMime }), filename);
-          form.append('model', 'whisper-1');
+          form.append('model', modelId);
           form.append('response_format', 'json');
           const res = await fetch('https://api.openai.com/v1/audio/transcriptions', {
             method: 'POST',
-            headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+            headers: { Authorization: `Bearer ${keyVal}` },
             body: form,
             signal: AbortSignal.timeout(20_000),
           });
+          const learned = learnRateLimitFromHeaders('openai', modelId, keyVal, res.headers, res.status);
           if (!res.ok) {
+            recordKeyUsage('openai', modelId, keyVal, Math.max(10, Math.ceil(params.audioBuffer.length / 1024)));
+            if (res.status === 429 || res.status === 401 || res.status === 403) {
+              recordKeyCooldown('openai', modelId, keyVal, `HTTP ${res.status}`, learned.retryAfterSeconds ?? (res.status === 429 ? 60 : 300), res.headers?.get?.('retry-after'));
+            }
             return { text: null, modelUsed: 'OpenAI Whisper-1', status: res.status, error: `HTTP ${res.status}` };
           }
           const json: any = await res.json().catch(() => null);
           const txt = typeof json?.text === 'string' ? json.text.trim() : '';
+          recordKeyUsage('openai', modelId, keyVal, estimateTokensFromStrings(params.promptHint || '', txt));
           return txt
             ? { text: txt, modelUsed: 'OpenAI Whisper-1', status: res.status }
             : { text: null, modelUsed: 'OpenAI Whisper-1', status: res.status, error: 'Transcriere goală' };
         } catch (err: any) {
+          recordKeyUsage('openai', modelId, keyVal, Math.max(10, Math.ceil(params.audioBuffer.length / 1024)));
           return { text: null, modelUsed: 'OpenAI Whisper-1', error: sanitizeProviderError(err?.message || 'timeout') };
         }
       },
@@ -3556,25 +3683,37 @@ export async function routeAudioTranscription(params: {
       id: 'huggingface',
       configured: Boolean(hfToken),
       execute: async () => {
+        const keyVal = hfToken!;
+        const modelId = 'openai/whisper-large-v3-turbo';
+        if (!isKeyAvailable('huggingface', modelId, keyVal)) {
+          return { text: null, modelUsed: 'Hugging Face Whisper v3', status: 429, error: 'Cheie huggingface/whisper în pauză sau limită atinsă' };
+        }
         try {
           const res = await fetch('https://router.huggingface.co/hf-inference/models/openai/whisper-large-v3-turbo', {
             method: 'POST',
             headers: {
-              Authorization: `Bearer ${hfToken}`,
+              Authorization: `Bearer ${keyVal}`,
               'Content-Type': baseMime,
             },
             body: new Uint8Array(params.audioBuffer),
             signal: AbortSignal.timeout(25_000),
           });
+          const learned = learnRateLimitFromHeaders('huggingface', modelId, keyVal, res.headers, res.status);
           if (!res.ok) {
+            recordKeyUsage('huggingface', modelId, keyVal, Math.max(10, Math.ceil(params.audioBuffer.length / 1024)));
+            if (res.status === 429 || res.status === 401 || res.status === 403) {
+              recordKeyCooldown('huggingface', modelId, keyVal, `HTTP ${res.status}`, learned.retryAfterSeconds ?? (res.status === 429 ? 60 : 300), res.headers?.get?.('retry-after'));
+            }
             return { text: null, modelUsed: 'Hugging Face Whisper v3', status: res.status, error: `HTTP ${res.status}` };
           }
           const json: any = await res.json().catch(() => null);
           const txt = typeof json?.text === 'string' ? json.text.trim() : '';
+          recordKeyUsage('huggingface', modelId, keyVal, estimateTokensFromStrings(params.promptHint || '', txt));
           return txt
             ? { text: txt, modelUsed: 'Hugging Face Whisper v3', status: res.status }
             : { text: null, modelUsed: 'Hugging Face Whisper v3', status: res.status, error: 'Transcriere goală' };
         } catch (err: any) {
+          recordKeyUsage('huggingface', modelId, keyVal, Math.max(10, Math.ceil(params.audioBuffer.length / 1024)));
           return { text: null, modelUsed: 'Hugging Face Whisper v3', error: sanitizeProviderError(err?.message || 'timeout') };
         }
       },
@@ -3719,121 +3858,122 @@ export async function routeImageGeneration(params: {
   const geminiKeys = getAllGeminiKeys();
   const attemptsLog: Array<{ providerId: string; status?: number; error?: string }> = [];
 
-  // 1. Gemini Imagen (întâi dacă răspunde; pe 503 o reîncercare scurtă pe altă cheie)
-  const gemEntries: Array<{ client: GoogleGenAI; key?: string }> = [];
-  for (const k of geminiKeys) {
-    if (!isGeminiKeyInCooldown(k)) gemEntries.push({ client: geminiClientFactory(k), key: k });
-  }
-  if (gemEntries.length === 0 && params.ai) gemEntries.push({ client: params.ai });
+  const runGeminiImagen = async (): Promise<ImageGenerationRouteResult | null> => {
+    const gemEntries: Array<{ client: GoogleGenAI; key?: string }> = [];
+    for (const k of geminiKeys) {
+      if (!isGeminiKeyInCooldown(k) && isKeyAvailable('gemini', 'imagen-3.0-generate-002', k)) {
+        gemEntries.push({ client: geminiClientFactory(k), key: k });
+      }
+    }
+    if (gemEntries.length === 0 && params.ai) gemEntries.push({ client: params.ai });
+    if (gemEntries.length === 0 && geminiKeys.length > 0) {
+      attemptsLog.push({ providerId: 'gemini-imagen', status: 429, error: 'cheie în pauză/cotă' });
+      return null;
+    }
 
-  let geminiRetried503 = false;
-  for (let i = 0; i < gemEntries.length; i++) {
-    const { client, key } = gemEntries[i];
-    try {
-      const imgFn = (client.models as any)?.generateImages;
-      if (typeof imgFn === 'function') {
-        const out = await imgFn.call(client.models, {
-          model: 'imagen-3.0-generate-002',
-          prompt: params.prompt.slice(0, 1000),
-          config: { numberOfImages: 1, outputMimeType: 'image/jpeg' },
-        });
-        const b64 = out?.generatedImages?.[0]?.image?.imageBytes;
-        if (typeof b64 === 'string' && b64.length > 100) {
-          const buf = Buffer.from(b64, 'base64');
-          const check = looksLikeRealImageBuffer(buf);
-          if (check.valid) {
-            markProviderTestResult('gemini', true);
-            return {
-              ok: true,
-              buffer: buf,
-              mimetype: check.mimetype,
-              modelUsed: 'Google Imagen 3',
-              providerId: 'gemini',
-              attemptsLog,
-            };
+    let geminiRetried503 = false;
+    for (let i = 0; i < gemEntries.length; i++) {
+      const { client, key } = gemEntries[i];
+      const t0 = Date.now();
+      try {
+        const imgFn = (client.models as any)?.generateImages;
+        if (typeof imgFn === 'function') {
+          const out = await imgFn.call(client.models, {
+            model: 'imagen-3.0-generate-002',
+            prompt: params.prompt.slice(0, 1000),
+            config: { numberOfImages: 1, outputMimeType: 'image/jpeg' },
+          });
+          const durationMs = Date.now() - t0;
+          if (key) {
+            recordKeyUsage('gemini', 'imagen-3.0-generate-002', key, estimateTokensFromStrings(params.prompt, 'image'));
+          }
+          const b64 = out?.generatedImages?.[0]?.image?.imageBytes;
+          if (typeof b64 === 'string' && b64.length > 100) {
+            const buf = Buffer.from(b64, 'base64');
+            const check = looksLikeRealImageBuffer(buf);
+            if (check.valid) {
+              markProviderTestResult('gemini', true);
+              recordAnswerAudit({
+                provider: 'gemini',
+                model: 'imagen-3.0-generate-002',
+                durationMs,
+                statusCode: 200,
+                profile: 'poze',
+              });
+              return {
+                ok: true,
+                buffer: buf,
+                mimetype: check.mimetype,
+                modelUsed: 'Google Imagen 3',
+                providerId: 'gemini',
+                attemptsLog,
+              };
+            }
+          }
+          recordAnswerAudit({
+            provider: 'gemini',
+            model: 'imagen-3.0-generate-002',
+            durationMs,
+            statusCode: 500,
+            profile: 'poze',
+          });
+          attemptsLog.push({ providerId: 'gemini-imagen', error: 'răspuns invalid' });
+        }
+      } catch (err: any) {
+        const durationMs = Date.now() - t0;
+        const msg = String(err?.message || '');
+        const statusNum =
+          Number(err?.status || err?.code || 0) ||
+          (msg.includes('429') ? 429 : msg.includes('503') ? 503 : msg.includes('403') ? 403 : msg.includes('401') ? 401 : msg.includes('404') ? 404 : 0);
+        if (key) {
+          recordKeyUsage('gemini', 'imagen-3.0-generate-002', key, estimateTokensFromStrings(params.prompt, ''));
+          if (statusNum === 429) {
+            setGeminiKeyCooldown(key, 60_000);
+            recordKeyCooldown('gemini', 'imagen-3.0-generate-002', key, 'HTTP 429', 60);
+          } else if (statusNum === 401 || statusNum === 403) {
+            setGeminiKeyCooldown(key, 5 * 60_000);
+            recordKeyCooldown('gemini', 'imagen-3.0-generate-002', key, `HTTP ${statusNum}`, 300);
           }
         }
-        attemptsLog.push({ providerId: 'gemini-imagen', error: 'răspuns invalid' });
-      }
-    } catch (err: any) {
-      const msg = String(err?.message || '');
-      const statusNum = Number(err?.status || err?.code || 0) || (
-        msg.includes('429') ? 429 :
-        msg.includes('503') ? 503 :
-        msg.includes('403') ? 403 :
-        msg.includes('401') ? 401 :
-        msg.includes('404') ? 404 :
-        0
-      );
-      if (statusNum === 429 && key) {
-        setGeminiKeyCooldown(key, 60_000);
-      }
-      attemptsLog.push({
-        providerId: 'gemini-imagen',
-        status: statusNum || undefined,
-        error: statusNum ? `HTTP ${statusNum}` : sanitizeProviderError(msg || 'Imagen indisponibil fără billing/tier'),
-      });
-      if (statusNum === 503 && !geminiRetried503) {
-        geminiRetried503 = true;
-        if (gemini503RetryDelayMs > 0) {
-          await new Promise((r) => setTimeout(r, gemini503RetryDelayMs));
-        }
-        if (i === gemEntries.length - 1) {
-          i -= 1; // retry once on same key if no other key exists
+        recordAnswerAudit({
+          provider: 'gemini',
+          model: 'imagen-3.0-generate-002',
+          durationMs,
+          statusCode: statusNum || 500,
+          profile: 'poze',
+        });
+        attemptsLog.push({
+          providerId: 'gemini-imagen',
+          status: statusNum || undefined,
+          error: statusNum ? `HTTP ${statusNum}` : sanitizeProviderError(msg || 'Imagen indisponibil fără billing/tier'),
+        });
+        if (statusNum === 503 && !geminiRetried503) {
+          geminiRetried503 = true;
+          if (gemini503RetryDelayMs > 0) {
+            await new Promise((r) => setTimeout(r, gemini503RetryDelayMs));
+          }
+          if (i === gemEntries.length - 1) {
+            i -= 1;
+          }
         }
       }
     }
-  }
+    return null;
+  };
 
-  // 2. Hugging Face FLUX.1-schnell (dacă există HF_TOKEN / HUGGINGFACE_API_KEY)
-  if (hfToken && !isProviderInCooldown('huggingface')) {
-    try {
-      const res = await fetch('https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${hfToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          inputs: params.prompt,
-          parameters: { width, height },
-        }),
-        signal: AbortSignal.timeout(30_000),
-      });
-      if (res.ok) {
-        const buf = Buffer.from(await res.arrayBuffer());
-        const check = looksLikeRealImageBuffer(buf);
-        if (check.valid) {
-          markProviderTestResult('huggingface', true);
-          return {
-            ok: true,
-            buffer: buf,
-            mimetype: check.mimetype,
-            modelUsed: 'Hugging Face FLUX.1-schnell',
-            providerId: 'huggingface',
-            attemptsLog,
-          };
-        }
-        attemptsLog.push({ providerId: 'huggingface', status: res.status, error: 'răspuns invalid' });
-      } else {
-        const errCode = `HTTP ${res.status}`;
-        if (res.status === 429 || res.status === 401 || res.status === 403) {
-          setProviderCooldown('huggingface', errCode, errCode, res.status === 429 ? 60_000 : 300_000);
-        }
-        attemptsLog.push({ providerId: 'huggingface', status: res.status, error: errCode });
-      }
-    } catch (err: any) {
-      attemptsLog.push({ providerId: 'huggingface', error: sanitizeProviderError(err?.message || 'timeout') });
+  const runOpenAiImage = async (): Promise<ImageGenerationRouteResult | null> => {
+    const keyVal = process.env.OPENAI_API_KEY;
+    if (!keyVal || isProviderInCooldown('openai')) return null;
+    if (!isKeyAvailable('openai', 'dall-e-3', keyVal)) {
+      attemptsLog.push({ providerId: 'openai', status: 429, error: 'cheie în pauză/cotă' });
+      return null;
     }
-  }
-
-  // 3. OpenAI Images (dacă există OPENAI_API_KEY)
-  if (process.env.OPENAI_API_KEY && !isProviderInCooldown('openai')) {
+    const t0 = Date.now();
     try {
       const res = await fetch('https://api.openai.com/v1/images/generations', {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+          Authorization: `Bearer ${keyVal}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -3845,6 +3985,9 @@ export async function routeImageGeneration(params: {
         }),
         signal: AbortSignal.timeout(30_000),
       });
+      const durationMs = Date.now() - t0;
+      const learned = learnRateLimitFromHeaders('openai', 'dall-e-3', keyVal, res.headers, res.status);
+      recordKeyUsage('openai', 'dall-e-3', keyVal, estimateTokensFromStrings(params.prompt, 'image'));
       if (res.ok) {
         const json: any = await res.json().catch(() => null);
         const b64 = json?.data?.[0]?.b64_json;
@@ -3853,6 +3996,13 @@ export async function routeImageGeneration(params: {
           const check = looksLikeRealImageBuffer(buf);
           if (check.valid) {
             markProviderTestResult('openai', true);
+            recordAnswerAudit({
+              provider: 'openai',
+              model: 'dall-e-3',
+              durationMs,
+              statusCode: res.status || 200,
+              profile: 'poze',
+            });
             return {
               ok: true,
               buffer: buf,
@@ -3863,42 +4013,154 @@ export async function routeImageGeneration(params: {
             };
           }
         }
+        recordAnswerAudit({ provider: 'openai', model: 'dall-e-3', durationMs, statusCode: res.status, profile: 'poze' });
         attemptsLog.push({ providerId: 'openai', status: res.status, error: 'imagine lipsă' });
       } else {
+        if (res.status === 429 || res.status === 401 || res.status === 403) {
+          setProviderCooldown('openai', `HTTP ${res.status}`, `HTTP ${res.status}`, res.status === 429 ? 60_000 : 300_000);
+          recordKeyCooldown('openai', 'dall-e-3', keyVal, `HTTP ${res.status}`, learned.retryAfterSeconds ?? (res.status === 429 ? 60 : 300), res.headers?.get?.('retry-after'));
+        }
+        recordAnswerAudit({ provider: 'openai', model: 'dall-e-3', durationMs, statusCode: res.status, profile: 'poze' });
         attemptsLog.push({ providerId: 'openai', status: res.status, error: `HTTP ${res.status}` });
       }
     } catch (err: any) {
+      recordKeyUsage('openai', 'dall-e-3', keyVal, estimateTokensFromStrings(params.prompt, ''));
+      recordAnswerAudit({ provider: 'openai', model: 'dall-e-3', durationMs: Date.now() - t0, statusCode: 500, profile: 'poze' });
       attemptsLog.push({ providerId: 'openai', error: sanitizeProviderError(err?.message || 'timeout') });
     }
-  }
+    return null;
+  };
 
-  // 4. Pollinations Image fără cheie (fallback real gratuit, fără billing)
-  try {
-    const cleanPrompt = params.prompt.replace(/\s+/g, ' ').trim().slice(0, 600);
-    const pollUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(cleanPrompt)}?width=${width}&height=${height}&nologo=true`;
-    const res = await fetch(pollUrl, {
-      method: 'GET',
-      signal: AbortSignal.timeout(25_000),
-    });
-    if (res.ok) {
-      const buf = Buffer.from(await res.arrayBuffer());
-      const check = looksLikeRealImageBuffer(buf);
-      if (check.valid) {
-        return {
-          ok: true,
-          buffer: buf,
-          mimetype: check.mimetype,
-          modelUsed: 'Pollinations Image (fără cheie)',
-          providerId: 'pollinations',
-          attemptsLog,
-        };
-      }
-      attemptsLog.push({ providerId: 'pollinations', status: res.status, error: 'răspuns invalid' });
-    } else {
-      attemptsLog.push({ providerId: 'pollinations', status: res.status, error: `HTTP ${res.status}` });
+  const runHuggingFaceImage = async (): Promise<ImageGenerationRouteResult | null> => {
+    if (!hfToken || isProviderInCooldown('huggingface')) return null;
+    const modelId = 'black-forest-labs/FLUX.1-schnell';
+    if (!isKeyAvailable('huggingface', modelId, hfToken)) {
+      attemptsLog.push({ providerId: 'huggingface', status: 429, error: 'cheie în pauză/cotă' });
+      return null;
     }
-  } catch (err: any) {
-    attemptsLog.push({ providerId: 'pollinations', error: sanitizeProviderError(err?.message || 'timeout') });
+    const t0 = Date.now();
+    try {
+      const res = await fetch(`https://router.huggingface.co/hf-inference/models/${modelId}`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${hfToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          inputs: params.prompt,
+          parameters: { width, height },
+        }),
+        signal: AbortSignal.timeout(30_000),
+      });
+      const durationMs = Date.now() - t0;
+      const learned = learnRateLimitFromHeaders('huggingface', modelId, hfToken, res.headers, res.status);
+      recordKeyUsage('huggingface', modelId, hfToken, estimateTokensFromStrings(params.prompt, 'image'));
+      if (res.ok) {
+        const buf = Buffer.from(await res.arrayBuffer());
+        const check = looksLikeRealImageBuffer(buf);
+        if (check.valid) {
+          markProviderTestResult('huggingface', true);
+          recordAnswerAudit({
+            provider: 'huggingface',
+            model: modelId,
+            durationMs,
+            statusCode: res.status || 200,
+            profile: 'poze',
+          });
+          return {
+            ok: true,
+            buffer: buf,
+            mimetype: check.mimetype,
+            modelUsed: 'Hugging Face FLUX.1-schnell',
+            providerId: 'huggingface',
+            attemptsLog,
+          };
+        }
+        recordAnswerAudit({ provider: 'huggingface', model: modelId, durationMs, statusCode: res.status, profile: 'poze' });
+        attemptsLog.push({ providerId: 'huggingface', status: res.status, error: 'răspuns invalid' });
+      } else {
+        const errCode = `HTTP ${res.status}`;
+        if (res.status === 429 || res.status === 401 || res.status === 403) {
+          setProviderCooldown('huggingface', errCode, errCode, res.status === 429 ? 60_000 : 300_000);
+          recordKeyCooldown('huggingface', modelId, hfToken, errCode, learned.retryAfterSeconds ?? (res.status === 429 ? 60 : 300), res.headers?.get?.('retry-after'));
+        }
+        recordAnswerAudit({ provider: 'huggingface', model: modelId, durationMs, statusCode: res.status, profile: 'poze' });
+        attemptsLog.push({ providerId: 'huggingface', status: res.status, error: errCode });
+      }
+    } catch (err: any) {
+      recordKeyUsage('huggingface', modelId, hfToken, estimateTokensFromStrings(params.prompt, ''));
+      recordAnswerAudit({ provider: 'huggingface', model: modelId, durationMs: Date.now() - t0, statusCode: 500, profile: 'poze' });
+      attemptsLog.push({ providerId: 'huggingface', error: sanitizeProviderError(err?.message || 'timeout') });
+    }
+    return null;
+  };
+
+  const runPollinationsImage = async (): Promise<ImageGenerationRouteResult | null> => {
+    if (!isKeyAvailable('opensource', 'flux', 'no-key')) {
+      attemptsLog.push({ providerId: 'pollinations', status: 429, error: 'pauză/cotă' });
+      return null;
+    }
+    const t0 = Date.now();
+    try {
+      const cleanPrompt = params.prompt.replace(/\s+/g, ' ').trim().slice(0, 600);
+      const pollUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(cleanPrompt)}?width=${width}&height=${height}&nologo=true`;
+      const res = await fetch(pollUrl, {
+        method: 'GET',
+        signal: AbortSignal.timeout(25_000),
+      });
+      const durationMs = Date.now() - t0;
+      const learned = learnRateLimitFromHeaders('opensource', 'flux', 'no-key', res.headers, res.status);
+      recordKeyUsage('opensource', 'flux', 'no-key', estimateTokensFromStrings(cleanPrompt, 'image'));
+      if (res.ok) {
+        const buf = Buffer.from(await res.arrayBuffer());
+        const check = looksLikeRealImageBuffer(buf);
+        if (check.valid) {
+          recordAnswerAudit({
+            provider: 'pollinations',
+            model: 'flux',
+            durationMs,
+            statusCode: res.status || 200,
+            profile: 'poze',
+          });
+          return {
+            ok: true,
+            buffer: buf,
+            mimetype: check.mimetype,
+            modelUsed: 'Pollinations Image (fără cheie)',
+            providerId: 'pollinations',
+            attemptsLog,
+          };
+        }
+        recordAnswerAudit({ provider: 'pollinations', model: 'flux', durationMs, statusCode: res.status, profile: 'poze' });
+        attemptsLog.push({ providerId: 'pollinations', status: res.status, error: 'răspuns invalid' });
+      } else {
+        if (res.status === 429 || res.status === 402) {
+          recordKeyCooldown('opensource', 'flux', 'no-key', `HTTP ${res.status}`, learned.retryAfterSeconds ?? 120, res.headers?.get?.('retry-after'));
+        }
+        recordAnswerAudit({ provider: 'pollinations', model: 'flux', durationMs, statusCode: res.status, profile: 'poze' });
+        attemptsLog.push({ providerId: 'pollinations', status: res.status, error: `HTTP ${res.status}` });
+      }
+    } catch (err: any) {
+      recordKeyUsage('opensource', 'flux', 'no-key', estimateTokensFromStrings(params.prompt, ''));
+      recordAnswerAudit({ provider: 'pollinations', model: 'flux', durationMs: Date.now() - t0, statusCode: 500, profile: 'poze' });
+      attemptsLog.push({ providerId: 'pollinations', error: sanitizeProviderError(err?.message || 'timeout') });
+    }
+    return null;
+  };
+
+  // Strictly follow the 'poze' routing profile order from routingProfiles.ts
+  const pozeOrder = getProfileProviderOrder('poze');
+  const handlers: Record<string, () => Promise<ImageGenerationRouteResult | null>> = {
+    gemini: runGeminiImagen,
+    openai: runOpenAiImage,
+    huggingface: runHuggingFaceImage,
+    opensource: runPollinationsImage,
+  };
+  for (const pid of pozeOrder) {
+    const fn = handlers[pid];
+    if (!fn) continue;
+    const out = await fn();
+    if (out && out.ok) return out;
   }
 
   return {

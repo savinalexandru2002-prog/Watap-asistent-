@@ -110,6 +110,8 @@ import {
   loadSafeLocalFallbackSnapshot,
   createConfinedFileBackup,
   restoreConfinedFileBackup,
+  addOrUpdateContactFact,
+  deleteContactMemory,
 } from '../src/lib/memoryManager.ts';
 import {
   getSetting,
@@ -180,6 +182,48 @@ import {
   resumeBauLoopOnStartupIfEnabled,
   computeHonestMediaVerdict,
 } from '../src/lib/bauRouteHandlers.ts';
+import {
+  getRomaniaClockSnapshot,
+  formatRomaniaClockForTelegram,
+} from '../src/lib/romaniaClock.ts';
+import {
+  evaluateSmartAlert,
+  evaluateSmartRecovery,
+  resetSmartAlertsForTest,
+} from '../src/lib/smartAlerts.ts';
+import {
+  resetElectricianReportsForTest,
+  initElectricianReports,
+  createElectricianReport,
+  getElectricianReportByNumberOrId,
+  addMaterialToReport,
+  removeMaterialFromReport,
+  deleteElectricianReport,
+  formatReportForWhatsApp,
+  parseQuickReportInput,
+} from '../src/lib/electricianReport.ts';
+import {
+  resetMorningDigestForTest,
+  initMorningDigestConfig,
+  setMorningDigestTime,
+  setMorningDigestEnabled,
+  shouldSendScheduledDigest,
+  buildMorningDigestText,
+  getMorningDigestConfig,
+} from '../src/lib/morningDigest.ts';
+import {
+  generateOwnerPhoto,
+  generateOwnerVideo,
+} from '../src/lib/mediaCommandEngine.ts';
+import {
+  resetKeyQuotasForTest,
+  recordKeyCooldown,
+  getKeyDiagnosticsList,
+} from '../src/lib/keyQuotaManager.ts';
+import {
+  resetJournalsForTest,
+  getAnswerHistory,
+} from '../src/lib/actionFactJournal.ts';
 
 test('WhatsApp explicit mention checks (@Alexandru vs plain Alexandru vs @alexandra)', () => {
   assert.equal(
@@ -5144,9 +5188,6 @@ test('Zrok loguri sanitizate fără token (URL public păstrat), errorAt, ridica
 import {
   recordKeyUsage,
   isKeyAvailable,
-  recordKeyCooldown,
-  getKeyDiagnosticsList,
-  resetKeyQuotasForTest,
   initKeyQuotaManager,
   flushKeyQuotasToDb,
   learnRateLimitFromHeaders,
@@ -5164,13 +5205,11 @@ import {
 import {
   recordAnswerAudit,
   recordFactJournal,
-  getAnswerHistory,
   getAnswerHistoryByProvider,
   getFactJournal,
   formatFactJournalForTelegram,
   initActionFactJournal,
   flushJournalsToDb,
-  resetJournalsForTest,
 } from '../src/lib/actionFactJournal.ts';
 import {
   verifyIncomingVoice,
@@ -5625,4 +5664,307 @@ test('Point 12: Experimentul clasei, Fiica clasei local Markov model, Nunta clas
   __setSettingsAdapterForTest(null);
   __clearMemorySettingsForTest();
 });
+
+test('Point 5: Real wiring for GitHub counter, paused vision/audio skip, poze profile audit, redacted memory, honest fallback author & Bau/Remy posts', async () => {
+  const prevFetch = globalThis.fetch;
+  const prevGh = process.env.GITHUB_TOKEN;
+  const prevGroq = process.env.GROQ_API_KEY;
+  const prevGem = process.env.GEMINI_API_KEY;
+  const prevOpenAi = process.env.OPENAI_API_KEY;
+  const prevHf = process.env.HUGGINGFACE_API_KEY;
+
+  try {
+    resetKeyQuotasForTest();
+    resetJournalsForTest();
+    resetAllProviderCooldownsForTest();
+    resetClassroomExperimentForTest();
+    __clearMemorySettingsForTest();
+
+    // 1. Simulated GitHub Models request moves the per-key counter
+    process.env.GITHUB_TOKEN = 'ghp_FAKE_TEST_TOKEN_0000000000000001';
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.GROQ_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.HUGGINGFACE_API_KEY;
+
+    let fetchCalls = 0;
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: 'Salut din GitHub test!' } }],
+          usage: { total_tokens: 42 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }) as any;
+
+    const ghRes = await callGitHubModelsDirectOnly('Spune salut');
+    assert.equal(ghRes.text, 'Salut din GitHub test!');
+    assert.ok(fetchCalls >= 1);
+    const ghDiag = getKeyDiagnosticsList().find((k) => k.provider === 'github');
+    assert.ok(ghDiag && ghDiag.requestsDay >= 1, 'GitHub request must increment per-key counter');
+
+    // 2. Vision & Audio skip keys currently in cooldown
+    process.env.GROQ_API_KEY = 'gsk_FAKE_TEST_GROQ_KEY_0000000000002';
+    recordKeyCooldown('groq', 'meta-llama/llama-4-scout-17b-16e-instruct', process.env.GROQ_API_KEY, 'HTTP 429', 120);
+    recordKeyCooldown('groq', 'whisper-large-v3-turbo', process.env.GROQ_API_KEY, 'HTTP 429', 120);
+    recordKeyCooldown('github', 'openai/gpt-4o-mini', process.env.GITHUB_TOKEN, 'HTTP 429', 120);
+
+    let skippedFetchCount = 0;
+    globalThis.fetch = (async () => {
+      skippedFetchCount += 1;
+      return new Response(JSON.stringify({ error: 'should not be called' }), { status: 500 });
+    }) as any;
+
+    const visSkipped = await routeVisionAnalysis({
+      imageBuffer: await sharp({ create: { width: 16, height: 16, channels: 3, background: { r: 20, g: 30, b: 40 } } }).jpeg().toBuffer(),
+      prompt: 'ce e in poza',
+      ai: null,
+    });
+    assert.equal(visSkipped.ok, false);
+    assert.equal(skippedFetchCount, 0, 'Vision with paused keys must skip HTTP call');
+
+    const audSkipped = await routeAudioTranscription({
+      audioBuffer: Buffer.from('fake-ogg-bytes-0000000'),
+      mimeType: 'audio/ogg',
+      ai: null,
+    });
+    assert.equal(audSkipped.ok, false);
+    assert.equal(skippedFetchCount, 0, 'Audio transcription with paused keys must skip HTTP call');
+
+    // 3. Image generation uses 'poze' profile in answer audit journal
+    const validJpeg = await sharp({
+      create: { width: 256, height: 256, channels: 3, background: { r: 80, g: 120, b: 200 } },
+    })
+      .jpeg({ quality: 98 })
+      .toBuffer();
+    assert.ok(validJpeg.length >= 512);
+    globalThis.fetch = (async () => new Response(new Uint8Array(validJpeg), { status: 200, headers: { 'content-type': 'image/jpeg' } })) as any;
+
+    const imgOut = await routeImageGeneration({ prompt: 'un tablou calm cu stele', width: 512, height: 512, ai: null });
+    assert.equal(imgOut.ok, true);
+    const pozeAudit = getAnswerHistory(20).find((a) => a.profile === 'poze' && a.statusCode === 200);
+    assert.ok(pozeAudit, 'Media route must record profile poze in answer audit');
+
+    // 4. Secret scrubbing in contact & Telegram memory
+    const memMap = new Map<string, ContactMemoryRecord>();
+    appendContactConversationTurn(memMap, '40700000055', 'TestContact', 'user', 'Salut, parola mea este SuperSecret999!');
+    const storedMem = JSON.stringify(memMap.get('40700000055'));
+    assert.ok(!storedMem.includes('SuperSecret999'), 'Raw secret must NEVER enter contact memory');
+    assert.ok(storedMem.includes('[ASCUNS]'));
+
+    const tgMem = appendTelegramOwnerTurn(
+      { chatId: 'owner', summary: '', recentMessages: [], lastInteractionAt: '', interactionCount: 0 },
+      'owner',
+      'user',
+      'Cheia mea este ghp_FAKE_SECRET_123456789012345678'
+    );
+    assert.ok(!JSON.stringify(tgMem).includes('ghp_FAKE_SECRET_123456789012345678'), 'Raw secret must NEVER enter Telegram memory');
+
+    // 5. Classroom experiment honest fallback author & Bau/Remy posting within budget
+    await startExperiment([
+      { id: 'gemini', name: 'Gemini' },
+      { id: 'groq', name: 'Groq' },
+    ]);
+    const round = await runExperimentRound({
+      configuredAis: [
+        { id: 'gemini', name: 'Gemini' },
+        { id: 'groq', name: 'Groq' },
+      ],
+      budgetLimitOverride: 3,
+      maxMessagesOverride: 3,
+      callAgentAi: async ({ providerId }) => {
+        // Planned Gemini falls back to Groq -> must show Groq honestly!
+        if (providerId === 'gemini') {
+          return { ok: true, text: 'Poezie din rezerva reala', providerId: 'groq', modelUsed: 'llama-3.3-70b' };
+        }
+        return { ok: true, text: 'Mesaj scurt curat in clasa', providerId: 'groq', modelUsed: 'llama-3.3-70b' };
+      },
+    });
+    assert.equal(round.budgetUsedInRound, 3);
+    assert.equal(round.messagesAdded, 3);
+    const fallbackPost = round.board.find((b) => b.plannedAuthorName === 'Gemini');
+    assert.ok(fallbackPost, 'Fallback post must record plannedAuthorName');
+    assert.equal(fallbackPost?.authorName, 'Groq', 'Displayed author must be real responder Groq, not planned Gemini');
+    assert.ok(round.board.some((b) => b.authorName === 'Bau'), 'Bau must post inside the round budget');
+    assert.ok(round.board.some((b) => b.authorName === 'Remy'), 'Remy must post inside the round budget');
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevGh === undefined) delete process.env.GITHUB_TOKEN; else process.env.GITHUB_TOKEN = prevGh;
+    if (prevGroq === undefined) delete process.env.GROQ_API_KEY; else process.env.GROQ_API_KEY = prevGroq;
+    if (prevGem === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = prevGem;
+    if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = prevOpenAi;
+    if (prevHf === undefined) delete process.env.HUGGINGFACE_API_KEY; else process.env.HUGGINGFACE_API_KEY = prevHf;
+    resetAllProviderCooldownsForTest();
+    resetKeyQuotasForTest();
+  }
+});
+
+test('Points 6-12: Media /poza & /video, electrician report CRUD, smart alerts dedup, contact facts, morning digest, Fiica Markov & Romania clock', async () => {
+  const memDb = new Map<string, string>();
+  __setSettingsAdapterForTest({
+    readFromDb: async (k) => memDb.get(k) ?? null,
+    writeToDb: async (k, v) => { memDb.set(k, v); },
+  });
+  resetSmartAlertsForTest();
+  resetElectricianReportsForTest();
+  resetMorningDigestForTest();
+  resetJournalsForTest();
+  resetClassroomExperimentForTest();
+
+  // --- Point 6: /poza & /video owner-only, poze audit, honest video compus, dedup error alerts ---
+  const tgDenied: string[] = [];
+  const prevSend = telegramManager.sendTextMessage;
+  telegramManager.sendTextMessage = (async (_chatId: string, text: string) => { tgDenied.push(text); return true; }) as any;
+  try {
+    await telegramManager.init({
+      onChatReply: async () => ({ text: 'ok', modelUsed: 'test', durationMs: 1 }),
+      onStopCommand: async () => 'ok',
+      onStartCommand: async () => 'ok',
+      onStatusCommand: async () => 'ok',
+      onTeamCommand: async () => 'ok',
+      onVerdictCommand: async () => 'ok',
+      onSummaryCommand: async () => 'ok',
+      onApproveCycle: async () => ({ ok: true, message: 'ok' }),
+      onRejectCycle: async () => ({ ok: true, message: 'ok' }),
+      onPhotoCommand: async () => ({ text: 'nu trebuie apelat', modelUsed: 'test', durationMs: 1 }),
+      onVideoCommand: async () => ({ text: 'nu trebuie apelat', modelUsed: 'test', durationMs: 1 }),
+      onReportCommand: async () => 'nu trebuie apelat',
+      onFiicaCommand: async () => ({ text: 'nu trebuie apelat', modelUsed: 'test', durationMs: 1 }),
+      onClockCommand: async () => 'nu trebuie apelat',
+    });
+    // Non-owner calls must ALL be refused
+    const fakeNonOwner = (cmd: string) => ({
+      message: { message_id: 1, date: Math.floor(Date.now() / 1000), chat: { id: 999999, type: 'private' }, from: { id: 999999, first_name: 'Strain' }, text: cmd },
+    });
+    for (const cmd of ['/poza apus', '/video clasa', '/raport lista', '/fiica salut', '/ceas']) {
+      await (telegramManager as any).handleUpdate(fakeNonOwner(cmd));
+    }
+    assert.ok(tgDenied.length >= 5);
+    assert.ok(tgDenied.every((m) => m.includes('doar pentru contul proprietarului')));
+  } finally {
+    telegramManager.sendTextMessage = prevSend;
+  }
+
+  // Photo with secret description redacts before provider & logs poze profile
+  const sampleJpg = await sharp({ create: { width: 64, height: 64, channels: 3, background: { r: 25, g: 50, b: 90 } } }).jpeg().toBuffer();
+  let seenPrompt = '';
+  const photoOk = await generateOwnerPhoto('clasa Alexiei token=SUPER_FAKE_TOK_999', {
+    imageGenerator: async ({ prompt }) => {
+      seenPrompt = prompt;
+      return { ok: true, buffer: sampleJpg, mimetype: 'image/jpeg', providerId: 'fake-img', modelUsed: 'fake-v1', attemptsLog: [] };
+    },
+  });
+  assert.equal(photoOk.ok, true);
+  assert.ok(!seenPrompt.includes('SUPER_FAKE_TOK_999'));
+  assert.ok(getAnswerHistory(10).some((a) => a.provider === 'fake-img' && a.profile === 'poze'));
+
+  // Photo error deduplication (same error twice -> alertMessage only on first)
+  const errGen = async () => ({ ok: false, buffer: null, error: 'HTTP 429 limit', attemptsLog: [{ providerId: 'fake-img', status: 429, error: 'HTTP 429' }] });
+  const err1 = await generateOwnerPhoto('test1', { imageGenerator: errGen });
+  const err2 = await generateOwnerPhoto('test2', { imageGenerator: errGen });
+  assert.equal(err1.ok, false);
+  assert.ok(err1.alertMessage?.includes('429'), 'First error must emit alert with code & hour');
+  assert.equal(err2.alertMessage, undefined, 'Repeated identical error must NOT alert twice');
+
+  // Video without real video provider produces honestly labeled "video compus"
+  const vidRes = await generateOwnerVideo('clasa Alexiei cu Bau și Remy în bănci', sampleJpg, {});
+  assert.equal(vidRes.kind, 'video_compus');
+  assert.equal(vidRes.label, 'video compus');
+  assert.ok(vidRes.caption.toLowerCase().includes('video compus'));
+
+  // --- Point 7: Electrician daily report CRUD, restart persistence, material add/delete, WhatsApp copy ---
+  const parsedQuick = parseQuickReportInput('beneficiar: SC Test | locatie: Cluj | lucratori: Ion, Vasile | ora: 08:00-16:00 | observatii: parola mea este SECRET_77');
+  const rep = await createElectricianReport(parsedQuick);
+  assert.equal(rep.beneficiary, 'SC Test');
+  assert.equal(rep.workers.length, 2);
+  assert.ok(!rep.observations.includes('SECRET_77'));
+  const withMat = await addMaterialToReport(rep.number, { name: 'Cablu 3x2.5', quantity: '25', unit: 'm' });
+  assert.equal(withMat?.materials.length, 1);
+  const matId = withMat!.materials[0].id;
+  // Simulate restart
+  resetElectricianReportsForTest();
+  assert.equal(await initElectricianReports(), 1);
+  const reloaded = getElectricianReportByNumberOrId(rep.number);
+  assert.ok(reloaded);
+  assert.equal(reloaded?.materials.length, 1);
+  const waText = formatReportForWhatsApp(reloaded!);
+  assert.ok(waText.includes('SC Test') && waText.includes('Cablu 3x2.5') && waText.includes('25 m'));
+  const afterRemMat = await removeMaterialFromReport(rep.number, matId);
+  assert.equal(afterRemMat?.materials.length, 0);
+  const delUnconfirmed = await deleteElectricianReport(rep.number, false);
+  assert.equal(delUnconfirmed.ok, false);
+  const delConfirmed = await deleteElectricianReport(rep.number, true);
+  assert.equal(delConfirmed.ok, true);
+
+  // --- Point 8: Smart alerts deduplication & single recovery ---
+  resetSmartAlertsForTest();
+  const a1 = evaluateSmartAlert({ scope: 'ai', causeKey: 'gemini:429', code: '429', whatBroke: 'Cota epuizată', whatOwnerCanDo: 'Așteaptă resetul' });
+  const a2 = evaluateSmartAlert({ scope: 'ai', causeKey: 'gemini:429', code: '429', whatBroke: 'Cota epuizată', whatOwnerCanDo: 'Așteaptă resetul' });
+  const a3 = evaluateSmartAlert({ scope: 'ai', causeKey: 'gemini:503', code: '503', whatBroke: 'Server indisponibil', whatOwnerCanDo: 'Reîncearcă' });
+  const r1 = evaluateSmartRecovery({ scope: 'ai' });
+  const r2 = evaluateSmartRecovery({ scope: 'ai' });
+  assert.equal(a1.shouldNotify, true);
+  assert.equal(a2.shouldNotify, false);
+  assert.equal(a3.shouldNotify, true);
+  assert.equal(r1.shouldNotify, true);
+  assert.equal(r2.shouldNotify, false);
+
+  // --- Point 9: Better per-contact memory facts, secret rejection & confirmed delete ---
+  const cMap = new Map<string, ContactMemoryRecord>();
+  appendContactConversationTurn(cMap, '40700000088', 'Ion', 'user', 'Mă numesc Ion Popescu. Am nevoie de ofertă tablou electric. parola mea este SecretXYZ123!');
+  const ion = cMap.get('40700000088')!;
+  assert.ok(ion.facts && ion.facts.some((f) => f.label === 'nume' && f.value.includes('Ion')));
+  assert.ok(!JSON.stringify(ion).includes('SecretXYZ123'));
+  assert.equal(addOrUpdateContactFact(cMap, '40700000088', 'Ion', 'nota', 'parola=Secret999'), null);
+  assert.equal(deleteContactMemory(cMap, '40700000088', false).ok, false);
+  assert.equal(deleteContactMemory(cMap, '40700000088', true).ok, true);
+
+  // --- Point 10: Morning digest without AI, time change saved, disabled does not send ---
+  const dText = buildMorningDigestText({
+    healthSummary: '95/100 (OK)',
+    whatsappStatus: 'connected',
+    tunnelStatus: 'activ',
+    keyQuotas: [{ provider: 'gemini', model: 'gemini-3.5-flash-lite', keyMasked: '#ab12', requestsDay: 5, inCooldown: false, resetAtLabel: null }],
+    unreadImportantCount: 2,
+    pendingBauCount: 1,
+    experimentEnabled: false,
+    experimentRounds: 3,
+  });
+  assert.ok(dText.includes('95/100') && dText.includes('connected') && dText.includes('PAUZĂ'));
+  const tSet = await setMorningDigestTime('07:30');
+  assert.equal(tSet.ok, true);
+  resetMorningDigestForTest();
+  await initMorningDigestConfig();
+  assert.equal(getMorningDigestConfig().timeHHMM, '07:30');
+  await setMorningDigestEnabled(false);
+  assert.equal(shouldSendScheduledDigest(makeBucharestWallClockDate(2026, 12, 25, 7, 30)), false);
+
+  // --- Point 11: Fiica clasei local Markov with no poems vs trained poems (0 AI calls) ---
+  resetClassroomExperimentForTest();
+  const emptyFiica = askFiicaClasei('ce faci');
+  assert.equal(emptyFiica.aiCallsUsed, 0);
+  assert.ok(emptyFiica.reply.includes('Nu am încă poezii'));
+  trainFiicaClaseiFromPoems(['Lumina blândă peste clasa noastră aduce zâmbete și stele calde']);
+  const fullFiica = askFiicaClasei('lumina');
+  assert.equal(fullFiica.aiCallsUsed, 0);
+  assert.ok(fullFiica.reply.length > 20);
+
+  // --- Point 12: Romania clock 21:59 (zi, 1 minut până la noapte) vs 22:00 (noapte VIP) ---
+  const d2159 = makeBucharestWallClockDate(2026, 12, 25, 21, 59);
+  const c2159 = getRomaniaClockSnapshot(d2159, '08:00', true);
+  assert.equal(c2159.isNightRegime, false);
+  assert.equal(c2159.minutesUntilSwitch, 1);
+  assert.ok(c2159.switchCountdownLabel.includes('1 minut'));
+  const d2200 = makeBucharestWallClockDate(2026, 12, 25, 22, 0);
+  const c2200 = getRomaniaClockSnapshot(d2200, '08:00', true);
+  assert.equal(c2200.isNightRegime, true);
+  assert.ok(c2200.regimeLabel.includes('VIP'));
+  assert.ok(formatRomaniaClockForTelegram(d2200, '08:00', true).includes('22:00'));
+
+  __setSettingsAdapterForTest(null);
+  __clearMemorySettingsForTest();
+});
+
 

@@ -28,6 +28,7 @@ export interface ClassroomBoardPost {
   authorName: string;
   authorRole: string;
   providerId?: string;
+  plannedAuthorName?: string;
   kind: ClassroomPostKind;
   content: string;
 }
@@ -362,6 +363,7 @@ export function addBoardPost(post: {
   authorName: string;
   authorRole: string;
   providerId?: string;
+  plannedAuthorName?: string;
   kind: ClassroomPostKind;
   content: string;
 }): ClassroomBoardPost {
@@ -373,6 +375,7 @@ export function addBoardPost(post: {
     authorName: cleanClassroomText(post.authorName, 60) || 'AI Clasa',
     authorRole: cleanClassroomText(post.authorRole, 60) || 'Bancă AI',
     providerId: post.providerId,
+    plannedAuthorName: post.plannedAuthorName ? cleanClassroomText(post.plannedAuthorName, 60) : undefined,
     kind: post.kind,
     content: clean,
   };
@@ -454,6 +457,8 @@ export async function runExperimentRound(deps: ExperimentRoundDeps): Promise<Exp
   let stoppedReason: string | undefined;
   const kinds: ClassroomPostKind[] = ['poezie', 'mesaj', 'cantec', 'desen'];
   const aiAgents = state.agents.filter((a) => a.kind === 'ai' && a.providerId);
+  const bauAgent = state.agents.find((a) => a.kind === 'bau');
+  const remyAgent = state.agents.find((a) => a.kind === 'remy');
 
   try {
     if (aiAgents.length === 0) {
@@ -463,7 +468,19 @@ export async function runExperimentRound(deps: ExperimentRoundDeps): Promise<Exp
       return { ok: false, stoppedReason, messagesAdded: 0, budgetUsedInRound: 0, board: state.board.slice(0, 20), state: getExperimentStatus() };
     }
 
-    for (let i = 0; i < Math.min(maxMessages, aiAgents.length); i++) {
+    // Build rotating speaker list that includes Bau and Remy alongside configured AI agents
+    // within the exact same small budget and maxMessagesPerRound cap.
+    const defaultProviderId = aiAgents[0].providerId!;
+    const roundParticipants: ExperimentAgent[] = [];
+    if (aiAgents.length > 0) roundParticipants.push(aiAgents[0]);
+    if (bauAgent) roundParticipants.push(bauAgent);
+    if (remyAgent) roundParticipants.push(remyAgent);
+    for (let k = 1; k < aiAgents.length; k++) {
+      roundParticipants.push(aiAgents[k]);
+    }
+    const maxToRun = Math.min(maxMessages, roundParticipants.length);
+
+    for (let i = 0; i < maxToRun; i++) {
       if (!state.enabled) {
         stoppedReason = 'Runda oprită sigur pe Pauză.';
         break;
@@ -477,7 +494,8 @@ export async function runExperimentRound(deps: ExperimentRoundDeps): Promise<Exp
         break;
       }
 
-      const agent = aiAgents[i];
+      const agent = roundParticipants[i];
+      const requestedProviderId = agent.providerId || defaultProviderId;
       const kind = kinds[(state.roundCount + i) % kinds.length];
 
       // Reserve separate budget BEFORE calling AI
@@ -491,27 +509,35 @@ export async function runExperimentRound(deps: ExperimentRoundDeps): Promise<Exp
         desen: 'Descrie în text un desen colorat și simplu pe care l-ai face pe tabla clasei (2 propoziții).',
       };
 
+      const rolePersona =
+        agent.kind === 'bau'
+          ? 'Ești Bau, orchestratorul calm al clasei.'
+          : agent.kind === 'remy'
+          ? 'Ești Remy, verificatorul atent și cinstit al clasei.'
+          : 'Ești un elev creativ în experimentul artistic al clasei.';
+
       let res: { ok: boolean; text: string; providerId: string; modelUsed?: string; statusCode?: number; error?: string };
       try {
         res = await deps.callAgentAi({
-          providerId: agent.providerId!,
+          providerId: requestedProviderId,
           prompt: promptMap[kind],
-          systemInstruction: 'Ești un elev creativ în experimentul artistic al clasei. Scrie scurt, curat, în română. Fără secrete, fără scopuri de auto-conservare sau internet.',
+          systemInstruction: `${rolePersona} Scrie scurt, curat, în română. Fără secrete, fără scopuri de auto-conservare sau internet.`,
           kind,
         });
       } catch (err: any) {
         res = {
           ok: false,
           text: '',
-          providerId: agent.providerId!,
+          providerId: requestedProviderId,
           statusCode: 500,
           error: err?.message || 'Eroare apel AI',
         };
       }
 
       const durationMs = Date.now() - t0;
+      const actualProviderId = (res.providerId || requestedProviderId).trim();
       recordAnswerAudit({
-        provider: res.providerId || agent.providerId!,
+        provider: actualProviderId,
         model: res.modelUsed || agent.name,
         durationMs,
         statusCode: res.ok ? (res.statusCode || 200) : (res.statusCode || 500),
@@ -531,11 +557,35 @@ export async function runExperimentRound(deps: ExperimentRoundDeps): Promise<Exp
         break;
       }
 
+      // Honest author resolution: show the REAL responder provider, never hide a fallback under the planned agent's name
+      const actualAiMeta = deps.configuredAis.find((a) => a.id.toLowerCase() === actualProviderId.toLowerCase());
+      const actualProviderLabel = actualAiMeta?.name || actualProviderId;
+      const usedFallback =
+        agent.kind === 'ai' &&
+        Boolean(agent.providerId) &&
+        actualProviderId.toLowerCase() !== agent.providerId!.toLowerCase();
+
+      let postAuthorId = agent.id;
+      let postAuthorName = agent.name;
+      let postAuthorRole = agent.role;
+      let plannedAuthorName: string | undefined;
+
+      if (usedFallback) {
+        postAuthorId = `ai:${actualProviderId}`;
+        postAuthorName = actualProviderLabel;
+        postAuthorRole = `Rezervă reală pentru ${agent.name}`;
+        plannedAuthorName = agent.name;
+      } else if (agent.kind === 'bau' || agent.kind === 'remy') {
+        postAuthorName = agent.name;
+        postAuthorRole = `${agent.role} · prin ${actualProviderLabel}`;
+      }
+
       const saved = addBoardPost({
-        authorId: agent.id,
-        authorName: agent.name,
-        authorRole: agent.role,
-        providerId: res.providerId || agent.providerId,
+        authorId: postAuthorId,
+        authorName: postAuthorName,
+        authorRole: postAuthorRole,
+        providerId: actualProviderId,
+        plannedAuthorName,
         kind,
         content: res.text,
       });
@@ -547,7 +597,7 @@ export async function runExperimentRound(deps: ExperimentRoundDeps): Promise<Exp
       agent.y = Math.max(2, Math.min(MAP_HEIGHT - 1, agent.homeY + shiftY));
 
       messagesAdded += 1;
-      recordFactJournal(agent.name, `creatie:${kind}`, `Postat pe tablă (${saved.content.length} caractere).`);
+      recordFactJournal(postAuthorName, `creatie:${kind}`, `Postat pe tablă (${saved.content.length} caractere${usedFallback ? `, rezervă pentru ${agent.name}` : ''}).`);
     }
 
     state.roundCount += 1;

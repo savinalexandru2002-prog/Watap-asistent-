@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { getBucharestParts } from './whatsappTrigger.ts';
+import { redactSecretsBeforeAi } from './secretRedactor.ts';
 
 export interface ConversationTurn {
   role: 'user' | 'assistant';
@@ -8,11 +9,19 @@ export interface ConversationTurn {
   timestamp: string;
 }
 
+export interface ContactFactItem {
+  id: string;
+  label: string; // e.g. 'nume', 'cerere', 'decizie', 'nota'
+  value: string;
+  createdAt: string;
+}
+
 export interface ContactMemoryRecord {
   phone: string;
   name: string;
   tone: string;
   keyTopics: string[];
+  facts?: ContactFactItem[];
   summary: string;
   recentMessages: ConversationTurn[];
   lastInteractionAt: string;
@@ -66,6 +75,113 @@ function compactOldTurnsIntoSummary(existingSummary: string, droppedTurns: Conve
   return combined.slice(combined.length - 420);
 }
 
+/**
+ * Extracts short, useful non-secret facts (name, request, decision) from a user message.
+ * Never extracts secrets, passwords, tokens, or full phone numbers.
+ */
+export function extractContactFactsFromText(rawText: string): Array<{ label: string; value: string }> {
+  const safe = redactSecretsBeforeAi(String(rawText || ''))
+    .replace(/\b(?:\+?40|0040|0)\s*7[\s.-]*\d[\s.-]*\d[\s.-]*\d[\s.-]*\d[\s.-]*\d[\s.-]*\d[\s.-]*\d\b/g, '[NUMĂR ASCUNS]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!safe || safe.includes('[ASCUNS]')) {
+    // Still extract safe clauses before/after secret markers if distinct, or skip secret-bearing snippets
+    const sanitizedWithoutSecret = safe.replace(/\[ASCUNS\]/g, '').replace(/\s+/g, ' ').trim();
+    if (sanitizedWithoutSecret.length < 8) return [];
+  }
+  const results: Array<{ label: string; value: string }> = [];
+
+  // Name detection: "Mă numesc X", "mă numesc X", "numele meu este X"
+  const nameMatch = safe.match(/(?:^|[^\p{L}])(?:[mM][aă]\s+[nN]umesc|[nN]umele\s+meu\s+e(?:ste)?)\s+([A-ZĂÂÎȘȚ][a-zăâîșțA-ZĂÂÎȘȚ-]{1,24}(?:\s+[A-ZĂÂÎȘȚ][a-zăâîșțA-ZĂÂÎȘȚ-]{1,24})?)/u);
+  if (nameMatch?.[1] && !nameMatch[1].includes('ASCUNS')) {
+    results.push({ label: 'nume', value: nameMatch[1].trim().slice(0, 50) });
+  }
+
+  // Request detection: "vreau să ...", "am nevoie de ...", "poți să ...", "te rog să ..."
+  const reqMatch = safe.match(/\b(?:am\s+nevoie\s+de|vreau\s+s[aă]|aș\s+vrea\s+s[aă]|as\s+vrea\s+s[aă]|te\s+rog\s+s[aă])\s+([^.!?\n]{4,100})/i);
+  if (reqMatch?.[1] && !reqMatch[1].includes('[ASCUNS]') && !/parol|token|secret|pin|otp|api[_\s]?key/i.test(reqMatch[1])) {
+    results.push({ label: 'cerere', value: reqMatch[1].trim().slice(0, 100) });
+  }
+
+  // Decision detection: "am hotărât ...", "am decis ...", "rămâne ...", "ne vedem ..."
+  const decMatch = safe.match(/\b(?:am\s+hot[aă]r[aâ]t(?:\s+s[aă])?|am\s+decis(?:\s+s[aă])?|r[aă]m[aâ]ne(?:\s+s[aă])?|ne\s+vedem)\s+([^.!?\n]{4,100})/i);
+  if (decMatch?.[1] && !decMatch[1].includes('[ASCUNS]') && !/parol|token|secret|pin|otp|api[_\s]?key/i.test(decMatch[1])) {
+    results.push({ label: 'decizie', value: decMatch[1].trim().slice(0, 100) });
+  }
+
+  return results;
+}
+
+export function addOrUpdateContactFact(
+  map: Map<string, ContactMemoryRecord>,
+  contactKey: string,
+  name: string,
+  label: string,
+  value: string
+): ContactFactItem | null {
+  const key = String(contactKey || '').trim();
+  const safeVal = redactSecretsBeforeAi(String(value || ''))
+    .replace(/\b(?:\+?40|0040|0)\s*7[\s.-]*\d{2}[\s.-]*\d{3}[\s.-]*\d{3}\b/g, '[NUMĂR ASCUNS]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120);
+  const safeLabel = redactSecretsBeforeAi(String(label || 'nota')).trim().slice(0, 24) || 'nota';
+  if (!key || !safeVal || safeVal.includes('[ASCUNS]')) return null;
+
+  const existing: ContactMemoryRecord = map.get(key) || {
+    phone: key,
+    name: name || key,
+    tone: 'prietenos, direct',
+    keyTopics: [],
+    facts: [],
+    summary: '',
+    recentMessages: [],
+    lastInteractionAt: new Date().toISOString(),
+    interactionCount: 0,
+  };
+  if (!Array.isArray(existing.facts)) existing.facts = [];
+
+  // Deduplicate by same label + normalized value
+  const norm = safeVal.toLowerCase();
+  const existingIdx = existing.facts.findIndex(
+    (f) => f.label.toLowerCase() === safeLabel.toLowerCase() && f.value.toLowerCase() === norm
+  );
+  if (existingIdx >= 0) {
+    return existing.facts[existingIdx];
+  }
+  // Keep only latest 'nume' fact
+  if (safeLabel.toLowerCase() === 'nume') {
+    existing.facts = existing.facts.filter((f) => f.label.toLowerCase() !== 'nume');
+  }
+  const item: ContactFactItem = {
+    id: `cf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    label: safeLabel,
+    value: safeVal,
+    createdAt: new Date().toISOString(),
+  };
+  existing.facts.unshift(item);
+  existing.facts = existing.facts.slice(0, 20);
+  existing.lastInteractionAt = new Date().toISOString();
+  map.set(key, existing);
+  return item;
+}
+
+export function deleteContactMemory(
+  map: Map<string, ContactMemoryRecord>,
+  contactKey: string,
+  confirmed: boolean
+): { ok: boolean; deleted: boolean; error?: string } {
+  if (!confirmed) {
+    return { ok: false, deleted: false, error: 'Confirmarea explicită este necesară pentru a șterge memoria contactului.' };
+  }
+  const key = String(contactKey || '').trim();
+  if (!key || !map.has(key)) {
+    return { ok: false, deleted: false, error: 'Contact negăsit în memorie.' };
+  }
+  map.delete(key);
+  return { ok: true, deleted: true };
+}
+
 export function appendContactConversationTurn(
   map: Map<string, ContactMemoryRecord>,
   contactKey: string,
@@ -75,7 +191,8 @@ export function appendContactConversationTurn(
   maxTurns: number = MAX_RECENT_TURNS
 ): ContactMemoryRecord | null {
   const key = String(contactKey || '').trim();
-  const cleanText = String(text || '').trim();
+  const rawClean = String(text || '').trim();
+  const cleanText = role === 'user' ? redactSecretsBeforeAi(rawClean) : rawClean;
   if (!key || !cleanText) return null;
 
   const existing: ContactMemoryRecord = map.get(key) || {
@@ -83,11 +200,13 @@ export function appendContactConversationTurn(
     name: name || key,
     tone: 'prietenos, direct',
     keyTopics: [],
+    facts: [],
     summary: '',
     recentMessages: [],
     lastInteractionAt: new Date().toISOString(),
     interactionCount: 0,
   };
+  if (!Array.isArray(existing.facts)) existing.facts = [];
 
   if (name && (!existing.name || existing.name === key || role === 'user')) {
     existing.name = name;
@@ -95,11 +214,19 @@ export function appendContactConversationTurn(
   existing.lastInteractionAt = new Date().toISOString();
   if (role === 'user') {
     existing.interactionCount += 1;
-    const words = cleanText.split(/\s+/).filter((w) => w.length > 4);
+    const words = cleanText
+      .split(/\s+/)
+      .filter((w) => w.length > 4 && !w.includes('[ASCUNS]') && !/parol|token|secret|api_?key/i.test(w));
     for (const w of words.slice(0, 3)) {
       if (!existing.keyTopics.includes(w)) existing.keyTopics.push(w);
     }
     if (existing.keyTopics.length > 8) existing.keyTopics = existing.keyTopics.slice(-8);
+
+    map.set(key, existing);
+    const extracted = extractContactFactsFromText(rawClean);
+    for (const f of extracted) {
+      addOrUpdateContactFact(map, key, existing.name, f.label, f.value);
+    }
   }
 
   const nextTurns = Array.isArray(existing.recentMessages) ? [...existing.recentMessages] : [];
@@ -127,7 +254,8 @@ export function appendTelegramOwnerTurn(
   text: string,
   maxTurns: number = MAX_RECENT_TURNS
 ): TelegramOwnerMemoryRecord {
-  const cleanText = String(text || '').trim();
+  const rawClean = String(text || '').trim();
+  const cleanText = role === 'user' ? redactSecretsBeforeAi(rawClean) : rawClean;
   const next: TelegramOwnerMemoryRecord = {
     chatId: chatId || current.chatId || 'owner',
     summary: current.summary || '',
@@ -155,6 +283,13 @@ export function appendTelegramOwnerTurn(
 export function formatContactMemoryContext(mem: ContactMemoryRecord | undefined, label: string): string {
   if (!mem) return '';
   const parts: string[] = [];
+  if (Array.isArray(mem.facts) && mem.facts.length > 0) {
+    const factsLine = mem.facts
+      .slice(0, 8)
+      .map((f) => `${f.label}: ${redactSecretsBeforeAi(f.value)}`)
+      .join('; ');
+    parts.push(`Fapte reținute (nu inventa altele): ${factsLine}`);
+  }
   if (mem.summary) {
     parts.push(`Rezumat anterior: ${mem.summary}`);
   }
@@ -168,7 +303,7 @@ export function formatContactMemoryContext(mem: ContactMemoryRecord | undefined,
     parts.push(`Subiecte anterioare: ${mem.keyTopics.join(', ')}`);
   }
   if (parts.length === 0) return '';
-  return `[Context memorie ${label}: ${parts.join(' || ')}]`;
+  return `[Context memorie ${label} — folosește doar faptele de aici, nu inventa detalii: ${parts.join(' || ')}]`;
 }
 
 export function formatTelegramMemoryContext(mem: TelegramOwnerMemoryRecord): string {

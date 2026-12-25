@@ -1,6 +1,7 @@
 import { withDbRetry } from './index.ts';
 import { waMessages } from './schema.ts';
 import { desc, sql } from 'drizzle-orm';
+import { redactSecretsBeforeAi } from '../lib/secretRedactor.ts';
 
 export async function saveWaMessage(data: {
   msgId: string;
@@ -12,6 +13,7 @@ export async function saveWaMessage(data: {
   isFromMe?: boolean;
 }) {
   try {
+    const safeText = redactSecretsBeforeAi(String(data.text || ''));
     const result = await withDbRetry(
       (db) =>
         db
@@ -20,7 +22,7 @@ export async function saveWaMessage(data: {
             msgId: data.msgId,
             sender: data.sender,
             senderName: data.senderName || null,
-            text: data.text,
+            text: safeText,
             aiReply: data.aiReply || null,
             modelUsed: data.modelUsed || null,
             isFromMe: data.isFromMe || false,

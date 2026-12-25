@@ -121,6 +121,8 @@ import {
   restoreConfinedFileBackup,
   saveSafeLocalFallbackSnapshot,
   loadSafeLocalFallbackSnapshot,
+  addOrUpdateContactFact,
+  deleteContactMemory,
 } from './src/lib/memoryManager.ts';
 import {
   ClassroomDiscussionItem,
@@ -206,6 +208,32 @@ import {
   formatExperimentStatusForTelegram,
   syncExperimentAgentsWithConfiguredAis,
 } from './src/lib/classroomExperiment.ts';
+import { getRomaniaClockSnapshot, formatRomaniaClockForTelegram } from './src/lib/romaniaClock.ts';
+import { evaluateSmartAlert, evaluateSmartRecovery, getActiveSmartAlerts } from './src/lib/smartAlerts.ts';
+import {
+  initElectricianReports,
+  listElectricianReports,
+  getElectricianReportByNumberOrId,
+  createElectricianReport,
+  updateElectricianReport,
+  addMaterialToReport,
+  removeMaterialFromReport,
+  attachPhotoToReport,
+  deleteElectricianReport,
+  formatReportForWhatsApp,
+  formatReportsListForTelegram,
+  parseQuickReportInput,
+} from './src/lib/electricianReport.ts';
+import {
+  initMorningDigestConfig,
+  getMorningDigestConfig,
+  setMorningDigestTime,
+  setMorningDigestEnabled,
+  shouldSendScheduledDigest,
+  markDigestSentForDate,
+  buildMorningDigestText,
+} from './src/lib/morningDigest.ts';
+import { generateOwnerPhoto, generateOwnerVideo } from './src/lib/mediaCommandEngine.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -503,7 +531,8 @@ async function recordContactMemoryTurn(
   messageText: string
 ) {
   if (!contactKey) return;
-  appendContactConversationTurn(contactMemoriesMap, contactKey, name, role, messageText);
+  const safeText = role === 'user' ? redactSecretsBeforeAi(String(messageText || '')) : String(messageText || '');
+  appendContactConversationTurn(contactMemoriesMap, contactKey, name, role, safeText);
   const ok = await setSetting('contact_memories', JSON.stringify(Array.from(contactMemoriesMap.values()))).catch(() => false);
   if (!ok) {
     addWaLog('⚠️ DB offline: memoria contactului este păstrată în cache/reîncercare automată.');
@@ -511,7 +540,8 @@ async function recordContactMemoryTurn(
 }
 
 async function recordTelegramMemoryTurn(chatId: string, role: 'user' | 'assistant', messageText: string) {
-  telegramOwnerMemory = appendTelegramOwnerTurn(telegramOwnerMemory, chatId, role, messageText);
+  const safeText = role === 'user' ? redactSecretsBeforeAi(String(messageText || '')) : String(messageText || '');
+  telegramOwnerMemory = appendTelegramOwnerTurn(telegramOwnerMemory, chatId, role, safeText);
   const ok = await setSetting('telegram_owner_memory', JSON.stringify(telegramOwnerMemory)).catch(() => false);
   if (!ok) {
     addWaLog('⚠️ DB offline: memoria Telegram proprietar este păstrată în cache/reîncercare automată.');
@@ -1293,7 +1323,7 @@ async function initWhatsAppSocket() {
             senderPhone,
             senderName,
             isGroup,
-            incomingText: body,
+            incomingText: redactSecretsBeforeAi(body),
             action: nextBotState ? 'started_by_vip' : 'stopped_by_vip',
             replyText: confirmText,
             reason: `Comandă ${nextBotState ? 'START' : 'STOP'} autorizată de la VIP.`,
@@ -1578,14 +1608,14 @@ async function initWhatsAppSocket() {
           continue;
         }
 
-        addWaLog(`📩 Mesaj recepționat (${m.key.fromMe ? 'self-test' : 'extern'}) de la ${senderName}: "${body.slice(0, 60)}"`);
+        addWaLog(`📩 Mesaj recepționat (${m.key.fromMe ? 'self-test' : 'extern'}) de la ${senderName}: "${redactSecretsBeforeAi(body).slice(0, 60)}"`);
 
-        // Save incoming WhatsApp message in Cloud SQL
+        // Save incoming WhatsApp message in Cloud SQL (always redacted)
         await saveWaMessage({
           msgId: m.key.id || `msg-${Date.now()}`,
           sender: senderPhone,
           senderName,
-          text: body,
+          text: redactSecretsBeforeAi(body),
           isFromMe: Boolean(m.key.fromMe),
         }).catch(() => null);
 
@@ -1621,7 +1651,7 @@ async function initWhatsAppSocket() {
               senderPhone,
               senderName,
               isGroup,
-              incomingText: body,
+              incomingText: redactSecretsBeforeAi(body),
               action: 'replied',
               replyText: remConfirm,
               modelUsed: 'Reminder Parser (Europe/Bucharest)',
@@ -1636,9 +1666,9 @@ async function initWhatsAppSocket() {
         const waLinkResults = await inspectUrlsInMessage(body).catch(() => []);
         const waLinkContext = formatLinkInspectionContext(waLinkResults);
 
-        // Update isolated per-contact memory (user turn)
+        // Update isolated per-contact memory (user turn, redacted)
         const contactMemKey = senderPhone || remoteJid;
-        await recordContactMemoryTurn(contactMemKey, senderName, 'user', body);
+        await recordContactMemoryTurn(contactMemKey, senderName, 'user', redactSecretsBeforeAi(body));
 
         // On-demand Translation detection
         const wantsTranslation =
@@ -1695,7 +1725,7 @@ async function initWhatsAppSocket() {
                 remoteJid,
                 senderPhone,
                 senderName,
-                incomingText: body,
+                incomingText: redactSecretsBeforeAi(body),
                 proposedReply: aiResponse.text,
                 modelUsed: aiResponse.modelUsed,
                 createdAt: new Date().toISOString(),
@@ -1709,7 +1739,7 @@ async function initWhatsAppSocket() {
                 senderPhone,
                 senderName,
                 isGroup,
-                incomingText: body,
+                incomingText: redactSecretsBeforeAi(body),
                 action: 'pending_approval',
                 replyText: aiResponse.text,
                 modelUsed: aiResponse.modelUsed,
@@ -1793,7 +1823,7 @@ async function initWhatsAppSocket() {
               senderPhone,
               senderName,
               isGroup,
-              incomingText: body,
+              incomingText: redactSecretsBeforeAi(body),
               action: 'replied',
               replyText: aiResponse.text,
               modelUsed: aiResponse.modelUsed,
@@ -1826,7 +1856,7 @@ async function initWhatsAppSocket() {
                 remoteJid,
                 senderPhone,
                 senderName,
-                incomingText: body,
+                incomingText: redactSecretsBeforeAi(body),
                 proposedReply: unavailableText,
                 modelUsed: 'Eroare AI (Toate motoarele indisponibile)',
                 createdAt: new Date().toISOString(),
@@ -1894,7 +1924,7 @@ async function initWhatsAppSocket() {
               senderPhone,
               senderName,
               isGroup,
-              incomingText: body,
+              incomingText: redactSecretsBeforeAi(body),
               action: 'replied',
               replyText: unavailableText,
               modelUsed: 'Eroare AI',
@@ -4054,33 +4084,84 @@ async function checkAndDispatchTelegramAlerts() {
       : '';
     const tunnelDown = Boolean(zrokSnap && zrokSnap.autoStart && !zrokSnap.isRunning && zrokSnap.error);
 
-    await telegramManager.syncIncidentAlerts([
+    const smartChecks: Array<{
+      scope: string;
+      active: boolean;
+      causeKey: string;
+      code: string;
+      whatBroke: string;
+      whatOwnerCanDo: string;
+      recoveryMsg: string;
+    }> = [
       {
-        key: 'wa-qr',
+        scope: 'wa-qr',
         active: waNeedsQr,
-        text: '📷 Alertă Alexia: WhatsApp necesită scanare QR nouă din dashboard.',
+        causeKey: 'qr-required',
+        code: 'QR',
+        whatBroke: 'WhatsApp necesită scanare QR nouă.',
+        whatOwnerCanDo: 'Deschide dashboardul și scanează codul QR.',
+        recoveryMsg: 'WhatsApp s-a reconectat.',
       },
       {
-        key: 'wa-disconnected',
+        scope: 'wa-disconnected',
         active: waDisco,
-        text: '🔴 Alertă Alexia: WhatsApp este deconectat.',
+        causeKey: 'disconnected',
+        code: 'OFFLINE',
+        whatBroke: 'WhatsApp este deconectat.',
+        whatOwnerCanDo: 'Verifică conexiunea sau reconectează din dashboard.',
+        recoveryMsg: 'WhatsApp este din nou conectat.',
       },
       {
-        key: 'db-down',
+        scope: 'db-down',
         active: dbDown,
-        text: '🗄️ Alertă Alexia: Baza de date PostgreSQL/Cloud SQL este indisponibilă.',
+        causeKey: 'postgres-down',
+        code: 'DB',
+        whatBroke: 'Baza de date PostgreSQL/Cloud SQL este indisponibilă.',
+        whatOwnerCanDo: 'Verifică starea Cloud SQL; memoria locală temporară rămâne activă.',
+        recoveryMsg: 'Baza de date a revenit online.',
       },
       {
-        key: 'all-ais-down',
+        scope: 'all-ais-down',
         active: allAisDown,
-        text: formatAllAisDownAlertMessage(aiErrorCodesSummary || undefined),
+        causeKey: aiErrorCodesSummary || 'all-ais-down',
+        code: extractErrorCodeFromMessage(aiErrorCodesSummary) || 'AI-DOWN',
+        whatBroke: formatAllAisDownAlertMessage(aiErrorCodesSummary || undefined),
+        whatOwnerCanDo: 'Verifică cotele în /status sau adaugă o cheie gratuită în Secrets.',
+        recoveryMsg: 'Cel puțin un motor AI răspunde din nou normal.',
       },
       {
-        key: 'tunnel-down',
+        scope: 'tunnel-down',
         active: tunnelDown,
-        text: `🌐 Alertă Alexia: Tunelul public (${zrokSnap?.tunnelProvider || 'tunel'}) este oprit (${sanitizeTunnelError(zrokSnap?.error || 'eroare')}).`,
+        causeKey: sanitizeTunnelError(zrokSnap?.error || 'stopped').slice(0, 60),
+        code: 'TUNNEL',
+        whatBroke: `Tunelul public (${zrokSnap?.tunnelProvider || 'tunel'}) este oprit: ${sanitizeTunnelError(zrokSnap?.error || 'eroare')}.`,
+        whatOwnerCanDo: 'Verifică tokenul zrok sau pornește failover Cloudflare din dashboard.',
+        recoveryMsg: 'Tunelul public a revenit online.',
       },
-    ]);
+    ];
+
+    for (const c of smartChecks) {
+      if (c.active) {
+        const ev = evaluateSmartAlert({
+          scope: c.scope,
+          causeKey: c.causeKey,
+          code: c.code,
+          whatBroke: c.whatBroke,
+          whatOwnerCanDo: c.whatOwnerCanDo,
+        });
+        if (ev.shouldNotify && ev.message) {
+          await telegramManager.sendOwnerAlert(c.scope, c.causeKey, ev.message, 0).catch(() => {});
+        }
+      } else {
+        const rec = evaluateSmartRecovery({
+          scope: c.scope,
+          summary: c.recoveryMsg,
+        });
+        if (rec.shouldNotify && rec.message) {
+          await telegramManager.sendOwnerAlert(`${c.scope}-recovery`, rec.causeKey || 'ok', rec.message, 0).catch(() => {});
+        }
+      }
+    }
   } catch {}
 }
 
@@ -5613,7 +5694,7 @@ Text de tradus:
         senderPhone: 'internal',
         senderName: 'Traducere La Cerere',
         isGroup: false,
-        incomingText: text.slice(0, 50),
+        incomingText: redactSecretsBeforeAi(text).slice(0, 50),
         action: 'replied',
         replyText: result.translatedText.slice(0, 50),
         modelUsed: aiRes.modelUsed,
@@ -7754,11 +7835,23 @@ Text de tradus:
     res.json({ success: true, owner, state: getExperimentStatus() });
   });
 
-  app.post('/api/classroom-experiment/fiica', requireAdmin, (req, res) => {
+  app.post('/api/classroom-experiment/fiica', requireAdmin, async (req, res) => {
     const prompt = String(req.body?.prompt || '').trim();
+    const withVoice = Boolean(req.body?.withVoice);
     const reply = askFiicaClasei(prompt);
     recordFactJournal('Fiica clasei', 'local_markov_reply', `Răspuns local (0 apeluri AI, ${reply.corpusCount} poezii).`);
-    res.json({ success: true, ...reply });
+    let voiceBase64: string | null = null;
+    let voiceMime: string | null = null;
+    if (withVoice && reply.reply) {
+      try {
+        const v = await generateWhatsAppVoiceNote(applyUltronVoiceToneIfNeeded(reply.reply), null).catch(() => null);
+        if (v && v.buffer) {
+          voiceBase64 = v.buffer.toString('base64');
+          voiceMime = v.mimetype || 'audio/ogg';
+        }
+      } catch {}
+    }
+    res.json({ success: true, ...reply, voiceBase64, voiceMime });
   });
 
   app.post('/api/classroom-experiment/invite', requireAdmin, async (req, res) => {
@@ -7770,6 +7863,228 @@ Text de tradus:
       0
     ).catch(() => {});
     res.json({ success: true, invitation: inv, state: getExperimentStatus() });
+  });
+
+  // Point 12: Romania clock API (Europe/Bucharest, zero AI calls)
+  app.get('/api/clock/romania', requireAdmin, (_req, res) => {
+    const cfg = getMorningDigestConfig();
+    res.json({ success: true, clock: getRomaniaClockSnapshot(new Date(), cfg.timeHHMM, cfg.enabled) });
+  });
+
+  // Point 6: Dashboard media buttons (photo & video / honest video compus)
+  app.post('/api/media/photo', requireAdmin, async (req, res) => {
+    const description = String(req.body?.description || '').trim();
+    const out = await generateOwnerPhoto(description, { ai });
+    if (out.alertMessage) {
+      await telegramManager.sendOwnerAlert('media-photo', out.providerId, out.alertMessage, 0).catch(() => {});
+    }
+    if (!out.ok || !out.buffer) {
+      return res.status(out.statusCode >= 400 ? out.statusCode : 503).json({
+        success: false,
+        error: out.error || out.caption,
+        caption: out.caption,
+        statusCode: out.statusCode,
+        providerId: out.providerId,
+        durationMs: out.durationMs,
+      });
+    }
+    res.json({
+      success: true,
+      mimetype: out.mimetype,
+      dataUrl: `data:${out.mimetype};base64,${out.buffer.toString('base64')}`,
+      providerId: out.providerId,
+      modelUsed: out.modelUsed,
+      durationMs: out.durationMs,
+      caption: out.caption,
+    });
+  });
+
+  app.post('/api/media/video', requireAdmin, async (req, res) => {
+    const description = String(req.body?.description || '').trim();
+    const rawPhotoDataUrl = typeof req.body?.sourcePhotoDataUrl === 'string' ? req.body.sourcePhotoDataUrl : '';
+    let sourceBuf: Buffer | null = null;
+    if (rawPhotoDataUrl.startsWith('data:image/')) {
+      const b64 = rawPhotoDataUrl.split(',')[1];
+      if (b64) sourceBuf = Buffer.from(b64, 'base64');
+    }
+    const out = await generateOwnerVideo(description, sourceBuf, { ai });
+    if (out.alertMessage) {
+      await telegramManager.sendOwnerAlert('media-video', out.providerId, out.alertMessage, 0).catch(() => {});
+    }
+    if (!out.ok || !out.buffer) {
+      return res.status(out.statusCode >= 400 ? out.statusCode : 503).json({
+        success: false,
+        error: out.error || out.caption,
+        caption: out.caption,
+        kind: out.kind,
+        label: out.label,
+        statusCode: out.statusCode,
+        providerId: out.providerId,
+        durationMs: out.durationMs,
+      });
+    }
+    res.json({
+      success: true,
+      kind: out.kind,
+      label: out.label,
+      mimetype: out.mimetype,
+      dataUrl: `data:${out.mimetype};base64,${out.buffer.toString('base64')}`,
+      providerId: out.providerId,
+      modelUsed: out.modelUsed,
+      durationMs: out.durationMs,
+      caption: out.caption,
+    });
+  });
+
+  // Point 7: Electrician Daily Reports CRUD (owner-only, secret-redacted, persisted in DB)
+  app.get('/api/reports', requireAdmin, (_req, res) => {
+    res.json({ success: true, reports: listElectricianReports() });
+  });
+
+  app.get('/api/reports/:id', requireAdmin, (req, res) => {
+    const report = getElectricianReportByNumberOrId(req.params.id);
+    if (!report) return res.status(404).json({ success: false, error: 'Raport negăsit.' });
+    res.json({ success: true, report, whatsappText: formatReportForWhatsApp(report) });
+  });
+
+  app.post('/api/reports', requireAdmin, async (req, res) => {
+    const created = await createElectricianReport(req.body || {});
+    recordFactJournal('Proprietar', 'raport:nou', `Raport electrician #${created.number} creat.`);
+    res.json({ success: true, report: created, whatsappText: formatReportForWhatsApp(created) });
+  });
+
+  app.put('/api/reports/:id', requireAdmin, async (req, res) => {
+    const updated = await updateElectricianReport(req.params.id, req.body || {});
+    if (!updated) return res.status(404).json({ success: false, error: 'Raport negăsit.' });
+    res.json({ success: true, report: updated, whatsappText: formatReportForWhatsApp(updated) });
+  });
+
+  app.delete('/api/reports/:id', requireAdmin, async (req, res) => {
+    const confirmed = req.body?.confirmed === true || req.query?.confirmed === 'true';
+    const out = await deleteElectricianReport(req.params.id, confirmed);
+    if (!out.ok) return res.status(confirmed ? 404 : 400).json({ success: false, error: out.error });
+    recordFactJournal('Proprietar', 'raport:sterge', `Raport ${req.params.id} șters cu confirmare.`);
+    res.json({ success: true, deleted: true });
+  });
+
+  app.post('/api/reports/:id/materials', requireAdmin, async (req, res) => {
+    const updated = await addMaterialToReport(req.params.id, {
+      name: String(req.body?.name || ''),
+      quantity: String(req.body?.quantity || '1'),
+      unit: String(req.body?.unit || 'buc'),
+    });
+    if (!updated) return res.status(404).json({ success: false, error: 'Raport negăsit.' });
+    res.json({ success: true, report: updated, whatsappText: formatReportForWhatsApp(updated) });
+  });
+
+  app.delete('/api/reports/:id/materials/:matId', requireAdmin, async (req, res) => {
+    const updated = await removeMaterialFromReport(req.params.id, req.params.matId);
+    if (!updated) return res.status(404).json({ success: false, error: 'Raport negăsit.' });
+    res.json({ success: true, report: updated, whatsappText: formatReportForWhatsApp(updated) });
+  });
+
+  app.post('/api/reports/:id/photos', requireAdmin, async (req, res) => {
+    const updated = await attachPhotoToReport(req.params.id, {
+      caption: String(req.body?.caption || ''),
+      mimeType: String(req.body?.mimeType || 'image/jpeg'),
+      dataUrl: String(req.body?.dataUrl || ''),
+    });
+    if (!updated) return res.status(404).json({ success: false, error: 'Raport negăsit.' });
+    res.json({ success: true, report: updated });
+  });
+
+  // Point 8: Smart active alerts (read-only)
+  app.get('/api/alerts/active', requireAdmin, (_req, res) => {
+    res.json({ success: true, alerts: getActiveSmartAlerts() });
+  });
+
+  // Point 9: Better per-contact memory view, add fact, and confirmed delete
+  app.get('/api/memory/contacts', requireAdmin, (_req, res) => {
+    const contacts = Array.from(contactMemoriesMap.values()).map((c) => ({
+      phone: c.phone,
+      name: c.name,
+      interactionCount: c.interactionCount,
+      lastInteractionAt: c.lastInteractionAt,
+      facts: Array.isArray(c.facts) ? c.facts : [],
+      keyTopics: Array.isArray(c.keyTopics) ? c.keyTopics : [],
+      summary: c.summary || '',
+    }));
+    res.json({ success: true, contacts });
+  });
+
+  app.post('/api/memory/contacts/:key/facts', requireAdmin, async (req, res) => {
+    const key = decodeURIComponent(req.params.key || '');
+    const item = addOrUpdateContactFact(
+      contactMemoriesMap,
+      key,
+      String(req.body?.name || key),
+      String(req.body?.label || 'nota'),
+      String(req.body?.value || '')
+    );
+    if (!item) return res.status(400).json({ success: false, error: 'Fapt invalid sau conține doar secrete.' });
+    await setSetting('contact_memories', JSON.stringify(Array.from(contactMemoriesMap.values()))).catch(() => false);
+    res.json({ success: true, fact: item });
+  });
+
+  app.delete('/api/memory/contacts/:key', requireAdmin, async (req, res) => {
+    const key = decodeURIComponent(req.params.key || '');
+    const confirmed = req.body?.confirmed === true || req.query?.confirmed === 'true';
+    const out = deleteContactMemory(contactMemoriesMap, key, confirmed);
+    if (!out.ok) return res.status(confirmed ? 404 : 400).json({ success: false, error: out.error });
+    await setSetting('contact_memories', JSON.stringify(Array.from(contactMemoriesMap.values()))).catch(() => false);
+    recordFactJournal('Proprietar', 'memorie:sterge', 'Memorie contact ștearsă cu confirmare.');
+    res.json({ success: true, deleted: true });
+  });
+
+  // Point 10: Morning digest config & manual send
+  const buildLiveMorningDigest = async (): Promise<string> => {
+    const [health, zrokSnap] = await Promise.all([
+      getHonestSystemHealth().catch(() => null),
+      getZrokStatus().catch(() => null),
+    ]);
+    const exp = getExperimentStatus();
+    const unreadImportant = pendingWaReplies.filter((p) => p.status === 'pending').length;
+    const pendingBauCount = autonomousCyclesHistory.filter((c) => c.approvalStatus === 'pending_user_approval').length;
+    const keyQuotas = getKeyDiagnosticsList().map((k) => ({
+      provider: k.provider,
+      model: k.model,
+      keyMasked: k.keyMasked,
+      requestsDay: k.requestsDay,
+      inCooldown: k.inCooldown,
+      resetAtLabel: k.resetAtLabel,
+    }));
+    return buildMorningDigestText({
+      healthSummary: health ? `${health.score}/100 (${health.overallStatus})` : 'indisponibil',
+      whatsappStatus: waState.status,
+      tunnelStatus: zrokSnap ? (zrokSnap.isRunning ? `activ (${zrokSnap.tunnelProvider || 'zrok'})` : 'oprit') : 'indisponibil',
+      keyQuotas,
+      unreadImportantCount: unreadImportant,
+      pendingBauCount,
+      experimentEnabled: exp.enabled,
+      experimentRounds: exp.roundCount,
+    });
+  };
+
+  app.get('/api/morning-digest/config', requireAdmin, (_req, res) => {
+    res.json({ success: true, config: getMorningDigestConfig() });
+  });
+
+  app.post('/api/morning-digest/config', requireAdmin, async (req, res) => {
+    let result: { ok: boolean; config: any; error?: string } = { ok: true, config: getMorningDigestConfig() };
+    if (typeof req.body?.timeHHMM === 'string') {
+      result = await setMorningDigestTime(req.body.timeHHMM);
+      if (!result.ok) return res.status(400).json({ success: false, error: result.error });
+    }
+    if (typeof req.body?.enabled === 'boolean') {
+      result.config = await setMorningDigestEnabled(req.body.enabled);
+    }
+    res.json({ success: true, config: result.config });
+  });
+
+  app.post('/api/morning-digest/send-now', requireAdmin, async (_req, res) => {
+    const text = await buildLiveMorningDigest();
+    const sent = await telegramManager.sendOwnerAlert('morning-digest-manual', String(Date.now()), text, 0).catch(() => false);
+    res.json({ success: true, sent: Boolean(sent), text });
   });
 
   // ==================== 9. VITE SPA MIDDLEWARE ====================
@@ -7788,6 +8103,8 @@ Text de tradus:
     await initKeyQuotaManager().catch(() => {});
     await initActionFactJournal().catch(() => {});
     await initVoiceMatcher().catch(() => {});
+    await initElectricianReports().catch(() => {});
+    await initMorningDigestConfig().catch(() => {});
     await initClassroomExperiment(getConfiguredExperimentAis()).catch(() => {});
     await resumeBauLoopOnStartupIfEnabled({
       getBauCycleDeps: buildBauCycleDeps,
@@ -7960,7 +8277,7 @@ Text de tradus:
           const combinedPrompt = caption
             ? `[Poză analizată (${visionRes.modelUsed || 'Vision'}): ${visionRes.description}] Mesajul proprietarului: "${caption}"`
             : `[Poză trimisă pe Telegram (${visionRes.modelUsed || 'Vision'})]: ${visionRes.description}`;
-          await recordTelegramMemoryTurn(chatId, 'user', combinedPrompt);
+          await recordTelegramMemoryTurn(chatId, 'user', redactSecretsBeforeAi(combinedPrompt));
           const tgContext = formatTelegramMemoryContext(telegramOwnerMemory);
           try {
             const availTgVisIds = getWorldAiProvidersStatus()
@@ -8029,7 +8346,7 @@ Text de tradus:
             };
           }
           const userTurn = caption ? `[Vocal: "${spoken}"] ${caption}` : `[Vocal: "${spoken}"]`;
-          await recordTelegramMemoryTurn(chatId, 'user', userTurn);
+          await recordTelegramMemoryTurn(chatId, 'user', redactSecretsBeforeAi(userTurn));
           const tgContext = formatTelegramMemoryContext(telegramOwnerMemory);
           try {
             const safeSpoken = redactSecretsBeforeAi(spoken);
@@ -8099,7 +8416,7 @@ Text de tradus:
               durationMs: Date.now() - t0,
             };
           }
-          await recordTelegramMemoryTurn(chatId, 'user', vidRes.combinedContext);
+          await recordTelegramMemoryTurn(chatId, 'user', redactSecretsBeforeAi(vidRes.combinedContext));
           const tgContext = formatTelegramMemoryContext(telegramOwnerMemory);
           try {
             const single = await runSingleAiReply({
@@ -8641,7 +8958,10 @@ Text de tradus:
             );
           const quotaBlock =
             keyQuotaLines.length > 0 ? `\n📊 Contoare chei:\n${keyQuotaLines.join('\n')}` : '';
+          const cfg = getMorningDigestConfig();
+          const roClock = getRomaniaClockSnapshot(new Date(), cfg.timeHHMM, cfg.enabled);
           return [
+            `🕐 ${roClock.timeStr} · ${roClock.dayName}, ${roClock.dateRo} (${roClock.regimeLabel})`,
             `🩺 Sănătate reală: ${health.score}/100 (${health.overallStatus})`,
             `🤖 Alexia Auto-Reply: ${settings.autoUpdateEnabled !== false ? 'PORNITĂ' : 'OPRITĂ'}`,
             `${health.subsystems.whatsapp.trafficEmoji} WhatsApp: ${health.subsystems.whatsapp.status}`,
@@ -8775,13 +9095,103 @@ Text de tradus:
           }
           return formatExperimentStatusForTelegram();
         },
+        onClockCommand: async () => {
+          const cfg = getMorningDigestConfig();
+          return formatRomaniaClockForTelegram(new Date(), cfg.timeHHMM, cfg.enabled);
+        },
+        onPhotoCommand: async ({ description }) => {
+          const out = await generateOwnerPhoto(description, { ai });
+          if (out.alertMessage) {
+            await telegramManager.sendOwnerAlert('media-photo', out.providerId, out.alertMessage, 0).catch(() => {});
+          }
+          return {
+            text: out.caption,
+            modelUsed: out.modelUsed,
+            durationMs: out.durationMs,
+            photo: out.ok && out.buffer ? { buffer: out.buffer, mimetype: out.mimetype, caption: out.caption } : null,
+          };
+        },
+        onVideoCommand: async ({ description }) => {
+          const out = await generateOwnerVideo(description, null, { ai });
+          if (out.alertMessage) {
+            await telegramManager.sendOwnerAlert('media-video', out.providerId, out.alertMessage, 0).catch(() => {});
+          }
+          return {
+            text: out.caption,
+            modelUsed: out.modelUsed,
+            durationMs: out.durationMs,
+            video: out.ok && out.buffer ? { buffer: out.buffer, mimetype: out.mimetype, caption: out.caption } : null,
+          };
+        },
+        onReportCommand: async ({ rawArgs }) => {
+          const args = String(rawArgs || '').trim();
+          if (!args || args.toLowerCase() === 'lista' || args.toLowerCase() === 'listă') {
+            return formatReportsListForTelegram();
+          }
+          if (args.toLowerCase().startsWith('nou')) {
+            const rest = args.replace(/^nou\s*/i, '').trim();
+            const parsed = parseQuickReportInput(rest);
+            const created = await createElectricianReport(parsed);
+            recordFactJournal('Proprietar', 'raport:nou', `Raport electrician #${created.number} creat din Telegram.`);
+            return `✅ Raport electrician #${created.number} salvat (${created.date}).\n\n${formatReportForWhatsApp(created)}\n\nÎl poți edita complet din dashboard (print/PDF 1 pagină și copiere WhatsApp).`;
+          }
+          const numMatch = args.match(/^#?(\d+)$/);
+          if (numMatch) {
+            const found = getElectricianReportByNumberOrId(Number(numMatch[1]));
+            if (!found) return `Nu am găsit raportul #${numMatch[1]}. Vezi lista cu /raport lista.`;
+            return formatReportForWhatsApp(found);
+          }
+          return 'Folosește:\n• /raport nou (sau /raport nou beneficiar: X | locatie: Y | lucratori: A, B | ora: 08:00-16:00 | observatii: Z)\n• /raport lista\n• /raport <număr>';
+        },
+        onDigestCommand: async ({ rawArgs }) => {
+          const args = String(rawArgs || '').trim();
+          const low = args.toLowerCase();
+          if (!args || low === 'acum') {
+            return await buildLiveMorningDigest();
+          }
+          if (low === 'oprit' || low === 'stop' || low === 'off') {
+            await setMorningDigestEnabled(false);
+            return '⏸️ Rezumatul automat de dimineață este OPRIT. Îl poți reporni cu /rezumat ora HH:MM.';
+          }
+          const oraMatch = args.match(/^(?:ora\s+)?(\d{1,2}:\d{2})$/i);
+          if (oraMatch) {
+            const res = await setMorningDigestTime(oraMatch[1]);
+            if (!res.ok) return res.error || 'Format oră invalid (folosește HH:MM).';
+            return `✅ Rezumatul de dimineață a fost programat la ora ${res.config.timeHHMM} (România).`;
+          }
+          return 'Folosește: /rezumat acum, /rezumat ora HH:MM sau /rezumat oprit.';
+        },
+        onFiicaCommand: async ({ question }) => {
+          const t0 = Date.now();
+          const res = askFiicaClasei(question || 'spune o poezie');
+          recordFactJournal('Fiica clasei', 'local_markov_reply', `Telegram local (0 apeluri AI, ${res.corpusCount} poezii).`);
+          let voiceNote: { buffer: Buffer; mimetype: string } | null = null;
+          if (res.corpusCount > 0) {
+            const v = await generateWhatsAppVoiceNote(applyUltronVoiceToneIfNeeded(res.reply), null).catch(() => null);
+            if (v && v.buffer) voiceNote = { buffer: v.buffer, mimetype: v.mimetype || 'audio/ogg' };
+          }
+          return {
+            text: res.reply,
+            modelUsed: 'Fiica clasei (Markov local, 0 AI)',
+            durationMs: Date.now() - t0,
+            voiceNote,
+          };
+        },
       })
       .catch(() => {});
 
-    // Check Telegram alerts, GitHub new commits & morning briefing every 60s
+    // Check Telegram alerts, GitHub new commits & morning digest every 60s
     setInterval(() => {
       checkAndDispatchTelegramAlerts().catch(() => {});
       runMorningBriefingIfDue().catch(() => {});
+      if (shouldSendScheduledDigest()) {
+        buildLiveMorningDigest()
+          .then(async (txt) => {
+            const ok = await telegramManager.sendOwnerAlert('morning-digest-daily', getRomaniaClockSnapshot().dateKey, txt, 0).catch(() => false);
+            if (ok) await markDigestSentForDate();
+          })
+          .catch(() => {});
+      }
     }, 60_000);
     setInterval(() => {
       checkForNewGithubCommitAndAlert().catch(() => {});

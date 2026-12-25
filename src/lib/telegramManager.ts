@@ -17,7 +17,7 @@ export interface TelegramLogEntry {
   username?: string;
   isOwner: boolean;
   direction: 'in' | 'out' | 'alert' | 'callback';
-  action: 'chat_reply' | 'command' | 'command_denied' | 'alert' | 'approval' | 'rollback' | 'error' | 'code_rewrite';
+  action: 'chat_reply' | 'command' | 'command_denied' | 'alert' | 'approval' | 'rollback' | 'error' | 'code_rewrite' | 'media';
   incomingText: string;
   replyText?: string;
   modelUsed?: string;
@@ -139,6 +139,12 @@ export interface TelegramHooks {
   verifyVoiceBuffer?: (audioBuffer: Buffer) => { recognized: boolean; hasFingerprint: boolean; reason?: string; disclaimer: string };
   onFactsCommand?: () => Promise<string>;
   onCreatieCommand?: (params: { subcommand: string; senderName: string; chatId: string }) => Promise<string>;
+  onPhotoCommand?: (params: { description: string; senderName: string; chatId: string }) => Promise<TelegramMediaReplyResult>;
+  onVideoCommand?: (params: { description: string; senderName: string; chatId: string }) => Promise<TelegramMediaReplyResult>;
+  onReportCommand?: (params: { rawArgs: string; senderName: string; chatId: string }) => Promise<string>;
+  onDigestCommand?: (params: { rawArgs: string; senderName: string; chatId: string }) => Promise<string>;
+  onFiicaCommand?: (params: { question: string; senderName: string; chatId: string }) => Promise<TelegramMediaReplyResult>;
+  onClockCommand?: () => Promise<string>;
 }
 
 const TELEGRAM_COMMANDS_LIST = [
@@ -151,9 +157,14 @@ const TELEGRAM_COMMANDS_LIST = [
   { command: '/stop', description: 'Oprește răspunsurile automate Alexia', ownerOnly: true },
   { command: '/porneste', description: 'Pornește răspunsurile automate Alexia', ownerOnly: true },
   { command: '/status', description: 'Sănătate reală WhatsApp / DB / AI / zrok', ownerOnly: true },
+  { command: '/ceas', description: 'Ceasul României, regimul zi/noapte și countdown rezumat', ownerOnly: true },
   { command: '/echipa', description: 'Scara ierarhică și activitatea echipei azi', ownerOnly: true },
   { command: '/verdict', description: 'Ultimul verdict Remy și justificarea', ownerOnly: true },
-  { command: '/rezumat', description: 'Rezumatul zilnic complet în română', ownerOnly: true },
+  { command: '/rezumat', description: 'Rezumat de dimineață: acum / ora HH:MM / oprit', ownerOnly: true },
+  { command: '/poza', description: 'Generează o poză reală din profilul poze: /poza <descriere>', ownerOnly: true },
+  { command: '/video', description: 'Generează video scurt (sau video compus): /video <descriere>', ownerOnly: true },
+  { command: '/raport', description: 'Raport zilnic electrician: nou / lista / <număr>', ownerOnly: true },
+  { command: '/fiica', description: 'Întreabă Fiica clasei (model local Markov, fără cotă AI)', ownerOnly: true },
   { command: '/fapte', description: 'Jurnalul faptelor și uneltelor folosite de Bau/Clasa AI', ownerOnly: true },
   { command: '/voce', description: 'Amprentă vocală locală slabă și stil: invata/sterge/ultron/normal', ownerOnly: true },
   { command: '/creatie', description: 'Experimentul clasei: start/pauza/status/invita', ownerOnly: true },
@@ -1112,9 +1123,14 @@ class TelegramManager {
         '/porneste',
         '/pornește',
         '/status',
+        '/ceas',
         '/echipa',
         '/verdict',
         '/rezumat',
+        '/poza',
+        '/video',
+        '/raport',
+        '/fiica',
         '/fapte',
         '/voce',
         '/creatie',
@@ -1246,10 +1262,86 @@ class TelegramManager {
         } else if (normalizedCmd === '/stop') reply = await this.hooks.onStopCommand(senderName);
         else if (normalizedCmd === '/porneste' || normalizedCmd === '/pornește') reply = await this.hooks.onStartCommand(senderName);
         else if (normalizedCmd === '/status') reply = await this.hooks.onStatusCommand();
-        else if (normalizedCmd === '/echipa') reply = await this.hooks.onTeamCommand();
+        else if (normalizedCmd === '/ceas') {
+          reply = this.hooks.onClockCommand
+            ? await this.hooks.onClockCommand()
+            : 'Ceasul României nu este configurat în server.';
+        } else if (normalizedCmd === '/echipa') reply = await this.hooks.onTeamCommand();
         else if (normalizedCmd === '/verdict') reply = await this.hooks.onVerdictCommand();
-        else if (normalizedCmd === '/rezumat') reply = await this.hooks.onSummaryCommand();
-        else if (normalizedCmd === '/fapte') {
+        else if (normalizedCmd === '/rezumat') {
+          const rawArgs = text.replace(/^\/rezumat(?:@[A-Za-z0-9_]+)?\s*/i, '').trim();
+          reply = this.hooks.onDigestCommand
+            ? await this.hooks.onDigestCommand({ rawArgs, senderName, chatId })
+            : await this.hooks.onSummaryCommand();
+        } else if (normalizedCmd === '/poza') {
+          const desc = text.replace(/^\/poza(?:@[A-Za-z0-9_]+)?\s*/i, '').trim();
+          logIncomingText = `[/poza — ${desc.length} caractere]`;
+          if (!this.hooks.onPhotoCommand) {
+            reply = 'Generarea de poze nu este configurată în server.';
+          } else {
+            const pRes = await this.hooks.onPhotoCommand({ description: desc, senderName, chatId });
+            reply = pRes.text || '';
+            if (pRes.photo?.buffer) {
+              await this.sendPhotoMessage(chatId, pRes.photo.buffer, pRes.photo.caption || reply);
+              this.addLog({
+                timestamp: new Date().toISOString(),
+                chatId: maskChatId(chatId) || 'owner',
+                senderName,
+                username,
+                isOwner: true,
+                direction: 'in',
+                action: 'media',
+                incomingText: logIncomingText,
+                replyText: reply,
+                durationMs: Date.now() - t0,
+              });
+              return;
+            }
+          }
+        } else if (normalizedCmd === '/video') {
+          const desc = text.replace(/^\/video(?:@[A-Za-z0-9_]+)?\s*/i, '').trim();
+          logIncomingText = `[/video — ${desc.length} caractere]`;
+          if (!this.hooks.onVideoCommand) {
+            reply = 'Generarea video nu este configurată în server.';
+          } else {
+            const vRes = await this.hooks.onVideoCommand({ description: desc, senderName, chatId });
+            reply = vRes.text || '';
+            if (vRes.video?.buffer) {
+              await this.sendVideoMessage(chatId, vRes.video.buffer, vRes.video.caption || reply);
+              this.addLog({
+                timestamp: new Date().toISOString(),
+                chatId: maskChatId(chatId) || 'owner',
+                senderName,
+                username,
+                isOwner: true,
+                direction: 'in',
+                action: 'media',
+                incomingText: logIncomingText,
+                replyText: reply,
+                durationMs: Date.now() - t0,
+              });
+              return;
+            }
+          }
+        } else if (normalizedCmd === '/raport') {
+          const rawArgs = text.replace(/^\/raport(?:@[A-Za-z0-9_]+)?\s*/i, '').trim();
+          logIncomingText = `[/raport — ${rawArgs.length} caractere]`;
+          reply = this.hooks.onReportCommand
+            ? await this.hooks.onReportCommand({ rawArgs, senderName, chatId })
+            : 'Raportul de electrician nu este configurat în server.';
+        } else if (normalizedCmd === '/fiica') {
+          const question = text.replace(/^\/fiica(?:@[A-Za-z0-9_]+)?\s*/i, '').trim();
+          logIncomingText = `[/fiica — ${question.length} caractere]`;
+          if (!this.hooks.onFiicaCommand) {
+            reply = 'Fiica clasei nu este configurată în server.';
+          } else {
+            const fRes = await this.hooks.onFiicaCommand({ question, senderName, chatId });
+            reply = fRes.text || '';
+            if (fRes.voiceNote?.buffer) {
+              await this.sendVoiceMessage(chatId, fRes.voiceNote.buffer);
+            }
+          }
+        } else if (normalizedCmd === '/fapte') {
           reply = this.hooks.onFactsCommand
             ? await this.hooks.onFactsCommand()
             : 'Jurnalul faptelor nu este configurat în server.';
@@ -1344,7 +1436,7 @@ class TelegramManager {
 
       // Unknown slash command
       const unknownMsg = isOwner
-        ? 'Comandă necunoscută. Folosește: /secret, /bau, /aproba, /respinge, /bau_start, /bau_pauza, /status, /echipa, /verdict, /rezumat, /memento, /scrie, /rollback, /stop sau /porneste.'
+        ? 'Comandă necunoscută. Folosește: /ceas, /poza, /video, /raport, /fiica, /secret, /bau, /aproba, /respinge, /bau_start, /bau_pauza, /status, /echipa, /verdict, /rezumat, /memento, /scrie, /rollback, /stop sau /porneste.'
         : 'Îmi poți scrie direct fără comenzi cu /.';
       await this.sendTextMessage(chatId, unknownMsg);
       this.addLog({

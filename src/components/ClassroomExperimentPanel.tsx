@@ -1,5 +1,7 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import { authedFetch } from '../lib/authedFetch.ts';
+import { getRomaniaClockSnapshot, RomaniaClockSnapshot } from '../lib/romaniaClock.ts';
+import { ElectricianReportPanel } from './ElectricianReportPanel.tsx';
 
 interface KeyDiagItem {
   provider: string;
@@ -66,6 +68,22 @@ interface ExperimentState {
   ownerInvitations: Array<{ id: string; createdAt: string; message: string; ownerOnly: true }>;
 }
 
+interface ContactMemorySummary {
+  phone: string;
+  name: string;
+  interactionCount: number;
+  lastInteractionAt: string;
+  facts: Array<{ id: string; label: string; value: string; createdAt: string }>;
+  keyTopics: string[];
+  summary: string;
+}
+
+interface DigestConfig {
+  enabled: boolean;
+  timeHHMM: string;
+  lastSentDateKey: string | null;
+}
+
 const MAP_W = 12;
 const MAP_H = 8;
 
@@ -78,15 +96,41 @@ export function ClassroomExperimentPanel() {
   const [busy, setBusy] = useState(false);
   const [fiicaPrompt, setFiicaPrompt] = useState('');
   const [fiicaReply, setFiicaReply] = useState<string | null>(null);
+  const [fiicaAudioUrl, setFiicaAudioUrl] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  // Point 6: Media generator in Clasa AI
+  const [mediaDesc, setMediaDesc] = useState('');
+  const [mediaBusy, setMediaBusy] = useState(false);
+  const [mediaResult, setMediaResult] = useState<{ kind: 'photo' | 'video'; label?: string; dataUrl?: string; caption: string } | null>(null);
+
+  // Point 9: Contact memory viewer & confirmed delete
+  const [contactMemories, setContactMemories] = useState<ContactMemorySummary[]>([]);
+  const [confirmMemDelete, setConfirmMemDelete] = useState<string | null>(null);
+
+  // Point 10: Morning digest config
+  const [digestCfg, setDigestCfg] = useState<DigestConfig>({ enabled: true, timeHHMM: '08:00', lastSentDateKey: null });
+  const [digestNotice, setDigestNotice] = useState<string | null>(null);
+
+  // Point 12: Live Romania clock updated every second with ZERO AI calls
+  const [clock, setClock] = useState<RomaniaClockSnapshot>(() => getRomaniaClockSnapshot(new Date(), '08:00', true));
+
+  useEffect(() => {
+    const tick = () => setClock(getRomaniaClockSnapshot(new Date(), digestCfg.timeHHMM, digestCfg.enabled));
+    tick();
+    const id = setInterval(tick, 1000);
+    return () => clearInterval(id);
+  }, [digestCfg.timeHHMM, digestCfg.enabled]);
 
   const loadAll = useCallback(async () => {
     try {
-      const [kRes, aRes, fRes, eRes] = await Promise.all([
+      const [kRes, aRes, fRes, eRes, mRes, dRes] = await Promise.all([
         authedFetch('/api/diagnostics/keys'),
         authedFetch('/api/journals/answers?limit=50'),
         authedFetch('/api/journals/facts?limit=40'),
         authedFetch('/api/classroom-experiment/status'),
+        authedFetch('/api/memory/contacts'),
+        authedFetch('/api/morning-digest/config'),
       ]);
       if (kRes.ok) {
         const d = await kRes.json();
@@ -104,6 +148,14 @@ export function ClassroomExperimentPanel() {
       if (eRes.ok) {
         const d = await eRes.json();
         setExp(d.state || null);
+      }
+      if (mRes.ok) {
+        const d = await mRes.json();
+        setContactMemories(Array.isArray(d.contacts) ? d.contacts : []);
+      }
+      if (dRes.ok) {
+        const d = await dRes.json();
+        if (d.config) setDigestCfg(d.config);
       }
     } catch {}
   }, []);
@@ -189,17 +241,99 @@ export function ClassroomExperimentPanel() {
     }
   };
 
-  const handleAskFiica = async (e: React.FormEvent) => {
+  const handleAskFiica = async (e: React.FormEvent, withVoice = false) => {
     e.preventDefault();
+    setFiicaAudioUrl(null);
     const res = await authedFetch('/api/classroom-experiment/fiica', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt: fiicaPrompt }),
+      body: JSON.stringify({ prompt: fiicaPrompt, withVoice }),
     });
     if (res.ok) {
       const d = await res.json();
       setFiicaReply(d.reply || 'Fără răspuns local.');
+      if (d.voiceBase64 && d.voiceMime) {
+        setFiicaAudioUrl(`data:${d.voiceMime};base64,${d.voiceBase64}`);
+      }
     }
+  };
+
+  const handleGeneratePhoto = async () => {
+    setMediaBusy(true);
+    setMediaResult(null);
+    try {
+      const res = await authedFetch('/api/media/photo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ description: mediaDesc }),
+      });
+      const d = await res.json();
+      setMediaResult({ kind: 'photo', dataUrl: d.dataUrl, caption: d.caption || d.error || 'Eroare generare poză.' });
+      await loadAll();
+    } catch {
+      setMediaResult({ kind: 'photo', caption: 'Eroare rețea la generarea pozei.' });
+    } finally {
+      setMediaBusy(false);
+    }
+  };
+
+  const handleGenerateVideo = async () => {
+    setMediaBusy(true);
+    setMediaResult(null);
+    try {
+      const res = await authedFetch('/api/media/video', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ description: mediaDesc }),
+      });
+      const d = await res.json();
+      setMediaResult({
+        kind: 'video',
+        label: d.label || 'video compus',
+        dataUrl: d.dataUrl,
+        caption: d.caption || d.error || 'Eroare generare video.',
+      });
+      await loadAll();
+    } catch {
+      setMediaResult({ kind: 'video', caption: 'Eroare rețea la generarea video.' });
+    } finally {
+      setMediaBusy(false);
+    }
+  };
+
+  const handleDeleteContactMemory = async (phoneKey: string) => {
+    const res = await authedFetch(`/api/memory/contacts/${encodeURIComponent(phoneKey)}`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirmed: true }),
+    });
+    if (res.ok) {
+      setConfirmMemDelete(null);
+      await loadAll();
+    }
+  };
+
+  const handleSaveDigestConfig = async (patch: Partial<DigestConfig>) => {
+    setDigestNotice(null);
+    const res = await authedFetch('/api/morning-digest/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    const d = await res.json();
+    if (d.config) {
+      setDigestCfg(d.config);
+      setDigestNotice(`Salvat: ${d.config.enabled ? `activ la ${d.config.timeHHMM}` : 'oprit'}.`);
+    } else if (d.error) {
+      setDigestNotice(d.error);
+    }
+  };
+
+  const handleSendDigestNow = async () => {
+    setDigestNotice(null);
+    const res = await authedFetch('/api/morning-digest/send-now', { method: 'POST' });
+    const d = await res.json();
+    setDigestNotice(d.sent ? 'Rezumat trimis pe Telegram proprietarului.' : 'Rezumat generat (Telegram neconectat / neconfigurat).');
   };
 
   const fmtTime = (iso: string) => {
@@ -214,6 +348,28 @@ export function ClassroomExperimentPanel() {
 
   return (
     <div className="space-y-4 mt-6">
+      {/* 0. Point 12: Ceas mare România (Europe/Bucharest, actualizat la secundă, 0 apeluri AI) */}
+      <div className="p-4 rounded-2xl bg-[#111620] border border-white/[0.08] flex flex-wrap items-center justify-between gap-4 print:hidden">
+        <div>
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            Ceas România · Europe/Bucharest (0 apeluri AI)
+          </div>
+          <div className="text-4xl font-mono font-bold tracking-tight text-white tabular-nums mt-0.5">
+            {clock.timeStr}
+          </div>
+          <div className="text-xs text-slate-300 mt-1">
+            {clock.dayName}, {clock.dateRo}
+          </div>
+        </div>
+        <div className="space-y-1 text-right text-xs">
+          <div className={`font-bold ${clock.isNightRegime ? 'text-sky-300' : 'text-emerald-400'}`}>
+            {clock.regimeLabel}
+          </div>
+          <div className="text-slate-300">{clock.switchCountdownLabel}</div>
+          <div className="text-amber-300">{clock.digestCountdownLabel}</div>
+        </div>
+      </div>
+
       {/* 1. Contoare per cheie (hash-only, fără început/sfârșit real al cheii) */}
       <div className="p-4 rounded-2xl bg-[#111620] border border-white/[0.08] space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -460,12 +616,12 @@ export function ClassroomExperimentPanel() {
               <p className="text-[10px] text-slate-400">
                 Model mic local antrenat doar din poeziile salvate în clasă — nu este un AI mare, nu este viu și nu folosește internet.
               </p>
-              <form onSubmit={(e) => void handleAskFiica(e)} className="flex gap-2">
+              <form onSubmit={(e) => void handleAskFiica(e, false)} className="flex flex-wrap gap-2">
                 <input
                   value={fiicaPrompt}
                   onChange={(e) => setFiicaPrompt(e.target.value)}
                   placeholder="Scrie un cuvânt de pornire..."
-                  className="flex-1 h-8 px-2.5 rounded-lg bg-[#111620] border border-white/[0.1] text-xs text-white focus:outline-none"
+                  className="flex-1 min-w-[140px] h-8 px-2.5 rounded-lg bg-[#111620] border border-white/[0.1] text-xs text-white focus:outline-none"
                 />
                 <button
                   type="submit"
@@ -473,10 +629,154 @@ export function ClassroomExperimentPanel() {
                 >
                   Generează local
                 </button>
+                <button
+                  type="button"
+                  onClick={(e) => void handleAskFiica(e as any, true)}
+                  className="h-8 px-3 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-xs font-semibold text-emerald-200 cursor-pointer"
+                >
+                  Vorbește
+                </button>
               </form>
               {fiicaReply && <div className="text-[11px] text-emerald-300 pt-1">{fiicaReply}</div>}
+              {fiicaAudioUrl && <audio controls src={fiicaAudioUrl} className="w-full h-8 mt-1" />}
             </div>
           </div>
+        </div>
+      </div>
+
+      {/* 4. Point 6: Poze și video animate din profilul „poze” */}
+      <div className="p-4 rounded-2xl bg-[#111620] border border-white/[0.08] space-y-3 print:hidden">
+        <div>
+          <h3 className="text-sm font-bold text-white">Poze și Video Animate (Profil „poze”)</h3>
+          <p className="text-[11px] text-slate-400">
+            Folosește doar furnizorii media configurați real, cu contoare per cheie și descrieri curățate de secrete. Fără furnizor video real, rezultatul este etichetat cinstit „video compus”.
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <input
+            value={mediaDesc}
+            onChange={(e) => setMediaDesc(e.target.value)}
+            placeholder="Ex: clasa Alexiei cu Bau și Remy în bănci, luminițe și ninsoare"
+            className="flex-1 min-w-[220px] h-9 px-3 rounded-lg bg-[#0B0E14] border border-white/[0.1] text-xs text-white"
+          />
+          <button
+            type="button"
+            disabled={mediaBusy}
+            onClick={() => void handleGeneratePhoto()}
+            className="h-9 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold cursor-pointer disabled:opacity-50"
+          >
+            Generează poză
+          </button>
+          <button
+            type="button"
+            disabled={mediaBusy}
+            onClick={() => void handleGenerateVideo()}
+            className="h-9 px-3 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold cursor-pointer disabled:opacity-50"
+          >
+            Generează video
+          </button>
+        </div>
+        {mediaResult && (
+          <div className="p-3 rounded-xl bg-[#0B0E14] border border-white/[0.06] space-y-2 text-xs text-slate-200">
+            <div>{mediaResult.caption}</div>
+            {mediaResult.dataUrl && mediaResult.kind === 'photo' && (
+              <img src={mediaResult.dataUrl} alt="Poză generată" className="max-h-72 rounded-lg border border-white/[0.08]" />
+            )}
+            {mediaResult.dataUrl && mediaResult.kind === 'video' && (
+              <video controls src={mediaResult.dataUrl} className="max-h-72 rounded-lg border border-white/[0.08]" />
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* 5. Point 7: Raport zilnic de electrician */}
+      <ElectricianReportPanel />
+
+      {/* 6. Point 9 & 10: Memorie mai bună per contact + Rezumat de dimineață */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 print:hidden">
+        <div className="p-4 rounded-2xl bg-[#111620] border border-white/[0.08] space-y-3">
+          <h3 className="text-sm font-bold text-white">Memorie per Contact (Fapte fără secrete)</h3>
+          {contactMemories.length === 0 ? (
+            <div className="text-xs text-slate-400">Niciun contact salvat în memorie încă.</div>
+          ) : (
+            <div className="space-y-2 max-h-60 overflow-y-auto pr-1 text-xs">
+              {contactMemories.map((c) => (
+                <div key={c.phone} className="p-2.5 rounded-xl bg-[#0B0E14] border border-white/[0.06] space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-white">{c.name}</span>
+                    {confirmMemDelete === c.phone ? (
+                      <div className="flex gap-1">
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteContactMemory(c.phone)}
+                          className="h-6 px-2 rounded bg-rose-600 text-white text-[10px] font-bold cursor-pointer"
+                        >
+                          Confirmă
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmMemDelete(null)}
+                          className="h-6 px-2 rounded bg-white/[0.08] text-slate-300 text-[10px] cursor-pointer"
+                        >
+                          Anulează
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmMemDelete(c.phone)}
+                        className="h-6 px-2 rounded bg-rose-500/20 text-rose-300 text-[10px] cursor-pointer"
+                      >
+                        Șterge memoria
+                      </button>
+                    )}
+                  </div>
+                  {c.facts.length > 0 ? (
+                    <div className="text-[11px] text-emerald-300">
+                      {c.facts.map((f) => `${f.label}: ${f.value}`).join(' · ')}
+                    </div>
+                  ) : (
+                    <div className="text-[11px] text-slate-400">{c.summary || 'Fără fapte extrase încă.'}</div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="p-4 rounded-2xl bg-[#111620] border border-white/[0.08] space-y-3">
+          <h3 className="text-sm font-bold text-white">Rezumat de Dimineață (Telegram proprietar)</h3>
+          <p className="text-[11px] text-slate-400">
+            Funcționează și fără apel AI când cota e jos, doar din date reale (sănătate, WhatsApp, tunel, chei, Bau, experiment).
+          </p>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <label className="flex items-center gap-1.5 text-slate-300">
+              Ora:
+              <input
+                type="time"
+                value={digestCfg.timeHHMM}
+                onChange={(e) => void handleSaveDigestConfig({ timeHHMM: e.target.value })}
+                className="h-8 px-2 rounded-lg bg-[#0B0E14] border border-white/[0.1] text-white"
+              />
+            </label>
+            <button
+              type="button"
+              onClick={() => void handleSaveDigestConfig({ enabled: !digestCfg.enabled })}
+              className={`h-8 px-3 rounded-lg text-xs font-bold cursor-pointer ${
+                digestCfg.enabled ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'bg-amber-500/20 text-amber-200 border border-amber-500/40'
+              }`}
+            >
+              {digestCfg.enabled ? 'Activ' : 'Oprit'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSendDigestNow()}
+              className="h-8 px-3 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] border border-white/[0.12] text-white cursor-pointer"
+            >
+              Trimite acum
+            </button>
+          </div>
+          {digestNotice && <div className="text-[11px] text-emerald-300">{digestNotice}</div>}
         </div>
       </div>
     </div>
