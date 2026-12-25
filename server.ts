@@ -8603,10 +8603,23 @@ Text de tradus:
         isBauEnabled: () => getBauStatusSnapshot().enabled,
         onBauInstruction: async ({ instruction, senderName, source }) => {
           if (!getBauStatusSnapshot().enabled) {
+            const cleanInstruction = sanitizeTextForClassroom(instruction);
+            addClassroomDiscussion({
+              sender: `Alexandru (Telegram · ${source === 'command' ? '/bau' : 'prompt'})`,
+              senderRole: 'Profesor & Coordonator',
+              message: cleanInstruction,
+              isOwner: true,
+            });
+            void persistSettingWithLocalFallback(
+              'autonomous_classroom_discussions',
+              JSON.stringify(getClassroomDiscussions()),
+              getClassroomDiscussions(),
+              'autonomous_classroom_discussions'
+            );
             return {
               ok: false,
               needsApproval: false,
-              message: '⏸️ Bau este pe PAUZĂ — nu a pornit niciun ciclu autonom și nu a făcut apeluri AI. Trimite /bau_start pentru a reporni autonomia.',
+              message: '⏸️ Bau este pe PAUZĂ — instrucțiunea a fost notată în Clasa AI fără apeluri AI. Trimite /bau_start pentru a reporni autonomia.',
             };
           }
           if (instruction.length > 20_000) {
