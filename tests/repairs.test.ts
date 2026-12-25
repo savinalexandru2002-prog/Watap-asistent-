@@ -6294,3 +6294,149 @@ test('Point 8: GTA 6 background theme — /fundal owner-only, persisted mode rel
 
 
 
+
+test('Point 5: Wiring tests for Points 1-4 (/bau on Pause refused with 0 AI calls, owner command in group refused, /start with false pairing code redacts code from logs, and control commands routed via real Telegram handler with false hooks)', async () => {
+  const prevSend = telegramManager.sendTextMessage;
+  const tgSent: string[] = [];
+  telegramManager.sendTextMessage = (async (_cid: string, txt: string) => { tgSent.push(txt); return true; }) as any;
+
+  const memDb = new Map<string, string>();
+  __setSettingsAdapterForTest({
+    readFromDb: async (k) => memDb.get(k) ?? null,
+    writeToDb: async (k, v) => { memDb.set(k, v); },
+  });
+
+  let bauCalls = 0;
+  try {
+    telegramManager.configureForTest({
+      ownerChatId: '777111222',
+      enabled: true,
+      hooks: {
+        onChatReply: async () => ({ text: 'ok', modelUsed: 'test', durationMs: 1 }),
+        onStopCommand: async () => 'oprit',
+        onStartCommand: async () => 'pornit',
+        onStatusCommand: async () => 'status-ok',
+        onTeamCommand: async () => 'echipa-ok',
+        onVerdictCommand: async () => 'verdict-ok',
+        onSummaryCommand: async () => 'rezumat-ok',
+        onApproveCycle: async () => ({ ok: true, message: 'aprobat' }),
+        onRejectCycle: async () => ({ ok: true, message: 'respins' }),
+        onBauInstruction: async () => {
+          bauCalls += 1;
+          return { ok: false, needsApproval: false, message: 'bau-exec' };
+        },
+        isBauEnabled: () => false, // Bau paused
+      },
+    });
+
+    // 1. /bau on Pause refused with 0 AI calls
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        message_id: 31,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 777111222, type: 'private' },
+        from: { id: 777111222, first_name: 'Alexandru' },
+        text: '/bau fa ceva',
+      },
+    });
+    assert.equal(bauCalls, 0, '/bau on Pause must trigger 0 AI calls');
+    assert.ok(tgSent.some((m) => m.includes('PAUZĂ')));
+
+    // 2. Owner command in group refused with brief message & no data leaks
+    tgSent.length = 0;
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        message_id: 32,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: -100123456, type: 'group' },
+        from: { id: 777111222, first_name: 'Alexandru' },
+        text: '/status',
+      },
+    });
+    assert.ok(tgSent.some((m) => m.includes('doar în chat privat')));
+
+    // 3. /start with pairing code redacts code from logs
+    tgSent.length = 0;
+    telegramManager.configureForTest({
+      ownerChatId: '',
+      enabled: true,
+      hooks: {
+        onChatReply: async () => ({ text: 'ok', modelUsed: 'test', durationMs: 1 }),
+        onStopCommand: async () => 'oprit',
+        onStartCommand: async () => 'pornit',
+        onStatusCommand: async () => 'status-ok',
+        onTeamCommand: async () => 'echipa-ok',
+        onVerdictCommand: async () => 'verdict-ok',
+        onSummaryCommand: async () => 'rezumat-ok',
+        onApproveCycle: async () => ({ ok: true, message: 'aprobat' }),
+        onRejectCycle: async () => ({ ok: true, message: 'respins' }),
+      },
+    });
+    // Set internal pairing code directly via test hook or property if accessible, or test via link update
+    (telegramManager as any).ownerPairingCode = 'SECRETCODE99';
+    (telegramManager as any).ownerPairingExpiresAt = Date.now() + 60_000;
+
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        message_id: 33,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 777111222, type: 'private' },
+        from: { id: 777111222, first_name: 'Alexandru' },
+        text: '/start SECRETCODE99',
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    const tgLogs = memDb.get('telegram_logs') || '';
+    assert.ok(!tgLogs.includes('SECRETCODE99'), '/start pairing code must never enter telegram_logs');
+    assert.ok(tgLogs.includes('[cod omis]'));
+
+    // 4. Control commands (/stop, /porneste, /status, /echipa, /verdict, /rezumat, /rollback, /restaureaza) called via real handler
+    telegramManager.configureForTest({
+      ownerChatId: '777111222',
+      enabled: true,
+      hooks: {
+        onChatReply: async () => ({ text: 'ok', modelUsed: 'test', durationMs: 1 }),
+        onStopCommand: async () => 'Oprit prin test',
+        onStartCommand: async () => 'Pornit prin test',
+        onStatusCommand: async () => 'Status ok',
+        onTeamCommand: async () => 'Echipa ok',
+        onVerdictCommand: async () => 'Verdict ok',
+        onSummaryCommand: async () => 'Rezumat ok',
+        onApproveCycle: async () => ({ ok: true, message: 'aprobat' }),
+        onRejectCycle: async () => ({ ok: true, message: 'respins' }),
+        onRollbackCode: async () => ({ ok: true, message: 'Rollback ok' }),
+      },
+    });
+
+    for (const cmd of ['/stop', '/porneste', '/status', '/echipa', '/verdict', '/rezumat', '/rollback', '/restaureaza']) {
+      tgSent.length = 0;
+      await telegramManager.handleIncomingUpdateForTest({
+        message: {
+          message_id: 40,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 777111222, type: 'private' },
+          from: { id: 777111222, first_name: 'Alexandru' },
+          text: cmd,
+        },
+      });
+      assert.ok(tgSent.length > 0, `Command ${cmd} must send reply`);
+    }
+
+    // Non-owner trying control command is refused
+    tgSent.length = 0;
+    await telegramManager.handleIncomingUpdateForTest({
+      message: {
+        message_id: 41,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 999999, type: 'private' },
+        from: { id: 999999, first_name: 'Strain' },
+        text: '/status',
+      },
+    });
+    assert.ok(tgSent.some((m) => m.includes('doar pentru contul proprietarului')));
+  } finally {
+    telegramManager.sendTextMessage = prevSend;
+    __setSettingsAdapterForTest(null);
+    __clearMemorySettingsForTest();
+  }
+});

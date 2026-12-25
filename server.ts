@@ -8602,7 +8602,7 @@ Text de tradus:
         },
         isBauEnabled: () => getBauStatusSnapshot().enabled,
         onBauInstruction: async ({ instruction, senderName, source }) => {
-          if (source === 'long_prompt' && !getBauStatusSnapshot().enabled) {
+          if (!getBauStatusSnapshot().enabled) {
             return {
               ok: false,
               needsApproval: false,

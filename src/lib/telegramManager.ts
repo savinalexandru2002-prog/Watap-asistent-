@@ -820,6 +820,25 @@ class TelegramManager {
     const cmdArg = (parts[1] || '').trim().toUpperCase();
     const isCommand = Boolean(text && text.startsWith('/') && !text.startsWith('//') && !text.startsWith('/*'));
 
+    // Point 2: Telegram control / all slash commands only execute in private chat. In group chats, refuse politely with 0 data leaks.
+    if (isCommand && !isPrivate) {
+      const groupRefusal = 'Comenzile și panoul de control Alexia sunt disponibile doar în chat privat. Te rog să îmi scrii în privat pentru comenzi.';
+      await this.sendTextMessage(chatId, groupRefusal);
+      this.addLog({
+        timestamp: new Date().toISOString(),
+        chatId: maskChatId(chatId) || 'group',
+        senderName,
+        username,
+        isOwner: this.isSenderOwner(chatId, fromId),
+        direction: 'in',
+        action: 'command_denied',
+        incomingText: redactSecretForLog(text),
+        replyText: groupRefusal,
+        reason: 'Comandă Telegram blocată în grup (disponibilă doar în privat).',
+      });
+      return;
+    }
+
     // Pair owner in private chat ONLY via valid, unexpired one-time pairing code generated from dashboard
     let ownerInfo = this.getOwnerChatId();
     let justLinkedOwner = false;
@@ -1131,11 +1150,13 @@ class TelegramManager {
 
     if (isCommand) {
       if (normalizedCmd === '/start') {
+        const fullCommandsListDesc = TELEGRAM_COMMANDS_LIST.map((c) => `• ${c.command} — ${c.description}`).join('\n');
         const reply = isOwner
-          ? `${justLinkedOwner ? '✅ Cont asociat ca proprietar Alexandru!\n\n' : ''}Bună, Alexandru! Sunt Alexia pe Telegram.\nComenzi disponibile:\n• /secret <mesaj> — codează (sau /secret dec <cod> decodează) în alfabet militar\n• /bau <instrucțiune> — trimite direct instrucțiune către Bau\n• /aproba / /respinge — aprobă sau respinge propunerea curentă\n• /scrie cale/fisier.ts — propune modificare de cod cu confirmare\n• /bau_start / /bau_pauza — pornește sau pune pe pauză autonomia Bau\n• /status — sănătate reală WhatsApp / DB / AI / zrok\n• /echipa — scara ierarhică azi\n• /verdict — ultimul verdict Remy\n• /rezumat — rezumat zilnic\n• /stop / /porneste — control răspunsuri automate\nPoți trimite și linkuri http(s):// ca să citesc ce conțin, sau un prompt lung / cod cu \`// file: cale/fisier.ts\`.`
+          ? `${justLinkedOwner ? '✅ Cont asociat ca proprietar Alexandru!\n\n' : ''}Bună, Alexandru! Sunt Alexia pe Telegram.\nComenzi disponibile:\n${fullCommandsListDesc}\n\nPoți trimite și linkuri http(s):// ca să citesc ce conțin, sau un prompt lung / cod cu \`// file: cale/fisier.ts\`.`
           : 'Acces rezervat proprietarului. Pentru asociere, generează un cod unic din panoul Telegram al aplicației și trimite /start COD.';
 
         await this.sendTextMessage(chatId, reply);
+        const logIncoming = cmdArg ? '/start [cod omis]' : '/start';
         this.addLog({
           timestamp: new Date().toISOString(),
           chatId: maskChatId(chatId) || 'anon',
@@ -1144,7 +1165,7 @@ class TelegramManager {
           isOwner,
           direction: 'in',
           action: isOwner ? 'command' : 'command_denied',
-          incomingText: text,
+          incomingText: logIncoming,
           replyText: reply,
         });
         return;
@@ -1222,14 +1243,25 @@ class TelegramManager {
             reply = 'Handler-ul pentru instrucțiuni directe Bau nu este configurat în server.';
           } else {
             logIncomingText = `[Comandă /bau — ${instruction.length} caractere]`;
-            await this.sendTextMessage(chatId, 'Am luat, lucrez.');
-            const res = await this.hooks.onBauInstruction({
-              instruction,
-              senderName,
-              chatId,
-              source: 'command',
-            });
-            reply = res.message;
+            let res: any;
+            if (this.hooks.isBauEnabled && !this.hooks.isBauEnabled()) {
+              res = await this.hooks.onBauInstruction({
+                instruction,
+                senderName,
+                chatId,
+                source: 'command',
+              });
+              reply = res.message;
+            } else {
+              await this.sendTextMessage(chatId, 'Am luat, lucrez.');
+              res = await this.hooks.onBauInstruction({
+                instruction,
+                senderName,
+                chatId,
+                source: 'command',
+              });
+              reply = res.message;
+            }
             logAction = 'approval';
             if (res.needsApproval && res.cycleId) {
               this.lastPendingApproval = { kind: 'cycle', id: res.cycleId };
@@ -1510,8 +1542,9 @@ class TelegramManager {
       }
 
       // Unknown slash command
+      const cmdsSample = TELEGRAM_COMMANDS_LIST.map((c) => c.command).slice(0, 10).join(', ');
       const unknownMsg = isOwner
-        ? 'Comandă necunoscută. Folosește: /ceas, /poza, /video, /fundal, /raport, /fiica, /secret, /bau, /aproba, /respinge, /bau_start, /bau_pauza, /status, /echipa, /verdict, /rezumat, /memento, /scrie, /rollback, /stop sau /porneste.'
+        ? `Comandă necunoscută. Folosește: ${cmdsSample} sau /start pentru lista completă.`
         : 'Îmi poți scrie direct fără comenzi cu /.';
       await this.sendTextMessage(chatId, unknownMsg);
       this.addLog({
