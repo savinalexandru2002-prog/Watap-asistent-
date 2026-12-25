@@ -192,7 +192,7 @@ export function appendContactConversationTurn(
 ): ContactMemoryRecord | null {
   const key = String(contactKey || '').trim();
   const rawClean = String(text || '').trim();
-  const cleanText = role === 'user' ? redactSecretsBeforeAi(rawClean) : rawClean;
+  const cleanText = redactSecretsBeforeAi(rawClean);
   if (!key || !cleanText) return null;
 
   const existing: ContactMemoryRecord = map.get(key) || {
@@ -255,7 +255,7 @@ export function appendTelegramOwnerTurn(
   maxTurns: number = MAX_RECENT_TURNS
 ): TelegramOwnerMemoryRecord {
   const rawClean = String(text || '').trim();
-  const cleanText = role === 'user' ? redactSecretsBeforeAi(rawClean) : rawClean;
+  const cleanText = redactSecretsBeforeAi(rawClean);
   const next: TelegramOwnerMemoryRecord = {
     chatId: chatId || current.chatId || 'owner',
     summary: current.summary || '',
@@ -291,12 +291,12 @@ export function formatContactMemoryContext(mem: ContactMemoryRecord | undefined,
     parts.push(`Fapte reținute (nu inventa altele): ${factsLine}`);
   }
   if (mem.summary) {
-    parts.push(`Rezumat anterior: ${mem.summary}`);
+    parts.push(`Rezumat anterior: ${redactSecretsBeforeAi(mem.summary)}`);
   }
   const turns = Array.isArray(mem.recentMessages) ? mem.recentMessages.slice(-6) : [];
   if (turns.length > 0) {
     const formatted = turns
-      .map((t) => `${t.role === 'user' ? label : 'Alexia'}: ${t.text}`)
+      .map((t) => `${t.role === 'user' ? label : 'Alexia'}: ${redactSecretsBeforeAi(t.text)}`)
       .join(' | ');
     parts.push(`Ultimele schimburi: ${formatted}`);
   } else if (mem.keyTopics?.length > 0) {
@@ -308,12 +308,12 @@ export function formatContactMemoryContext(mem: ContactMemoryRecord | undefined,
 
 export function formatTelegramMemoryContext(mem: TelegramOwnerMemoryRecord): string {
   const parts: string[] = [];
-  if (mem.summary) parts.push(`Rezumat anterior: ${mem.summary}`);
+  if (mem.summary) parts.push(`Rezumat anterior: ${redactSecretsBeforeAi(mem.summary)}`);
   const turns = Array.isArray(mem.recentMessages) ? mem.recentMessages.slice(-6) : [];
   if (turns.length > 0) {
     parts.push(
       `Ultimele schimburi Telegram: ${turns
-        .map((t) => `${t.role === 'user' ? 'Alexandru' : 'Alexia'}: ${t.text}`)
+        .map((t) => `${t.role === 'user' ? 'Alexandru' : 'Alexia'}: ${redactSecretsBeforeAi(t.text)}`)
         .join(' | ')}`
     );
   }

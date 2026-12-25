@@ -5,6 +5,7 @@ import path from 'path';
 import sharp from 'sharp';
 import type { GoogleGenAI } from '@google/genai';
 import { createCustomFallbackImageJpeg } from './webImageEngine.ts';
+import { isKeyAvailable, recordKeyUsage, recordKeyCooldown, estimateTokensFromStrings } from './keyQuotaManager.ts';
 
 export interface GeneratedAudioResult {
   buffer: Buffer;
@@ -82,12 +83,13 @@ async function generateRawSpeechFile(
   const ttsErrors: string[] = [];
 
   // 1. Real configured AI TTS (OpenAI tts-1 when OPENAI_API_KEY is configured)
-  if (process.env.OPENAI_API_KEY) {
+  const openAiKey = (process.env.OPENAI_API_KEY || '').trim();
+  if (openAiKey && isKeyAvailable('openai', 'tts-1', openAiKey)) {
     try {
       const res = await fetch('https://api.openai.com/v1/audio/speech', {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+          Authorization: `Bearer ${openAiKey}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -98,6 +100,7 @@ async function generateRawSpeechFile(
         }),
         signal: AbortSignal.timeout(20_000),
       });
+      recordKeyUsage('openai', 'tts-1', openAiKey, estimateTokensFromStrings(cleanText, ''));
       if (res.ok) {
         const buf = Buffer.from(await res.arrayBuffer());
         if (buf.length > 256) {
@@ -106,9 +109,13 @@ async function generateRawSpeechFile(
         }
         ttsErrors.push('OpenAI TTS răspuns gol');
       } else {
+        if (res.status === 429) {
+          recordKeyCooldown('openai', 'tts-1', openAiKey, 'HTTP 429', 60);
+        }
         ttsErrors.push(`OpenAI TTS HTTP ${res.status}`);
       }
     } catch (err: any) {
+      recordKeyUsage('openai', 'tts-1', openAiKey, estimateTokensFromStrings(cleanText, ''));
       ttsErrors.push(`OpenAI TTS ${err?.message || 'timeout'}`);
     }
   }
@@ -381,18 +388,17 @@ export async function generateWhatsAppVideoClip(options: {
       visualEngine = 'Card Vizual Local';
     }
 
-    const failures: string[] = [];
-    if (!speechResult) {
-      failures.push(`voce TTS eșuată (${speechError || 'eroare necunoscută'})`);
-    }
     if (framePaths.length === 0) {
-      failures.push(`imagini eșuate (${capturedImageError || 'niciun motor nu a returnat imagini valide'})`);
-    }
-    if (failures.length > 0 || !speechResult) {
+      const failures: string[] = [`imagini eșuate (${capturedImageError || 'niciun motor nu a returnat imagini valide'})`];
+      if (!speechResult) {
+        failures.push(`voce TTS eșuată (${speechError || 'eroare necunoscută'})`);
+      }
       throw new Error(`Video compus negenerat: ${failures.join('; ')}`);
     }
 
-    const audioDuration = Math.max(4, Math.min(45, await probeDurationSeconds(speechResult.filePath, 5)));
+    const audioDuration = speechResult
+      ? Math.max(4, Math.min(45, await probeDurationSeconds(speechResult.filePath, 5)))
+      : 5;
 
     // Build 320x320 JPEG thumbnail for WhatsApp preview
     const thumbBuf = await sharp(framePaths[0]).resize(320, 320, { fit: 'cover' }).jpeg({ quality: 75 }).toBuffer();
@@ -401,42 +407,31 @@ export async function generateWhatsAppVideoClip(options: {
     const outputMp4Path = path.join(tempDir, 'output.mp4');
 
     if (framePaths.length === 1) {
-      // Single image with smooth subtle scale/pan animation + audio
-      await execBinary(
-        'ffmpeg',
-        [
-          '-y',
-          '-loop',
-          '1',
-          '-i',
-          framePaths[0],
-          '-i',
-          speechResult.filePath,
-          '-t',
-          String(audioDuration),
-          '-vf',
-          'scale=800:800,crop=720:720:x=\'(iw-ow)/2+20*sin(t)\':y=\'(ih-oh)/2+20*cos(t)\',format=yuv420p',
-          '-r',
-          '24',
-          '-c:v',
-          'libx264',
-          '-preset',
-          'ultrafast',
-          '-tune',
-          'stillimage',
-          '-c:a',
-          'aac',
-          '-b:a',
-          '128k',
-          '-ar',
-          '44100',
-          '-movflags',
-          '+faststart',
-          '-shortest',
-          outputMp4Path,
-        ],
-        60000
+      const ffArgs: string[] = ['-y', '-loop', '1', '-i', framePaths[0]];
+      if (speechResult) {
+        ffArgs.push('-i', speechResult.filePath);
+      }
+      ffArgs.push(
+        '-t',
+        String(audioDuration),
+        '-vf',
+        'scale=800:800,crop=720:720:x=\'(iw-ow)/2+20*sin(t)\':y=\'(ih-oh)/2+20*cos(t)\',format=yuv420p',
+        '-r',
+        '24',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'ultrafast',
+        '-tune',
+        'stillimage'
       );
+      if (speechResult) {
+        ffArgs.push('-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-shortest');
+      } else {
+        ffArgs.push('-an');
+      }
+      ffArgs.push('-movflags', '+faststart', outputMp4Path);
+      await execBinary('ffmpeg', ffArgs, 60000);
     } else {
       // Multi-frame slideshow synced across full audio duration
       const perFrame = Math.max(1.5, audioDuration / framePaths.length);
@@ -450,43 +445,34 @@ export async function generateWhatsAppVideoClip(options: {
       const concatPath = path.join(tempDir, 'frames.txt');
       fs.writeFileSync(concatPath, concatLines.join('\n'));
 
-      await execBinary(
-        'ffmpeg',
-        [
-          '-y',
-          '-f',
-          'concat',
-          '-safe',
-          '0',
-          '-i',
-          concatPath,
-          '-i',
-          speechResult.filePath,
-          '-t',
-          String(audioDuration),
-          '-vf',
-          'scale=720:720,fps=24,format=yuv420p',
-          '-c:v',
-          'libx264',
-          '-preset',
-          'ultrafast',
-          '-c:a',
-          'aac',
-          '-b:a',
-          '128k',
-          '-ar',
-          '44100',
-          '-movflags',
-          '+faststart',
-          '-shortest',
-          outputMp4Path,
-        ],
-        60000
+      const ffArgs: string[] = ['-y', '-f', 'concat', '-safe', '0', '-i', concatPath];
+      if (speechResult) {
+        ffArgs.push('-i', speechResult.filePath);
+      }
+      ffArgs.push(
+        '-t',
+        String(audioDuration),
+        '-vf',
+        'scale=720:720,fps=24,format=yuv420p',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'ultrafast'
       );
+      if (speechResult) {
+        ffArgs.push('-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-shortest');
+      } else {
+        ffArgs.push('-an');
+      }
+      ffArgs.push('-movflags', '+faststart', outputMp4Path);
+      await execBinary('ffmpeg', ffArgs, 60000);
     }
 
     const mp4Buffer = fs.readFileSync(outputMp4Path);
     const finalSeconds = await probeDurationSeconds(outputMp4Path, audioDuration);
+    const audioLabel = speechResult
+      ? speechResult.engine
+      : `fără audio TTS (${(speechError || 'indisponibil').slice(0, 60)})`;
 
     return {
       buffer: mp4Buffer,
@@ -495,7 +481,7 @@ export async function generateWhatsAppVideoClip(options: {
       seconds: finalSeconds,
       width: 720,
       height: 720,
-      engine: `video compus (FFmpeg H.264/AAC + ${speechResult.engine}${visualEngine ? ` + ${visualEngine}` : ''})`,
+      engine: `video compus (FFmpeg H.264/AAC + ${audioLabel}${visualEngine ? ` + ${visualEngine}` : ''})`,
       composed: true,
     };
   } finally {

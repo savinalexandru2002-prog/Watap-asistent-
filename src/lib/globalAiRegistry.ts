@@ -375,7 +375,7 @@ export function mergeAutoUpdatedAiRoster(params: {
       byId.set(prev.id, {
         ...prev,
         lifecycle: isStillRecent ? 'new' : 'classic',
-        lastVerifiedAt: prev.lastVerifiedAt || nowIso,
+        lastVerifiedAt: prev.lastVerifiedAt,
       });
     }
   }
@@ -394,7 +394,6 @@ export function mergeAutoUpdatedAiRoster(params: {
       byId.set(providerId, {
         ...existing,
         model: cand.id,
-        lastVerifiedAt: nowIso,
       });
     } else {
       const lifecycle: WorldProviderDescriptor['lifecycle'] = cand.forceClassic ? 'classic' : 'new';
@@ -414,7 +413,6 @@ export function mergeAutoUpdatedAiRoster(params: {
         executionMode: hasOpenRouter ? 'open-gateway' : 'universal-router',
         lifecycle,
         firstSeenAt: cand.createdAtEpoch ? new Date(cand.createdAtEpoch * 1000).toISOString() : nowIso,
-        lastVerifiedAt: nowIso,
         catalogModelId: cand.id,
         sourceUrl: `https://openrouter.ai/${cand.id}`,
       });

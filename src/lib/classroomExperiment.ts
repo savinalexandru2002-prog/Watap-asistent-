@@ -36,9 +36,11 @@ export interface ClassroomBoardPost {
 export interface OwnerInvitation {
   id: string;
   createdAt: string;
+  expiresAt?: string;
   message: string;
   ownerOnly: true;
   acknowledged: boolean;
+  acknowledgedAt?: string | null;
 }
 
 export interface ClassroomExperimentState {
@@ -50,6 +52,8 @@ export interface ClassroomExperimentState {
   roundTimeoutMs: number;
   lastRoundAt: string | null;
   lastStopReason: string | null;
+  lastPersistOk?: boolean;
+  fiicaRepliesCount?: number;
   board: ClassroomBoardPost[];
   agents: ExperimentAgent[];
   fiicaCorpusCount: number;
@@ -70,6 +74,8 @@ const DEFAULT_STATE = (): ClassroomExperimentState => ({
   roundTimeoutMs: 20_000,
   lastRoundAt: null,
   lastStopReason: 'Oprit (inițial)',
+  lastPersistOk: true,
+  fiicaRepliesCount: 0,
   board: [],
   agents: [
     { id: 'owner', name: 'Alexandru', role: 'Proprietar (Catedră)', kind: 'owner', x: 5, y: 1, homeX: 5, homeY: 1, journal: [] },
@@ -105,10 +111,15 @@ function formatBucharestHour(date = new Date()): string {
   }
 }
 
-async function persistState(): Promise<void> {
+async function persistState(): Promise<boolean> {
   try {
-    await setSetting(EXPERIMENT_DB_KEY, JSON.stringify(state));
-  } catch {}
+    const ok = await setSetting(EXPERIMENT_DB_KEY, JSON.stringify(state));
+    state.lastPersistOk = ok !== false;
+    return state.lastPersistOk;
+  } catch {
+    state.lastPersistOk = false;
+    return false;
+  }
 }
 
 function rebuildFiicaModelFromBoard(): void {
@@ -220,6 +231,8 @@ export function askFiicaClasei(prompt: string): {
 
   const verse = out.join(' ');
   const cap = verse.charAt(0).toUpperCase() + verse.slice(1);
+  state.fiicaRepliesCount = (state.fiicaRepliesCount || 0) + 1;
+  persistState().catch(() => {});
   return {
     reply: `${cap}. (${FIICA_HONEST_DISCLAIMER})`,
     aiCallsUsed: 0,
@@ -325,23 +338,42 @@ export async function pauseExperiment(reason?: string): Promise<ClassroomExperim
   return getExperimentStatus();
 }
 
-export async function createOwnerInvitation(message?: string): Promise<OwnerInvitation> {
+export async function createOwnerInvitation(message?: string, ttlHours: number = 24): Promise<OwnerInvitation> {
   const cleanMsg = cleanClassroomText(
     message || 'Alexandru, ești invitat la „Nunta clasei” — doar proprietarul are acces la această invitație.',
     220
   );
+  const nowMs = Date.now();
   const inv: OwnerInvitation = {
-    id: `inv-${Date.now().toString(36)}`,
-    createdAt: new Date().toISOString(),
+    id: `inv-${nowMs.toString(36)}`,
+    createdAt: new Date(nowMs).toISOString(),
+    expiresAt: new Date(nowMs + Math.max(1, ttlHours) * 60 * 60 * 1000).toISOString(),
     message: cleanMsg,
     ownerOnly: true,
     acknowledged: false,
+    acknowledgedAt: null,
   };
   state.ownerInvitations.unshift(inv);
   state.ownerInvitations = state.ownerInvitations.slice(0, 20);
   await persistState();
   recordFactJournal('Experiment', 'creatie:invita', 'Invitație exclusivă pentru proprietar creată.');
   return inv;
+}
+
+export async function confirmOwnerInvitation(invitationId?: string): Promise<OwnerInvitation | null> {
+  const nowMs = Date.now();
+  const target = invitationId
+    ? state.ownerInvitations.find((inv) => inv.id === invitationId)
+    : state.ownerInvitations.find((inv) => !inv.acknowledged && (!inv.expiresAt || Date.parse(inv.expiresAt) > nowMs));
+  if (!target) return null;
+  if (target.expiresAt && Date.parse(target.expiresAt) <= nowMs) {
+    return null;
+  }
+  target.acknowledged = true;
+  target.acknowledgedAt = new Date(nowMs).toISOString();
+  await persistState();
+  recordFactJournal('Proprietar', 'creatie:invita:confirma', `Invitație ${target.id} confirmată.`);
+  return { ...target };
 }
 
 export async function moveOwnerOnMap(dx: number, dy: number): Promise<ExperimentAgent> {
@@ -406,6 +438,7 @@ export interface ExperimentRoundDeps {
   budgetLimitOverride?: number;
   maxMessagesOverride?: number;
   timeoutMsOverride?: number;
+  reserveGlobalBudget?: () => boolean;
 }
 
 export interface ExperimentRoundResult {
@@ -468,15 +501,16 @@ export async function runExperimentRound(deps: ExperimentRoundDeps): Promise<Exp
       return { ok: false, stoppedReason, messagesAdded: 0, budgetUsedInRound: 0, board: state.board.slice(0, 20), state: getExperimentStatus() };
     }
 
-    // Build rotating speaker list that includes Bau and Remy alongside configured AI agents
-    // within the exact same small budget and maxMessagesPerRound cap.
-    const defaultProviderId = aiAgents[0].providerId!;
+    // Rotate bench AIs across rounds so every configured AI gets turns fairly alongside Bau and Remy
+    const rotOffset = aiAgents.length > 0 ? state.roundCount % aiAgents.length : 0;
+    const rotatedAiAgents = [...aiAgents.slice(rotOffset), ...aiAgents.slice(0, rotOffset)];
+    const defaultProviderId = rotatedAiAgents[0].providerId!;
     const roundParticipants: ExperimentAgent[] = [];
-    if (aiAgents.length > 0) roundParticipants.push(aiAgents[0]);
+    if (rotatedAiAgents.length > 0) roundParticipants.push(rotatedAiAgents[0]);
     if (bauAgent) roundParticipants.push(bauAgent);
     if (remyAgent) roundParticipants.push(remyAgent);
-    for (let k = 1; k < aiAgents.length; k++) {
-      roundParticipants.push(aiAgents[k]);
+    for (let k = 1; k < rotatedAiAgents.length; k++) {
+      roundParticipants.push(rotatedAiAgents[k]);
     }
     const maxToRun = Math.min(maxMessages, roundParticipants.length);
 
@@ -491,6 +525,10 @@ export async function runExperimentRound(deps: ExperimentRoundDeps): Promise<Exp
       }
       if (state.roundBudgetUsed >= roundBudgetLimit) {
         stoppedReason = `Bugetul separat al rundei epuizat (${state.roundBudgetUsed}/${roundBudgetLimit}).`;
+        break;
+      }
+      if (deps.reserveGlobalBudget && !deps.reserveGlobalBudget()) {
+        stoppedReason = 'Plafonul zilnic Bau/autonomie a fost atins.';
         break;
       }
 

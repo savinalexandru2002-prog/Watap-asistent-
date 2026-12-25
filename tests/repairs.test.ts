@@ -192,6 +192,9 @@ import {
   flushSmartAlertsToDb,
   evaluateSmartAlert,
   evaluateSmartRecovery,
+  rollbackSmartAlertOnDeliveryFailure,
+  restoreSmartAlertOnRecoveryFailure,
+  getActiveSmartAlerts,
   resetSmartAlertsForTest,
 } from '../src/lib/smartAlerts.ts';
 import {
@@ -201,6 +204,7 @@ import {
   getElectricianReportByNumberOrId,
   addMaterialToReport,
   removeMaterialFromReport,
+  attachPhotoToReport,
   deleteElectricianReport,
   formatReportForWhatsApp,
   parseQuickReportInput,
@@ -215,6 +219,7 @@ import {
   markDigestSentForDate,
   buildMorningDigestText,
   getMorningDigestConfig,
+  wasLastDigestPersistOk,
 } from '../src/lib/morningDigest.ts';
 import {
   generateOwnerPhoto,
@@ -229,6 +234,9 @@ import {
   resetJournalsForTest,
   getAnswerHistory,
 } from '../src/lib/actionFactJournal.ts';
+import { wasLastVoicePersistOk } from '../src/lib/voiceMatcher.ts';
+import { confirmOwnerInvitation } from '../src/lib/classroomExperiment.ts';
+import { mergeAutoUpdatedAiRoster } from '../src/lib/globalAiRegistry.ts';
 
 test('WhatsApp explicit mention checks (@Alexandru vs plain Alexandru vs @alexandra)', () => {
   assert.equal(
@@ -6586,4 +6594,363 @@ test('Point 6: Real wiring proof for /bau and prompt on Pause noting in Clasa AI
 
   clearClassroomDiscussionsForTest();
   resetBauStateForTest();
+});
+
+test('Point 12A: Strict @alexandru mention, secretRedactor URL/env/JSON coverage, and assistant + DB-loaded memory redaction', () => {
+  // 1. Strict @alexandru (must reject @alex and @alexandra)
+  assert.equal(hasExplicitAlexandruMention({ text: 'Salut @alex ce faci?' }), false);
+  assert.equal(hasExplicitAlexandruMention({ text: '@alexandru verifica te rog' }), true);
+  assert.equal(hasExplicitAlexandruMention({ text: 'Vezi @Alexandru!' }), true);
+
+  // 2. secretRedactor patterns (#access_token, ?sig=, env var, JSON password, colon phrase)
+  const rawSamples = [
+    'https://example.invalid/cb#access_token=faketoken12345&state=ok',
+    'https://example.invalid/file?sig=fakesig999&v=1',
+    'GEMINI_API_KEY=AIzaSyTESTFAKEKEY00000000000000000',
+    'MY_BOT_TOKEN=fake_bot_token_value_123',
+    '{"password": "test_secret_password_99"}',
+    'parola mea: test_colon_pass_88',
+  ];
+  for (const s of rawSamples) {
+    const out = redactSecretsBeforeAi(s);
+    assert.ok(out.includes('[ASCUNS]'), `Expected [ASCUNS] for sample: ${s}`);
+    assert.ok(!out.includes('faketoken12345'));
+    assert.ok(!out.includes('fakesig999'));
+    assert.ok(!out.includes('AIzaSyTESTFAKEKEY'));
+    assert.ok(!out.includes('fake_bot_token_value_123'));
+    assert.ok(!out.includes('test_secret_password_99'));
+    assert.ok(!out.includes('test_colon_pass_88'));
+  }
+
+  // 3. memoryManager redacts BOTH user and assistant turns and DB-loaded context
+  const cMap = new Map<string, ContactMemoryRecord>();
+  appendContactConversationTurn(cMap, '40700000001', 'TestUser', 'user', 'Parola mea e secret_user_pass1');
+  appendContactConversationTurn(cMap, '40700000001', 'TestUser', 'assistant', 'Am reținut AIzaSyTESTFAKEKEY00000000000000000 și {"password":"secret_reply_pass2"}');
+  const rec = cMap.get('40700000001')!;
+  rec.summary = 'Rezumat cu MY_SECRET=raw_db_secret_val';
+  const formattedC = formatContactMemoryContext(rec, 'TestUser');
+  assert.ok(!formattedC.includes('secret_user_pass1'));
+  assert.ok(!formattedC.includes('secret_reply_pass2'));
+  assert.ok(!formattedC.includes('raw_db_secret_val'));
+  assert.ok(!formattedC.includes('AIzaSyTESTFAKEKEY'));
+
+  const tgMem: TelegramOwnerMemoryRecord = {
+    chatId: '777000111',
+    summary: 'TG summary TELEGRAM_BOT_TOKEN=123456789:FakeBotTokenPartForTestOnly12345',
+    recentMessages: [],
+    interactionCount: 0,
+    lastInteractionAt: new Date().toISOString(),
+  };
+  const updatedTgMem = appendTelegramOwnerTurn(tgMem, '777000111', 'assistant', 'Assistant leaked Basic dGVzdDpwYXNz');
+  const formattedTg = formatTelegramMemoryContext(updatedTgMem);
+  assert.ok(!formattedTg.includes('FakeBotTokenPartForTestOnly'));
+  assert.ok(!formattedTg.includes('dGVzdDpwYXNz'));
+});
+
+test('Point 12B: Smart alerts delivery rollback/recovery restore and Bucharest midnight key quota rollover', async () => {
+  resetSmartAlertsForTest();
+  const ev1 = evaluateSmartAlert({
+    scope: 'whatsapp',
+    causeKey: '503:timeout',
+    code: '503',
+    whatBroke: 'Test timeout',
+    whatOwnerCanDo: 'Nimic',
+  });
+  assert.equal(ev1.shouldNotify, true);
+
+  // If Telegram delivery fails, rolling back allows the next check to re-notify instead of silencing
+  rollbackSmartAlertOnDeliveryFailure('whatsapp');
+  assert.equal(getActiveSmartAlerts().length, 0);
+  const ev2 = evaluateSmartAlert({
+    scope: 'whatsapp',
+    causeKey: '503:timeout',
+    code: '503',
+    whatBroke: 'Test timeout',
+    whatOwnerCanDo: 'Nimic',
+  });
+  assert.equal(ev2.shouldNotify, true);
+
+  // Recovery failure restores the prior alert state so recovery will be retried later
+  const rec = evaluateSmartRecovery({ scope: 'whatsapp', summary: 'Online din nou' });
+  assert.equal(rec.shouldNotify, true);
+  assert.equal(getActiveSmartAlerts().length, 0);
+  restoreSmartAlertOnRecoveryFailure(rec.previousState);
+  assert.equal(getActiveSmartAlerts().length, 1);
+
+  // Key quota rollover across Europe/Bucharest calendar day change (even if <24h elapsed)
+  const memDb = new Map<string, string>();
+  __setSettingsAdapterForTest({
+    readFromDb: async (k) => memDb.get(k) ?? null,
+    writeToDb: async (k, v) => { memDb.set(k, v); },
+  });
+  try {
+    resetKeyQuotasForTest();
+    // Simulate a saved counter from yesterday Bucharest time (only 3 hours ago, e.g. yesterday 23:30 RO)
+    const threeHoursAgo = Date.now() - 3 * 3600_000;
+    const yesterdayRo = getBucharestDateKey(new Date(Date.now() - 25 * 3600_000));
+    memDb.set('ai_key_quota_counters_v1', JSON.stringify({
+      version: 1,
+      savedAt: new Date(threeHoursAgo).toISOString(),
+      entries: [[
+        'gemini::gemini-3.5-flash-lite::cheie-****#abc123',
+        {
+          provider: 'gemini',
+          model: 'gemini-3.5-flash-lite',
+          keyId: 'cheie-****#abc123',
+          reqMin: 2,
+          reqDay: 14,
+          tokMin: 100,
+          tokDay: 1200,
+          lastMinReset: threeHoursAgo,
+          lastDayReset: threeHoursAgo,
+          lastDayKey: yesterdayRo,
+          cooldownUntil: 0,
+        },
+      ]],
+    }));
+    await initKeyQuotaManager();
+    const diags = getKeyDiagnosticsList();
+    const found = diags.find((d) => d.provider === 'gemini');
+    assert.ok(found, 'Entry must survive 3h rollover check');
+    assert.equal(found!.requestsDay, 0, 'Daily counter must reset when Bucharest calendar date changed');
+  } finally {
+    resetKeyQuotasForTest();
+    resetSmartAlertsForTest();
+    __setSettingsAdapterForTest(null);
+    __clearMemorySettingsForTest();
+  }
+});
+
+test('Point 12C: Bau Pause/Budget caps on inject-instruction, Classroom rotation/fiica count/invite expiry, Report photo errors, Digest/Voice DB flags', async () => {
+  let dbThrows = false;
+  const memDb = new Map<string, string>();
+  __setSettingsAdapterForTest({
+    readFromDb: async (k) => memDb.get(k) ?? null,
+    writeToDb: async (k, v) => {
+      if (dbThrows) throw new Error('DB offline sim');
+      memDb.set(k, v);
+    },
+  });
+
+  try {
+    // 1. handleInjectInstructionEndpoint rejects HTTP 409 when Bau is paused & enforces half budget
+    let lastStatus = 0;
+    let lastBody: any = null;
+    let swarmCallsMade = 0;
+    let trackedBudget = 0;
+    const mockRes = () => ({
+      status(code: number) { lastStatus = code; return this; },
+      json(body: any) { lastBody = body; return this; },
+    });
+
+    await handleInjectInstructionEndpoint(
+      { body: { instruction: 'Verifică dashboardul' } },
+      mockRes(),
+      {
+        runSwarm: async () => { swarmCallsMade += 1; return { text: 'ok', modelUsed: 'test', enginesUsed: ['Gemini'], attemptedCalls: 1 }; },
+        runCodeChecks: async () => ({ hasFailed: false, hasUnverified: false, results: [] }),
+        getHonestHealth: async () => ({ score: 100 }),
+        persistSetting: async () => ({ dbOk: true }),
+        logAction: () => {},
+        getBudget: () => trackedBudget,
+        setBudget: (v) => { trackedBudget = v; },
+        getBudgetDate: () => getBucharestDateKey(),
+        setBudgetDate: () => {},
+        getBudgetLimit: () => getBauDailyBudgetCap(4), // 2
+        isBauEnabled: () => false,
+        getLevel: () => 1,
+        getTodayKey: () => getBucharestDateKey(),
+        getActiveEnginesCount: () => 1,
+        getKnownConfiguredAiNames: () => ['Gemini'],
+        onCycleCreated: () => {},
+      }
+    );
+    assert.equal(lastStatus, 409);
+    assert.equal(swarmCallsMade, 0);
+
+    // Now test pre-reservation when Bau is enabled with cap = 1 (activeEnginesCount = 2 -> estimatedSwarmCalls clamped to cap=1)
+    let budgetSeenInsideSwarm = -1;
+    lastStatus = 200;
+    setIsInjectionRunning(false);
+    setLastInjectionTimestamp(0);
+    await handleInjectInstructionEndpoint(
+      { body: { instruction: 'Test rezervare buget Bau' } },
+      mockRes(),
+      {
+        runSwarm: async () => {
+          budgetSeenInsideSwarm = trackedBudget;
+          return { text: 'ok', modelUsed: 'test', enginesUsed: ['Gemini'], attemptedCalls: 1 };
+        },
+        runCodeChecks: async () => ({ hasFailed: false, hasUnverified: false, results: [] }),
+        getHonestHealth: async () => ({ score: 100 }),
+        persistSetting: async () => ({ dbOk: true }),
+        logAction: () => {},
+        getBudget: () => trackedBudget,
+        setBudget: (v) => { trackedBudget = v; },
+        getBudgetDate: () => getBucharestDateKey(),
+        setBudgetDate: () => {},
+        getBudgetLimit: () => getBauDailyBudgetCap(2), // half = 1
+        isBauEnabled: () => true,
+        getLevel: () => 1,
+        getTodayKey: () => getBucharestDateKey(),
+        getActiveEnginesCount: () => 2,
+        getKnownConfiguredAiNames: () => ['Gemini'],
+        onCycleCreated: () => {},
+      }
+    );
+    assert.equal(budgetSeenInsideSwarm, 1, 'Swarm calls must be pre-reserved before runSwarm runs');
+    assert.equal(trackedBudget, 1);
+
+    // 2. Classroom experiment: bench AI rotation, fiicaRepliesCount, confirmOwnerInvitation, reserveGlobalBudget, lastPersistOk
+    resetClassroomExperimentForTest();
+    const ais = [
+      { id: 'gemini', name: 'Gemini' },
+      { id: 'groq', name: 'Groq' },
+    ];
+    await startExperiment(ais);
+    const seenFirstProviders: string[] = [];
+    await runExperimentRound({
+      configuredAis: ais,
+      maxMessagesOverride: 1,
+      callAgentAi: async ({ providerId }) => {
+        seenFirstProviders.push(providerId);
+        return { ok: true, text: 'Poezie scurtă de test pe tablă', providerId, modelUsed: 'm1', statusCode: 200 };
+      },
+    });
+    await runExperimentRound({
+      configuredAis: ais,
+      maxMessagesOverride: 1,
+      callAgentAi: async ({ providerId }) => {
+        seenFirstProviders.push(providerId);
+        return { ok: true, text: 'A doua poezie scurtă pe tablă', providerId, modelUsed: 'm2', statusCode: 200 };
+      },
+    });
+    assert.equal(seenFirstProviders[0], 'gemini');
+    assert.equal(seenFirstProviders[1], 'groq', 'Round 2 must rotate leading bench AI');
+
+    const fiicaBefore = getExperimentStatus().fiicaRepliesCount || 0;
+    askFiicaClasei('stele');
+    assert.equal(getExperimentStatus().fiicaRepliesCount, fiicaBefore + 1);
+
+    const inv = await createOwnerInvitation('Invitație test');
+    const conf = await confirmOwnerInvitation(inv.id);
+    assert.ok(conf && conf.acknowledged && conf.acknowledgedAt);
+
+    let stopOnGlobalCap = await runExperimentRound({
+      configuredAis: ais,
+      reserveGlobalBudget: () => false,
+      callAgentAi: async ({ providerId }) => ({ ok: true, text: 'Nu trebuie chemat', providerId, statusCode: 200 }),
+    });
+    assert.ok(stopOnGlobalCap.stoppedReason?.includes('Plafonul zilnic'));
+
+    dbThrows = true;
+    await pauseExperiment('Test DB fail');
+    assert.equal(getExperimentStatus().lastPersistOk, false);
+
+    // 3. Report attachPhotoToReport explicit errors & DB persistence flags for Digest + Voice
+    dbThrows = false;
+    resetElectricianReportsForTest();
+    const rep = await createElectricianReport({ beneficiary: 'Test Client', location: 'Șantier 1' });
+    await assert.rejects(
+      () => attachPhotoToReport(rep.number, { mimeType: 'image/jpeg', dataUrl: 'http://bad-url' }),
+      /Format poză invalid/
+    );
+    await assert.rejects(
+      () => attachPhotoToReport(rep.number, { mimeType: 'image/jpeg', dataUrl: 'data:image/jpeg;base64,' + 'A'.repeat(2_500_005) }),
+      /prea mare/
+    );
+
+    dbThrows = true;
+    resetMorningDigestForTest();
+    const cfgDisabled = await setMorningDigestEnabled(false);
+    assert.equal(cfgDisabled.stoppedByOwner, true);
+    assert.equal(wasLastDigestPersistOk(), false);
+
+    await setUltronVoiceMode(true);
+    assert.equal(wasLastVoicePersistOk(), false);
+    await setOwnerVoiceFingerprint(Buffer.from('audio-test-sample-data'));
+    assert.equal(wasLastVoicePersistOk(), false);
+
+    dbThrows = false;
+    await setUltronVoiceMode(false);
+    assert.equal(wasLastVoicePersistOk(), true);
+  } finally {
+    resetClassroomExperimentForTest();
+    resetElectricianReportsForTest();
+    resetMorningDigestForTest();
+    setIsInjectionRunning(false);
+    __setSettingsAdapterForTest(null);
+    __clearMemorySettingsForTest();
+  }
+});
+
+test('Point 12D: Silent MP4 fallback without TTS, single audit per generateOwnerVideo, Zrok 401/CF basicAuth checks, and no fake lastVerifiedAt', async () => {
+  // 1. Silent -an MP4 video clip succeeds when valid AI frames are returned and all TTS backends fail
+  const pngFrame = await sharp({
+    create: { width: 256, height: 256, channels: 3, background: { r: 30, g: 80, b: 140 } },
+  }).png().toBuffer();
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    throw new Error('offline TTS simulated');
+  }) as any;
+  try {
+    const silentClip = await generateWhatsAppVideoClip({
+      promptText: 'Apus marin de test',
+      replyText: 'Apus marin de test',
+      aiClient: null,
+      fetchImages: async () => [],
+      fetchImageBuffer: async () => Buffer.alloc(0),
+      generateAiFrameBuffers: async () => [{ buffer: pngFrame, mimetype: 'image/png', engine: 'test-frame' }],
+      allowFallbackVisuals: false,
+    });
+    assert.ok(silentClip && silentClip.buffer.length > 1000, 'Silent MP4 clip must still be built cleanly when frames succeed');
+    assert.ok(silentClip!.engine.includes('fără audio TTS'), `Expected honest missing-TTS label, got: ${silentClip!.engine}`);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 2. generateOwnerVideo writes exactly ONE answer audit entry per call
+  resetJournalsForTest();
+  resetKeyQuotasForTest();
+  resetSmartAlertsForTest();
+  const vidRes = await generateOwnerVideo(
+    'Un test video scurt',
+    null,
+    {
+      imageGenerator: async () => ({
+        ok: true,
+        buffer: pngFrame,
+        mimetype: 'image/png',
+        providerId: 'pollinations',
+        modelUsed: 'flux',
+        durationMs: 12,
+        attempts: 1,
+        attemptsLog: [{ providerId: 'pollinations', status: 200 }],
+        alreadyAudited: false,
+      }),
+    }
+  );
+  assert.equal(vidRes.ok, true);
+  assert.equal(getAnswerHistory().filter((a) => a.profile === 'poze').length, 1, 'Expected exactly 1 audit entry per video generation');
+
+  // 3. Zrok 401 word-boundary detection & Global catalog unverified lastVerifiedAt
+  assert.equal(isZrokUnauthorizedError('HTTP 401 unauthorized token'), true);
+  assert.equal(isZrokUnauthorizedError('request #4012 timed out'), false, 'Port/ID 4012 must not trigger 401 pause');
+
+  clearZrokLogsForTest();
+  const rosterOut = mergeAutoUpdatedAiRoster({
+    previousRoster: [],
+    classicDiscoveredModels: [
+      { id: 'test/classic-model', name: 'Classic Test', org: 'TestOrg', createdAtEpoch: 1700000000, era: 'classic' },
+    ],
+    newestDiscoveredModels: [
+      { id: 'test/newest-model', name: 'Newest Test', org: 'TestOrg', createdAtEpoch: 1750000000, era: 'new' },
+    ],
+  });
+  const unverifiedNet = rosterOut.mergedRoster.filter((d) => d.id.startsWith('net:'));
+  assert.equal(unverifiedNet.length, 2);
+  for (const item of unverifiedNet) {
+    assert.equal(item.lastVerifiedAt, undefined, 'Unverified catalog entries must never stamp fake lastVerifiedAt');
+  }
 });

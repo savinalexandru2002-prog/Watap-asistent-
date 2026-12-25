@@ -290,7 +290,6 @@ export async function generateOwnerVideo(
 
   // 1. Real video provider path (only if explicitly configured or injected)
   let realVideoFailNote = '';
-  let realVideoAudited = false;
   if (deps.realVideoGenerator || isRealVideoProviderConfigured()) {
     try {
       const realRes = deps.realVideoGenerator
@@ -318,14 +317,6 @@ export async function generateOwnerVideo(
       }
       if (realRes && !realRes.ok) {
         const failCode = realRes.statusCode || 503;
-        realVideoAudited = true;
-        recordAnswerAudit({
-          provider: realRes.providerId || 'video-gen',
-          model: realRes.modelUsed || 'video-model',
-          durationMs: Date.now() - t0,
-          statusCode: failCode,
-          profile: 'poze',
-        });
         realVideoFailNote = ` (furnizor video real indisponibil: HTTP ${failCode})`;
       }
     } catch (err: any) {
@@ -371,7 +362,7 @@ export async function generateOwnerVideo(
       whatOwnerCanDo: 'Configurează un furnizor video real sau verifică cota foto din profilul „poze”.',
       now: nowFn(),
     });
-    if (!frameAlreadyAudited && !realVideoAudited) {
+    if (!frameAlreadyAudited) {
       recordAnswerAudit({ provider: lastProvider, model: 'video-compus', durationMs, statusCode: lastStatus, profile: 'poze' });
     }
     recordFactJournal('Media', 'video:eroare', `${codeStr} la ${hour}: ${frameError}`);
@@ -405,8 +396,8 @@ export async function generateOwnerVideo(
     const durationMs = Date.now() - t0;
     if (clip && clip.buffer) {
       evaluateSmartRecovery({ scope: 'media_video', summary: `Generarea de video compus a revenit (${lastProvider}).`, now: nowFn() });
-      // Write exactly ONE audit entry per video generation
-      if (!frameAlreadyAudited && !realVideoAudited) {
+      // Write exactly ONE audit entry per video generation when routeImageGeneration hasn't already written one
+      if (!frameAlreadyAudited) {
         recordAnswerAudit({
           provider: lastProvider,
           model: 'video compus (MP4)',
@@ -426,7 +417,7 @@ export async function generateOwnerVideo(
         modelUsed: 'video compus (MP4)',
         durationMs,
         statusCode: 200,
-        caption: `🎞️ Video compus (nu este video AI real${realVideoFailNote}) · cadru: ${framesCollected[0].engine} · ${durationMs}ms\nDescriere: ${effectiveDesc.slice(0, 180)}`,
+        caption: `🎞️ ${clip.engine} (nu este video AI real${realVideoFailNote}) · cadru: ${framesCollected[0].engine} · ${durationMs}ms\nDescriere: ${effectiveDesc.slice(0, 180)}`,
       };
     }
     throw new Error('ffmpeg/encoder nu a produs buffer video');
@@ -442,7 +433,7 @@ export async function generateOwnerVideo(
       whatOwnerCanDo: 'Verifică disponibilitatea ffmpeg pe server sau trimite din nou comanda.',
       now: nowFn(),
     });
-    if (!frameAlreadyAudited && !realVideoAudited) {
+    if (!frameAlreadyAudited) {
       recordAnswerAudit({ provider: lastProvider, model: 'video-compus', durationMs, statusCode: 500, profile: 'poze' });
     }
     return {

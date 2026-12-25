@@ -371,6 +371,25 @@ export default function App() {
       cancelled = true;
     };
   }, [user]);
+  const [roTimeLabel, setRoTimeLabel] = useState<string>(() => {
+    try {
+      return new Intl.DateTimeFormat('ro-RO', { timeZone: 'Europe/Bucharest', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date());
+    } catch {
+      return '';
+    }
+  });
+  useEffect(() => {
+    const updateClock = () => {
+      try {
+        setRoTimeLabel(
+          new Intl.DateTimeFormat('ro-RO', { timeZone: 'Europe/Bucharest', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date())
+        );
+      } catch {}
+    };
+    updateClock();
+    const t = setInterval(updateClock, 30_000);
+    return () => clearInterval(t);
+  }, []);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loginLoading, setLoginLoading] = useState(false);
 
@@ -2441,6 +2460,8 @@ export default function App() {
 
           {/* Zone 2: Quiet Unboxed Telemetry */}
           <div className="hidden md:flex items-center gap-3 font-mono text-[11px] text-slate-400 tabular-nums shrink-0">
+            {roTimeLabel && <span title="Ora oficială a României (Europe/Bucharest)">🇷🇴 {roTimeLabel}</span>}
+            {roTimeLabel && <span className="text-white/15">·</span>}
             <span>{activeAiLabel}</span>
             <span className="text-white/15">·</span>
             <span>VIP {vipContacts.length}</span>
@@ -2456,16 +2477,24 @@ export default function App() {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => {
+              onClick={async () => {
+                const prevTheme = bgTheme;
                 const nextMode = bgTheme.mode === 'gta6' ? 'normal' : 'gta6';
                 setBgTheme((prev) => ({ ...prev, mode: nextMode }));
-                void authedFetch('/api/background-theme', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ mode: nextMode }),
-                }).catch(() => {});
+                try {
+                  const res = await authedFetch('/api/background-theme', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ mode: nextMode }),
+                  });
+                  if (!res.ok) {
+                    setBgTheme(prevTheme);
+                  }
+                } catch {
+                  setBgTheme(prevTheme);
+                }
               }}
-              className={`h-8 px-2.5 rounded-lg border text-xs font-semibold cursor-pointer whitespace-nowrap hidden sm:inline-flex items-center gap-1 print:hidden ${
+              className={`h-8 px-2.5 rounded-lg border text-xs font-semibold cursor-pointer whitespace-nowrap inline-flex items-center gap-1 print:hidden ${
                 bgTheme.mode !== 'normal'
                   ? 'bg-fuchsia-500/25 text-fuchsia-200 border-fuchsia-400/50'
                   : 'bg-[#0B0E14] text-slate-300 border-white/[0.1] hover:text-white'

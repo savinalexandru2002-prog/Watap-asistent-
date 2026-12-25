@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import sharp from 'sharp';
 import type { GoogleGenAI } from '@google/genai';
 import { runWorldAiSwarm } from './worldAiOrchestrator.ts';
+import { isKeyAvailable, recordKeyUsage, recordKeyCooldown, estimateTokensFromStrings } from './keyQuotaManager.ts';
 
 export type WebImageSourceId =
   | 'pinterest'
@@ -2035,16 +2036,20 @@ export async function createCustomFallbackImageJpeg(options: {
   else if (/dragon|foc|lava|vulcan|phoenix/.test(lower)) motif = 'flame';
 
   if (options.aiClient && variant === 0) {
+    const activeGeminiKey = (process.env.GEMINI_API_KEY || '').trim() || 'primary';
     for (const modelName of ['gemini-3.5-flash-lite', 'gemini-3.8-flash']) {
+      if (!isKeyAvailable('gemini', modelName, activeGeminiKey)) continue;
+      const motifPrompt = `For artwork theme "${theme}", reply ONLY one JSON object like {"motif":"mountains|cybercity|cosmos|ocean|supercar|flame","accent":"#10B981"}.`;
       try {
         const resp = await Promise.race([
           options.aiClient.models.generateContent({
             model: modelName,
-            contents: `For artwork theme "${theme}", reply ONLY one JSON object like {"motif":"mountains|cybercity|cosmos|ocean|supercar|flame","accent":"#10B981"}.`,
+            contents: motifPrompt,
           }),
           new Promise<null>((r) => setTimeout(() => r(null), 2200)),
         ]);
         const rawTxt = resp?.text || '';
+        recordKeyUsage('gemini', modelName, activeGeminiKey, estimateTokensFromStrings(motifPrompt, rawTxt));
         const jsonMatch = rawTxt.match(/\{[\s\S]*?\}/);
         if (jsonMatch) {
           const parsed = JSON.parse(jsonMatch[0]);
@@ -2055,7 +2060,11 @@ export async function createCustomFallbackImageJpeg(options: {
           break;
         }
       } catch (err: any) {
+        recordKeyUsage('gemini', modelName, activeGeminiKey, estimateTokensFromStrings(motifPrompt, ''));
         const msg = String(err?.message || err);
+        if (/429|quota|rate|resource_exhausted/i.test(msg)) {
+          recordKeyCooldown('gemini', modelName, activeGeminiKey, 'HTTP 429', 60);
+        }
         if (msg.includes('404') || msg.includes('NOT_FOUND')) {
           continue;
         }

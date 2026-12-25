@@ -208,7 +208,10 @@ export function validateInjectionRequest(params: {
 
   // 4. Budget reservation check for swarm (reserves estimated swarm calls)
   const activeCount = params.activeEnginesCount || 2;
-  const estimatedSwarmCalls = Math.max(2, Math.min(params.budgetLimit, activeCount));
+  const estimatedSwarmCalls =
+    params.budgetLimit <= 0
+      ? 1
+      : Math.min(params.budgetLimit, Math.max(1, activeCount));
 
   if (updatedBudgetUsed + estimatedSwarmCalls > params.budgetLimit) {
     return {
@@ -378,6 +381,7 @@ export interface AutonomousInjectionHandlerDeps {
   getKnownConfiguredAiNames: () => string[];
   onCycleCreated: (cycle: any) => void;
   workspaceDir?: string;
+  isBauEnabled?: () => boolean;
 }
 
 /**
@@ -390,6 +394,14 @@ export async function handleInjectInstructionEndpoint(
   res: any,
   deps: AutonomousInjectionHandlerDeps
 ): Promise<void> {
+  if (deps.isBauEnabled && !deps.isBauEnabled()) {
+    res.status(409).json({
+      success: false,
+      error: 'Bau este pe PAUZĂ. Pornește Bau (/bau_start sau butonul Start Bau) înainte de a porni analiza autonomă.',
+    });
+    return;
+  }
+
   const todayKey = deps.getTodayKey();
   const validation = validateInjectionRequest({
     instruction: req.body?.instruction,
@@ -414,7 +426,8 @@ export async function handleInjectInstructionEndpoint(
   const budgetLimit = Math.max(0, deps.getBudgetLimit());
   const budgetBeforeRun = Math.max(0, Math.min(budgetLimit, validation.updatedBudgetUsed));
   const remainingBudget = Math.max(0, budgetLimit - budgetBeforeRun);
-  deps.setBudget(budgetBeforeRun);
+  const preReservedCalls = Math.min(remainingBudget, Math.max(1, validation.estimatedSwarmCalls));
+  deps.setBudget(Math.min(budgetLimit, budgetBeforeRun + preReservedCalls));
   deps.setBudgetDate(validation.updatedBudgetDate);
   // NOTE: lastAutonomousRunDate is intentionally NOT touched here so 08:00 morning backup and cycle are NOT skipped!
 

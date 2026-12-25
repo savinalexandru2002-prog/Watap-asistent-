@@ -93,7 +93,7 @@ export function extractMentionedJids(innerMsg: any): string[] {
   return Array.from(set);
 }
 
-const EXPLICIT_AT_ALEX_REGEX = /(?:^|[^\p{L}\p{N}_])@alex(?:andru)?(?=$|[^\p{L}\p{N}_])/iu;
+const EXPLICIT_AT_ALEX_REGEX = /(?:^|[^\p{L}\p{N}_])@alexandru(?=$|[^\p{L}\p{N}_])/iu;
 
 export function hasExplicitAlexandruMention(params: {
   text: string;

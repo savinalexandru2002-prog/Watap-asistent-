@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { getSetting, setSetting } from '../db/settings.ts';
+import { getBucharestDateKey } from './whatsappTrigger.ts';
 
 const KEY_QUOTA_DB_KEY = 'ai_key_quota_counters_v1';
 
@@ -34,6 +35,7 @@ interface QuotaEntry {
   limitTokMin: number | null;
   lastMinReset: number;
   lastDayReset: number;
+  lastDayKey: string;
   cooldownUntil: number;
   lastError: string | null;
   resetAtIso: string | null;
@@ -87,6 +89,7 @@ function createEmptyEntry(provider: string, model: string, keyId: string, now: n
     limitTokMin: null,
     lastMinReset: now,
     lastDayReset: now,
+    lastDayKey: getBucharestDateKey(new Date(now)),
     cooldownUntil: 0,
     lastError: null,
     resetAtIso: null,
@@ -100,10 +103,13 @@ function rollWindowsIfNeeded(entry: QuotaEntry, now: number): void {
     entry.tokMin = 0;
     entry.lastMinReset = now;
   }
-  if (now - entry.lastDayReset >= 86_400_000) {
+  const todayRo = getBucharestDateKey(new Date(now));
+  const entryDayKey = entry.lastDayKey || getBucharestDateKey(new Date(entry.lastDayReset || now));
+  if (entryDayKey !== todayRo || now - entry.lastDayReset >= 86_400_000) {
     entry.reqDay = 0;
     entry.tokDay = 0;
     entry.lastDayReset = now;
+    entry.lastDayKey = todayRo;
   }
 }
 
@@ -166,13 +172,20 @@ export async function initKeyQuotaManager(): Promise<number> {
         limitTokMin: typeof rawEntry.limitTokMin === 'number' ? rawEntry.limitTokMin : null,
         lastMinReset: Number(rawEntry.lastMinReset || now),
         lastDayReset: Number(rawEntry.lastDayReset || now),
+        lastDayKey: typeof rawEntry.lastDayKey === 'string' && rawEntry.lastDayKey
+          ? rawEntry.lastDayKey
+          : getBucharestDateKey(new Date(Number(rawEntry.lastDayReset || now))),
         cooldownUntil: Number(rawEntry.cooldownUntil || 0),
         lastError: rawEntry.lastError ? String(rawEntry.lastError) : null,
         resetAtIso: rawEntry.resetAtIso ? String(rawEntry.resetAtIso) : null,
         resetAtLabel: rawEntry.resetAtLabel ? String(rawEntry.resetAtLabel) : null,
       };
       rollWindowsIfNeeded(entry, now);
-      keyQuotaMap.set(String(k), entry);
+      // Prune stale inactive entries older than 7 days to keep DB key compact
+      const isStale = entry.reqDay === 0 && entry.tokDay === 0 && entry.cooldownUntil <= now && (now - Number(rawEntry.lastMinReset || now)) > 7 * 86_400_000;
+      if (!isStale) {
+        keyQuotaMap.set(String(k), entry);
+      }
     }
     initialized = true;
     return keyQuotaMap.size;
@@ -360,6 +373,11 @@ export function setKeyQuotaLimits(
   if (limits.limitTokMin !== undefined) entry.limitTokMin = limits.limitTokMin;
   keyQuotaMap.set(k, entry);
   schedulePersist();
+}
+
+export function estimateTokensFromStrings(input: string = '', output: string = ''): number {
+  const chars = String(input || '').length + String(output || '').length;
+  return Math.max(1, Math.ceil(chars / 4));
 }
 
 export function recordKeyUsage(provider: string, model: string, apiKey: string, tokens: number = 0): void {

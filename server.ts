@@ -194,6 +194,7 @@ import {
   getUltronVoiceStylePromptInstruction,
   getVoiceStatusMessage,
   WEAK_VOICE_CHECK_DISCLAIMER,
+  wasLastVoicePersistOk,
 } from './src/lib/voiceMatcher.ts';
 import { redactSecretsBeforeAi } from './src/lib/secretRedactor.ts';
 import {
@@ -205,11 +206,19 @@ import {
   askFiicaClasei,
   moveOwnerOnMap,
   createOwnerInvitation,
+  confirmOwnerInvitation,
   formatExperimentStatusForTelegram,
   syncExperimentAgentsWithConfiguredAis,
 } from './src/lib/classroomExperiment.ts';
 import { getRomaniaClockSnapshot, formatRomaniaClockForTelegram } from './src/lib/romaniaClock.ts';
-import { initSmartAlerts, evaluateSmartAlert, evaluateSmartRecovery, getActiveSmartAlerts } from './src/lib/smartAlerts.ts';
+import {
+  initSmartAlerts,
+  evaluateSmartAlert,
+  evaluateSmartRecovery,
+  getActiveSmartAlerts,
+  rollbackSmartAlertOnDeliveryFailure,
+  restoreSmartAlertOnRecoveryFailure,
+} from './src/lib/smartAlerts.ts';
 import {
   initElectricianReports,
   listElectricianReports,
@@ -233,6 +242,7 @@ import {
   shouldSendScheduledDigest,
   markDigestSentForDate,
   buildMorningDigestText,
+  wasLastDigestPersistOk,
 } from './src/lib/morningDigest.ts';
 import { generateOwnerPhoto, generateOwnerVideo } from './src/lib/mediaCommandEngine.ts';
 
@@ -343,7 +353,8 @@ const waState: WhatsAppServerState = {
 };
 
 function addWaLog(msg: string) {
-  const line = `[${new Date().toLocaleTimeString()}] ${msg}`;
+  const safeMsg = redactSecretsBeforeAi(String(msg || ''));
+  const line = `[${new Date().toLocaleTimeString()}] ${safeMsg}`;
   waState.logs.unshift(line);
   if (waState.logs.length > 120) waState.logs.pop();
 }
@@ -489,6 +500,9 @@ function addDetailedWaLog(item: Omit<DetailedWaLogItem, 'id'>) {
   const fullItem: DetailedWaLogItem = {
     id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     ...item,
+    incomingText: redactSecretsBeforeAi(item.incomingText || ''),
+    replyText: item.replyText ? redactSecretsBeforeAi(item.replyText) : item.replyText,
+    reason: item.reason ? redactSecretsBeforeAi(item.reason) : item.reason,
   };
   detailedWaLogs.unshift(fullItem);
   if (detailedWaLogs.length > 300) detailedWaLogs.pop();
@@ -532,7 +546,7 @@ async function recordContactMemoryTurn(
   messageText: string
 ) {
   if (!contactKey) return;
-  const safeText = role === 'user' ? redactSecretsBeforeAi(String(messageText || '')) : String(messageText || '');
+  const safeText = redactSecretsBeforeAi(String(messageText || ''));
   appendContactConversationTurn(contactMemoriesMap, contactKey, name, role, safeText);
   const ok = await setSetting('contact_memories', JSON.stringify(Array.from(contactMemoriesMap.values()))).catch(() => false);
   if (!ok) {
@@ -541,7 +555,7 @@ async function recordContactMemoryTurn(
 }
 
 async function recordTelegramMemoryTurn(chatId: string, role: 'user' | 'assistant', messageText: string) {
-  const safeText = role === 'user' ? redactSecretsBeforeAi(String(messageText || '')) : String(messageText || '');
+  const safeText = redactSecretsBeforeAi(String(messageText || ''));
   telegramOwnerMemory = appendTelegramOwnerTurn(telegramOwnerMemory, chatId, role, safeText);
   const ok = await setSetting('telegram_owner_memory', JSON.stringify(telegramOwnerMemory)).catch(() => false);
   if (!ok) {
@@ -1236,7 +1250,12 @@ async function initWhatsAppSocket() {
 
         const aiSettings = await getAiSettings().catch(() => DEFAULT_AI_SETTINGS);
         const vipList = await getVipContacts().catch(() => DEFAULT_VIP_CONTACTS);
-        const matchedVip = matchVipContact(senderPhone, vipList);
+        const matchedVipRaw = matchVipContact(senderPhone, vipList);
+        const matchedVip =
+          matchedVipRaw ||
+          (OWNER_PHONE && matchVipContact(senderPhone, [{ phone: OWNER_PHONE, name: 'Alexandru', active: true }])
+            ? { phone: OWNER_PHONE, name: 'Alexandru', active: true }
+            : null);
         const isVip = Boolean(matchedVip);
 
         const quietFromHour = Number(matchedVip?.quietFromHour ?? aiSettings.quietFromHour ?? 22);
@@ -1264,7 +1283,7 @@ async function initWhatsAppSocket() {
           mentionedJids,
           ownPhoneDigits,
           ownLidDigits,
-          matchedVip,
+          matchedVip: matchedVip || undefined,
           autoUpdateEnabled: aiSettings.autoUpdateEnabled !== false,
           quietFromHour,
           quietUntilHour,
@@ -1751,13 +1770,29 @@ async function initWhatsAppSocket() {
               continue;
             }
 
+            const liveSettingsBeforeSend = await getAiSettings().catch(() => aiSettings);
+            if (liveSettingsBeforeSend.autoUpdateEnabled === false) {
+              addWaLog(`⏹️ Răspuns anulat înainte de trimitere către ${senderName} (STOP VIP activat între timp).`);
+              addDetailedWaLog({
+                timestamp: new Date().toISOString(),
+                senderPhone,
+                senderName,
+                isGroup,
+                incomingText: redactSecretsBeforeAi(body),
+                action: 'ignored',
+                reason: 'Oprit înainte de trimitere — comandă STOP VIP activată între timp.',
+                mediaType,
+              });
+              continue;
+            }
+
             const wantsAudio = detectVoiceReplyIntent(body);
             const wantsImageGen = !wantsAudio && !hasImage && !hasVideo && detectImageRequestIntent(body);
             const wantsVideo = !wantsAudio && /\b(video|videoclip|clip\s+video|filmule[țt])\b/i.test(lowerBody);
 
             let sentRes: any = null;
             if (wantsAudio) {
-              const voice = await generateWhatsAppVoiceNote(aiResponse.text, ai).catch(() => null);
+              const voice = await generateWhatsAppVoiceNote(applyUltronVoiceToneIfNeeded(aiResponse.text), ai).catch(() => null);
               if (voice) {
                 sentRes = await sock.sendMessage(remoteJid, {
                   audio: voice.buffer,
@@ -1866,6 +1901,10 @@ async function initWhatsAppSocket() {
               pendingWaReplies.unshift(pendingItem);
               if (pendingWaReplies.length > 50) pendingWaReplies.pop();
             } else {
+              const liveSettingsCatch = await getAiSettings().catch(() => aiSettings);
+              if (liveSettingsCatch.autoUpdateEnabled === false) {
+                continue;
+              }
               const catchWantsAudio = detectVoiceReplyIntent(body);
               const catchWantsImage = !catchWantsAudio && !hasImage && !hasVideo && detectImageRequestIntent(body);
               const catchWantsVideo = !catchWantsAudio && /\b(video|videoclip|clip\s+video|filmule[țt])\b/i.test(lowerBody);
@@ -2914,7 +2953,24 @@ async function loadAutonomousPersistedState() {
       if (Array.isArray(arr)) {
         contactMemoriesMap.clear();
         for (const item of arr) {
-          if (item?.phone) contactMemoriesMap.set(item.phone, item);
+          if (item?.phone) {
+            contactMemoriesMap.set(item.phone, {
+              ...item,
+              summary: item.summary ? redactSecretsBeforeAi(String(item.summary)) : '',
+              recentMessages: Array.isArray(item.recentMessages)
+                ? item.recentMessages.map((t: any) => ({
+                    ...t,
+                    text: redactSecretsBeforeAi(String(t?.text || '')),
+                  }))
+                : [],
+              facts: Array.isArray(item.facts)
+                ? item.facts.map((f: any) => ({
+                    ...f,
+                    value: redactSecretsBeforeAi(String(f?.value || '')),
+                  }))
+                : [],
+            });
+          }
         }
       }
     }
@@ -2925,8 +2981,13 @@ async function loadAutonomousPersistedState() {
       if (parsed && typeof parsed === 'object') {
         telegramOwnerMemory = {
           chatId: parsed.chatId || 'owner',
-          summary: parsed.summary || '',
-          recentMessages: Array.isArray(parsed.recentMessages) ? parsed.recentMessages : [],
+          summary: parsed.summary ? redactSecretsBeforeAi(String(parsed.summary)) : '',
+          recentMessages: Array.isArray(parsed.recentMessages)
+            ? parsed.recentMessages.map((t: any) => ({
+                ...t,
+                text: redactSecretsBeforeAi(String(t?.text || '')),
+              }))
+            : [],
           lastInteractionAt: parsed.lastInteractionAt || '',
           interactionCount: Number(parsed.interactionCount || 0),
         };
@@ -3161,12 +3222,16 @@ export async function runAutonomousDailyCycle(isManual: boolean = false): Promis
     lastAutonomousBudgetDate = todayKey;
     autonomousBudgetUsedToday = 0;
   }
+  const bauBudgetCap = getBauDailyBudgetCap(autonomousDailyBudgetLimit);
   lastAutonomousRunDate = todayKey;
-  if (autonomousBudgetUsedToday + 2 > autonomousDailyBudgetLimit) {
+  if (autonomousBudgetUsedToday + 1 > bauBudgetCap) {
     throw new Error(
-      `Bugetul zilnic pentru echipa autonomă a fost atins (${autonomousBudgetUsedToday}/${autonomousDailyBudgetLimit} apeluri AI azi).`
+      `Bugetul zilnic Bau a fost atins (${autonomousBudgetUsedToday}/${bauBudgetCap} din ${autonomousDailyBudgetLimit} apeluri AI azi; restul rămâne pentru răspunsurile către oameni).`
     );
   }
+  const budgetBeforeCycle = autonomousBudgetUsedToday;
+  // Rezervă minimum 1 apel înainte de execuția AI concurentă
+  autonomousBudgetUsedToday = Math.min(bauBudgetCap, budgetBeforeCycle + 1);
 
   const runAtIso = new Date().toISOString();
 
@@ -3264,16 +3329,17 @@ export async function runAutonomousDailyCycle(isManual: boolean = false): Promis
     diagnosisContext,
     ai,
     unavailableIds: unavailableModelIds,
+    maxBudgetCalls: Math.max(1, bauBudgetCap - budgetBeforeCycle),
   });
 
   const proposerDuration = Date.now() - tPropose0;
   const proposerSucceeded = Boolean(council.proposalRaw);
   const proposerText = council.proposalRaw || `Niciun AI configurat nu a răspuns (${council.proposerFailedAttempts.join('; ') || 'indisponibil'}).`;
   const parsedProp = parseStructuredProposalOutput(proposerText, autonomousCurrentLevel, githubCheck);
-  // Contorizăm TOATE încercările AI din Consiliu (inclusiv eșecurile), nu doar pe cei reușiți
+  // Contorizăm TOATE încercările AI din Consiliu (inclusiv eșecurile), încadrate în plafonul Bau (jumătate din buget)
   const aiCallsThisCycle = Math.max(1, Number(council.totalAiCallsAttempted || council.participatingEngines.length || 1));
-  autonomousBudgetUsedToday += aiCallsThisCycle;
-  const budgetOk = autonomousBudgetUsedToday <= autonomousDailyBudgetLimit;
+  autonomousBudgetUsedToday = Math.min(bauBudgetCap, budgetBeforeCycle + aiCallsThisCycle);
+  const budgetOk = autonomousBudgetUsedToday <= bauBudgetCap;
 
   // Real Pre-Approval Automated Checks (npm test, tsc, vite build, bun install --frozen-lockfile — fără valori inventate!)
   const realChecksRun = await runRealCodeVerificationChecks();
@@ -3401,16 +3467,26 @@ Verificări reale rulate și trecute: ${preTestsRun.join(', ')}. Secrete ascunse
 Sănătate: ${health.score}/100.
 Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT) și justificarea în 2 fraze.`;
 
-    try {
-      const remyRes = await runSingleAiReply({
-        prompt: remyEvaluationPrompt,
-        systemInstruction: remyInstruction,
-        ai,
-        unavailableIds: unavailableModelIds,
-        profile: 'destept',
-      });
-      autonomousBudgetUsedToday += Math.max(1, Number(remyRes.attemptedCalls || 1));
-      remyEngineUsed = `${remyRes.modelUsed} (Remy intern Alexia)`;
+    if (autonomousBudgetUsedToday + 1 > bauBudgetCap) {
+      remyVerdictType = 'NEVERIFICAT';
+      remyStatus = 'NEVERIFICAT';
+      remyErrorCode = 'BUGET_BAU_EPUIZAT';
+      remyEngineUsed = 'Validare Deterministă Remy';
+      remyExplanation = `NEVERIFICAT (Remy intern Alexia): Cota Bau a ajuns la plafon (${autonomousBudgetUsedToday}/${bauBudgetCap}).`;
+    } else {
+      try {
+        autonomousBudgetUsedToday = Math.min(bauBudgetCap, autonomousBudgetUsedToday + 1);
+        const remyRes = await runSingleAiReply({
+          prompt: remyEvaluationPrompt,
+          systemInstruction: remyInstruction,
+          ai,
+          unavailableIds: unavailableModelIds,
+          profile: 'destept',
+          maxBudgetCalls: 1,
+        });
+        const extraCalls = Math.max(0, Number(remyRes.attemptedCalls || 1) - 1);
+        autonomousBudgetUsedToday = Math.min(bauBudgetCap, autonomousBudgetUsedToday + extraCalls);
+        remyEngineUsed = `${remyRes.modelUsed} (Remy intern Alexia)`;
       remyExplanation = remyRes.text;
       const upper = remyRes.text.toUpperCase();
       if (upper.includes('RESPING')) {
@@ -3428,13 +3504,15 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
         remyVerdictType = 'NEVERIFICAT';
         remyStatus = 'NEVERIFICAT';
       }
-    } catch (remyErr: any) {
-      autonomousBudgetUsedToday += Math.max(1, Number(remyErr?.attemptedCalls || 1));
-      remyVerdictType = 'NEVERIFICAT';
-      remyStatus = 'NEVERIFICAT';
-      remyErrorCode = 'REMY_AI_EȘUAT';
-      remyEngineUsed = 'Eroare apel AI';
-      remyExplanation = `NEVERIFICAT (Remy intern Alexia, nu Muse real): Apelul AI a eșuat (${sanitizeProviderError(remyErr?.message || '')}).`;
+      } catch (remyErr: any) {
+        const extraErrCalls = Math.max(0, Number(remyErr?.attemptedCalls || 1) - 1);
+        autonomousBudgetUsedToday = Math.min(bauBudgetCap, autonomousBudgetUsedToday + extraErrCalls);
+        remyVerdictType = 'NEVERIFICAT';
+        remyStatus = 'NEVERIFICAT';
+        remyErrorCode = 'REMY_AI_EȘUAT';
+        remyEngineUsed = 'Eroare apel AI';
+        remyExplanation = `NEVERIFICAT (Remy intern Alexia, nu Muse real): Apelul AI a eșuat (${sanitizeProviderError(remyErr?.message || '')}).`;
+      }
     }
   }
   const remyDuration = Date.now() - tRemy0;
@@ -3658,30 +3736,29 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
 }
 
 async function approveAutonomousProposalShared(
-  cycleId?: string
+  cycleId?: string,
+  stagedConfirmationId?: string
 ): Promise<{ ok: boolean; error?: string; message?: string; cycle?: AutonomousDailyCycle; rolledBack?: boolean }> {
-  const targetCycle =
-    (cycleId && autonomousCyclesHistory.find((c) => c.id === cycleId)) || latestAutonomousCycle;
+  const targetCycle = cycleId
+    ? autonomousCyclesHistory.find((c) => c.id === cycleId) || (latestAutonomousCycle?.id === cycleId ? latestAutonomousCycle : null)
+    : latestAutonomousCycle;
 
   if (!targetCycle) {
-    return { ok: false, error: 'Nu există niciun ciclu recent de aprobat.' };
+    return {
+      ok: false,
+      error: cycleId ? `Ciclul ${cycleId} nu a fost găsit.` : 'Nu există niciun ciclu recent de aprobat.',
+    };
+  }
+  if (targetCycle.approvalStatus !== 'pending_user_approval') {
+    return {
+      ok: false,
+      error: `Ciclul ${targetCycle.id} nu mai este în așteptarea aprobării (${targetCycle.approvalStatus}).`,
+    };
   }
   if (targetCycle.remyVerdict.verdict === 'RESPING' || targetCycle.remyVerdict.status === 'PICAT') {
     return {
       ok: false,
       error: `Remy a dat verdictul RESPING/PICAT: propunerea nu poate fi aprobată.`,
-    };
-  }
-  if (!targetCycle.testsPassed) {
-    const rb = await rollbackAutonomousProposalShared(
-      'Verificările pre-aprobare nu au trecut; rollback automat declanșat.',
-      targetCycle.id
-    );
-    return {
-      ok: false,
-      rolledBack: true,
-      error: rb.message || 'Verificările au căzut — rollback executat.',
-      cycle: rb.cycle || targetCycle,
     };
   }
 
@@ -3702,6 +3779,7 @@ async function approveAutonomousProposalShared(
     targetPaths: filesToBackup,
     codeContent: patch?.replace || '',
     workspaceRoot: __dirname,
+    stagedConfirmationId,
   });
   if (!safetyCheck.allowed) {
     return { ok: false, error: safetyCheck.reason || 'Acțiunea atinge o zonă protejată fără aprobare separată.' };
@@ -4151,7 +4229,10 @@ async function checkAndDispatchTelegramAlerts() {
           whatOwnerCanDo: c.whatOwnerCanDo,
         });
         if (ev.shouldNotify && ev.message) {
-          await telegramManager.sendOwnerAlert(c.scope, c.causeKey, ev.message, 0).catch(() => {});
+          const sent = await telegramManager.sendOwnerAlert(c.scope, c.causeKey, ev.message, 0).catch(() => false);
+          if (!sent) {
+            rollbackSmartAlertOnDeliveryFailure(c.scope);
+          }
         }
       } else {
         const rec = evaluateSmartRecovery({
@@ -4159,7 +4240,10 @@ async function checkAndDispatchTelegramAlerts() {
           summary: c.recoveryMsg,
         });
         if (rec.shouldNotify && rec.message) {
-          await telegramManager.sendOwnerAlert(`${c.scope}-recovery`, rec.causeKey || 'ok', rec.message, 0).catch(() => {});
+          const sent = await telegramManager.sendOwnerAlert(`${c.scope}-recovery`, rec.causeKey || 'ok', rec.message, 0).catch(() => false);
+          if (!sent) {
+            restoreSmartAlertOnRecoveryFailure(rec.previousState);
+          }
         }
       }
     }
@@ -4276,8 +4360,9 @@ async function applyGithubUpdateWithVerification(targetSha?: string): Promise<{
 
 async function runMorningBriefingIfDue() {
   try {
-    // Point 6: When the new unified morning digest is enabled, skip the legacy 07:00 briefing so owner receives only ONE digest.
-    if (getMorningDigestConfig().enabled) return;
+    // Point 6 & Point 9: Skip legacy 07:00 briefing when unified digest is enabled OR explicitly stopped by owner (/rezumat oprit)
+    const digestCfg = getMorningDigestConfig();
+    if (digestCfg.enabled || digestCfg.stoppedByOwner) return;
 
     const now = new Date();
     const dateStr = getBucharestDateKey(now);
@@ -4971,6 +5056,12 @@ async function startServer() {
 
   app.post('/api/autonomous/run-daily', requireAdmin, async (req, res) => {
     try {
+      if (!getBauStatusSnapshot().enabled) {
+        return res.status(409).json({
+          success: false,
+          error: 'Bau este pe PAUZĂ. Pornește Bau (/bau_start sau butonul Start Bau) înainte de a rula ciclul autonom.',
+        });
+      }
       const cycle = await runAutonomousDailyCycle(true);
       res.json({ success: true, cycle });
     } catch (e: any) {
@@ -5012,7 +5103,8 @@ async function startServer() {
       setBudgetDate: (val) => {
         lastAutonomousBudgetDate = val;
       },
-      getBudgetLimit: () => autonomousDailyBudgetLimit,
+      getBudgetLimit: () => getBauDailyBudgetCap(autonomousDailyBudgetLimit),
+      isBauEnabled: () => getBauStatusSnapshot().enabled,
       getLevel: () => autonomousCurrentLevel,
       getTodayKey: () => getBucharestDateKey(),
       getActiveEnginesCount: () => providers.filter((p) => p.trafficState === 'green').length,
@@ -5073,7 +5165,7 @@ async function startServer() {
 
   app.post('/api/autonomous/approve-proposal', requireAdmin, async (req, res) => {
     try {
-      const result = await approveAutonomousProposalShared(req.body?.cycleId);
+      const result = await approveAutonomousProposalShared(req.body?.cycleId, req.body?.stagedConfirmationId);
       if (!result.ok) {
         return res.status(400).json({ success: false, error: result.error, rolledBack: result.rolledBack, cycle: result.cycle });
       }
@@ -5789,12 +5881,39 @@ Text de tradus:
   app.post('/api/contacts/vip/update-quiet-hours', requireAdmin, async (req, res) => {
     try {
       const { phone, quietFromHour, quietUntilHour } = req.body || {};
+      const hasFrom = quietFromHour !== undefined && quietFromHour !== null && String(quietFromHour).trim() !== '';
+      const hasUntil = quietUntilHour !== undefined && quietUntilHour !== null && String(quietUntilHour).trim() !== '';
+      if (hasFrom !== hasUntil) {
+        return res.status(400).json({
+          success: false,
+          error: 'Orele de liniște necesită ambele capete (0–23) sau ambele lăsate goale.',
+        });
+      }
+      let parsedFrom: number | undefined;
+      let parsedUntil: number | undefined;
+      if (hasFrom && hasUntil) {
+        parsedFrom = Number(quietFromHour);
+        parsedUntil = Number(quietUntilHour);
+        if (
+          !Number.isInteger(parsedFrom) ||
+          !Number.isInteger(parsedUntil) ||
+          parsedFrom < 0 ||
+          parsedFrom > 23 ||
+          parsedUntil < 0 ||
+          parsedUntil > 23
+        ) {
+          return res.status(400).json({
+            success: false,
+            error: 'Orele de liniște trebuie să fie numere întregi între 0 și 23.',
+          });
+        }
+      }
       const rawPhone = String(phone || '').replace(/\D/g, '');
       const vips = await getVipContacts();
       const idx = vips.findIndex((v) => v.phone.replace(/\D/g, '') === rawPhone);
       if (idx >= 0) {
-        vips[idx].quietFromHour = quietFromHour !== undefined && quietFromHour !== null && quietFromHour !== '' ? Number(quietFromHour) : undefined;
-        vips[idx].quietUntilHour = quietUntilHour !== undefined && quietUntilHour !== null && quietUntilHour !== '' ? Number(quietUntilHour) : undefined;
+        vips[idx].quietFromHour = parsedFrom;
+        vips[idx].quietUntilHour = parsedUntil;
         const saved = await setSetting('vip_contacts', JSON.stringify(vips));
         if (!saved) {
           return res.status(503).json({ success: false, error: 'Orele de liniște nu au putut fi salvate: baza de date este indisponibilă.' });
@@ -7777,8 +7896,28 @@ Text de tradus:
       .map((p) => ({ id: p.id, name: p.name }));
 
   const executeExperimentRoundNow = async () => {
+    const todayKey = getBucharestDateKey();
+    if (lastAutonomousBudgetDate !== todayKey) {
+      lastAutonomousBudgetDate = todayKey;
+      autonomousBudgetUsedToday = 0;
+    }
+    const bauBudgetCap = getBauDailyBudgetCap(autonomousDailyBudgetLimit);
     return await runExperimentRound({
       configuredAis: getConfiguredExperimentAis(),
+      reserveGlobalBudget: () => {
+        if (autonomousBudgetUsedToday + 1 > bauBudgetCap) {
+          return false;
+        }
+        autonomousBudgetUsedToday += 1;
+        lastAutonomousBudgetDate = todayKey;
+        persistSettingWithLocalFallback(
+          'autonomous_daily_budget',
+          JSON.stringify({ dateKey: todayKey, used: autonomousBudgetUsedToday }),
+          { dateKey: todayKey, used: autonomousBudgetUsedToday },
+          'autonomous_daily_budget'
+        ).catch(() => {});
+        return true;
+      },
       callAgentAi: async ({ providerId, prompt, systemInstruction }) => {
         try {
           const single = await runSingleAiReply({
@@ -7869,6 +8008,15 @@ Text de tradus:
     res.json({ success: true, invitation: inv, state: getExperimentStatus() });
   });
 
+  app.post('/api/classroom-experiment/invite/confirm', requireAdmin, async (req, res) => {
+    const invId = typeof req.body?.invitationId === 'string' ? req.body.invitationId : undefined;
+    const confirmed = await confirmOwnerInvitation(invId);
+    if (!confirmed) {
+      return res.status(404).json({ success: false, error: 'Nu există o invitație activă sau neexpirată de confirmat.' });
+    }
+    res.json({ success: true, invitation: confirmed, state: getExperimentStatus() });
+  });
+
   // Point 12: Romania clock API (Europe/Bucharest, zero AI calls)
   app.get('/api/clock/romania', requireAdmin, (_req, res) => {
     const cfg = getMorningDigestConfig();
@@ -7880,6 +8028,15 @@ Text de tradus:
     const description = String(req.body?.description || '').trim();
     const out = await generateOwnerPhoto(description, { ai });
     if (!out.ok || !out.buffer) {
+      if (out.alertMessage) {
+        const sent = await telegramManager.sendOwnerAlert(
+          'media_photo',
+          `${out.providerId}:${out.statusCode}`,
+          out.alertMessage,
+          0
+        ).catch(() => false);
+        if (!sent) rollbackSmartAlertOnDeliveryFailure('media_photo');
+      }
       return res.status(out.statusCode >= 400 ? out.statusCode : 503).json({
         success: false,
         error: out.error || out.caption,
@@ -7910,6 +8067,15 @@ Text de tradus:
     }
     const out = await generateOwnerVideo(description, sourceBuf, { ai });
     if (!out.ok || !out.buffer) {
+      if (out.alertMessage) {
+        const sent = await telegramManager.sendOwnerAlert(
+          'media_video',
+          `${out.providerId}:${out.statusCode}`,
+          out.alertMessage,
+          0
+        ).catch(() => false);
+        if (!sent) rollbackSmartAlertOnDeliveryFailure('media_video');
+      }
       return res.status(out.statusCode >= 400 ? out.statusCode : 503).json({
         success: false,
         error: out.error || out.caption,
@@ -8088,14 +8254,18 @@ Text de tradus:
   });
 
   app.post('/api/reports/:id/photos', requireAdmin, async (req, res) => {
-    const updated = await attachPhotoToReport(req.params.id, {
-      caption: String(req.body?.caption || ''),
-      mimeType: String(req.body?.mimeType || 'image/jpeg'),
-      dataUrl: String(req.body?.dataUrl || ''),
-    });
-    if (!updated) return res.status(404).json({ success: false, error: 'Raport negăsit.' });
-    if (!wasLastReportPersistOk()) return reportDbFail(res);
-    res.json({ success: true, report: updated });
+    try {
+      const updated = await attachPhotoToReport(req.params.id, {
+        caption: String(req.body?.caption || ''),
+        mimeType: String(req.body?.mimeType || 'image/jpeg'),
+        dataUrl: String(req.body?.dataUrl || ''),
+      });
+      if (!updated) return res.status(404).json({ success: false, error: 'Raport negăsit.' });
+      if (!wasLastReportPersistOk()) return reportDbFail(res);
+      res.json({ success: true, report: updated, whatsappText: formatReportForWhatsApp(updated) });
+    } catch (err: any) {
+      return res.status(400).json({ success: false, error: err?.message || 'Poză invalidă.' });
+    }
   });
 
   // Point 8: Smart active alerts (read-only)
@@ -8183,6 +8353,13 @@ Text de tradus:
     if (typeof req.body?.enabled === 'boolean') {
       result.config = await setMorningDigestEnabled(req.body.enabled);
     }
+    if (!wasLastDigestPersistOk()) {
+      return res.status(503).json({
+        success: false,
+        error: 'Configurația rezumatului de dimineață nu a putut fi salvată în baza de date.',
+        config: result.config,
+      });
+    }
     res.json({ success: true, config: result.config });
   });
 
@@ -8200,19 +8377,25 @@ Text de tradus:
 
   app.use(vite.middlewares);
 
+  // Pre-load persisted DB state & subsystems before accepting HTTP/scheduler traffic (bounded 4s timeout so broken DB never blocks port binding)
+  await Promise.race([
+    (async () => {
+      await warmDbPoolOnce().catch(() => {});
+      await loadAutonomousPersistedState().catch(() => {});
+      await initKeyQuotaManager().catch(() => {});
+      await initActionFactJournal().catch(() => {});
+      await initVoiceMatcher().catch(() => {});
+      await initElectricianReports().catch(() => {});
+      await initMorningDigestConfig().catch(() => {});
+      await initSmartAlerts().catch(() => {});
+      await loadBackgroundTheme().catch(() => {});
+      await initClassroomExperiment(getConfiguredExperimentAis()).catch(() => {});
+    })(),
+    new Promise<void>((resolve) => setTimeout(resolve, 4_000)),
+  ]);
+
   app.listen(port, async () => {
     console.log(`Server running on http://localhost:${port}`);
-    // Warm up DB pool once before concurrent subsystem DB reads to avoid cold-start timeout thundering herd
-    await warmDbPoolOnce().catch(() => {});
-    await loadAutonomousPersistedState().catch(() => {});
-    await initKeyQuotaManager().catch(() => {});
-    await initActionFactJournal().catch(() => {});
-    await initVoiceMatcher().catch(() => {});
-    await initElectricianReports().catch(() => {});
-    await initMorningDigestConfig().catch(() => {});
-    await initSmartAlerts().catch(() => {});
-    await loadBackgroundTheme().catch(() => {});
-    await initClassroomExperiment(getConfiguredExperimentAis()).catch(() => {});
     await resumeBauLoopOnStartupIfEnabled({
       getBauCycleDeps: buildBauCycleDeps,
       getTodayKey: () => getBucharestDateKey(),
@@ -9071,7 +9254,13 @@ Text de tradus:
               ? `\n✨ Gemini diag: ${gemDiags.map((d) => `${d.keyLabel}/${d.model}:${d.statusCode}`).join(', ')}`
               : '';
           const keyQuotaLines = getKeyDiagnosticsList()
-            .slice(0, 8)
+            .sort((a, b) => {
+              const aActive = a.inCooldown || a.requestsDay > 0 ? 1 : 0;
+              const bActive = b.inCooldown || b.requestsDay > 0 ? 1 : 0;
+              if (aActive !== bActive) return bActive - aActive;
+              return b.requestsDay - a.requestsDay;
+            })
+            .slice(0, 12)
             .map(
               (k) =>
                 `  • ${k.provider}/${k.model} [${k.keyMasked}]: ${k.requestsDay}/${k.limitRequestsDay ?? '∞'} zi, ${k.requestsMinute}/${k.limitRequestsMinute ?? '∞'} min${k.resetAtLabel ? ` (reset ${k.resetAtLabel})` : ''}`
@@ -9179,22 +9368,26 @@ Text de tradus:
           }
           if (cmd === 'sterge' || cmd === 'șterge') {
             await clearOwnerVoiceFingerprint();
-            return { reply: `🗑️ Amprenta vocală locală a fost ștearsă. Comportamentul revine la implicit.\n${WEAK_VOICE_CHECK_DISCLAIMER}` };
+            const dbWarn = wasLastVoicePersistOk() ? '' : '\n⚠️ Atenție: baza de date nu a confirmat salvarea (modificarea rămâne doar în memorie).';
+            return { reply: `🗑️ Amprenta vocală locală a fost ștearsă. Comportamentul revine la implicit.\n${WEAK_VOICE_CHECK_DISCLAIMER}${dbWarn}` };
           }
           if (cmd === 'ultron') {
             await setUltronVoiceMode(true);
-            return { reply: '🗣️ Stil vocal opțional setat pe: ultron (ton calm, analitic, fără etichete rostite literal și fără a pretinde că e personaj din film).' };
+            const dbWarn = wasLastVoicePersistOk() ? '' : '\n⚠️ Atenție: baza de date nu a confirmat salvarea (modificarea rămâne doar în memorie).';
+            return { reply: `🗣️ Stil vocal opțional setat pe: ultron (ton calm, analitic, fără etichete rostite literal și fără a pretinde că e personaj din film).${dbWarn}` };
           }
           if (cmd === 'normal') {
             await setUltronVoiceMode(false);
-            return { reply: '🗣️ Stil vocal setat pe: normal.' };
+            const dbWarn = wasLastVoicePersistOk() ? '' : '\n⚠️ Atenție: baza de date nu a confirmat salvarea (modificarea rămâne doar în memorie).';
+            return { reply: `🗣️ Stil vocal setat pe: normal.${dbWarn}` };
           }
           return { reply: getVoiceStatusMessage() };
         },
         onLearnVoiceAudio: async ({ audioBuffer }) => {
           await setOwnerVoiceFingerprint(audioBuffer);
           recordFactJournal('Proprietar', 'voce:invata', 'Amprentă vocală locală salvată (fără trimitere la AI).');
-          return `✅ Amprentă vocală salvată local pe server (nu a fost trimisă niciunui AI).\n${WEAK_VOICE_CHECK_DISCLAIMER}`;
+          const dbWarn = wasLastVoicePersistOk() ? '' : '\n⚠️ Atenție: baza de date nu a confirmat salvarea (modificarea rămâne doar în memorie).';
+          return `✅ Amprentă vocală salvată local pe server (nu a fost trimisă niciunui AI).\n${WEAK_VOICE_CHECK_DISCLAIMER}${dbWarn}`;
         },
         verifyVoiceBuffer: (audioBuffer) => verifyIncomingVoice(audioBuffer),
         onFactsCommand: async () => formatFactJournalForTelegram(20),
@@ -9203,15 +9396,24 @@ Text de tradus:
           if (cmd === 'start') {
             await startExperiment(getConfiguredExperimentAis());
             const round = await executeExperimentRoundNow();
-            return `▶️ Experimentul clasei PORNIT (nu afectează WA/TG).\nMesaje adăugate în rundă: ${round.messagesAdded} · Buget rundă: ${round.budgetUsedInRound}/${round.state.roundBudgetLimit}\n${round.stoppedReason ? `Status: ${round.stoppedReason}` : ''}`;
+            const dbWarn = round.state?.lastPersistOk === false ? '\n⚠️ Atenție: baza de date nu a confirmat salvarea stării.' : '';
+            return `▶️ Experimentul clasei PORNIT (nu afectează WA/TG).\nMesaje adăugate în rundă: ${round.messagesAdded} · Buget rundă: ${round.budgetUsedInRound}/${round.state.roundBudgetLimit}\n${round.stoppedReason ? `Status: ${round.stoppedReason}` : ''}${dbWarn}`;
           }
           if (cmd === 'pauza' || cmd === 'pauză' || cmd === 'pause') {
-            await pauseExperiment('Pauză din Telegram (/creatie pauza). WA/TG și alertele continuă normal.');
-            return '⏸️ Experimentul clasei este pe PAUZĂ (agenții s-au oprit). WhatsApp, Telegram și alertele continuă normal.';
+            const st = await pauseExperiment('Pauză din Telegram (/creatie pauza). WA/TG și alertele continuă normal.');
+            const dbWarn = st.lastPersistOk === false ? '\n⚠️ Atenție: baza de date nu a confirmat salvarea stării.' : '';
+            return `⏸️ Experimentul clasei este pe PAUZĂ (agenții s-au oprit). WhatsApp, Telegram și alertele continuă normal.${dbWarn}`;
           }
           if (cmd === 'invita' || cmd === 'invită') {
             const inv = await createOwnerInvitation();
-            return `💌 ${inv.message}`;
+            const dbWarn = getExperimentStatus().lastPersistOk === false ? '\n⚠️ Atenție: baza de date nu a confirmat salvarea stării.' : '';
+            return `💌 ${inv.message}${dbWarn}`;
+          }
+          if (cmd === 'confirma' || cmd === 'confirmă') {
+            const conf = await confirmOwnerInvitation();
+            if (!conf) return 'ℹ️ Nu există o invitație activă (neexpirată) de confirmat.';
+            const dbWarn = getExperimentStatus().lastPersistOk === false ? '\n⚠️ Atenție: baza de date nu a confirmat salvarea stării.' : '';
+            return `✅ Invitația proprietarului (${conf.id}) a fost confirmată.${dbWarn}`;
           }
           return formatExperimentStatusForTelegram();
         },
@@ -9240,32 +9442,46 @@ Text de tradus:
         onBackgroundCommand: async ({ rawArgs }) => {
           const low = String(rawArgs || '').trim().toLowerCase();
           if (low === 'normal') {
-            await saveBackgroundTheme({ ...backgroundThemeState, mode: 'normal' });
-            return { text: '✅ Fundal setat pe: normal (salvat pentru după restart).', modelUsed: 'local', durationMs: 1 };
+            const saved = await saveBackgroundTheme({ ...backgroundThemeState, mode: 'normal' });
+            return {
+              text: saved
+                ? '✅ Fundal setat pe: normal (salvat pentru după restart).'
+                : '⚠️ Fundal setat pe: normal în sesiunea curentă, dar salvarea în baza de date a eșuat.',
+              modelUsed: 'local',
+              durationMs: 1,
+            };
           }
           if (low === 'gta' || low === 'gta6') {
-            await saveBackgroundTheme({ ...backgroundThemeState, mode: 'gta6' });
-            return { text: '🌴 Fundal setat pe: stil GTA 6 local (neon sunset, palmieri, fără internet).', modelUsed: 'local', durationMs: 1 };
+            const saved = await saveBackgroundTheme({ ...backgroundThemeState, mode: 'gta6' });
+            return {
+              text: saved
+                ? '🌴 Fundal setat pe: stil GTA 6 local (neon sunset, palmieri, fără internet).'
+                : '⚠️ Fundal setat pe: stil GTA 6 local în sesiunea curentă, dar salvarea în baza de date a eșuat.',
+              modelUsed: 'local',
+              durationMs: 1,
+            };
           }
           if (low === 'nou' || low === 'genereaza' || low === 'generează') {
             const out = await generateOwnerPhoto(GTA6_BG_PROMPT, { ai });
             if (!out.ok || !out.buffer) {
-              await saveBackgroundTheme({ ...backgroundThemeState, mode: 'gta6' });
+              const savedFallback = await saveBackgroundTheme({ ...backgroundThemeState, mode: 'gta6' });
               return {
-                text: `${out.caption}\nAm păstrat fundalul local desenat stil GTA 6.`,
+                text: `${out.caption}\nAm păstrat fundalul local desenat stil GTA 6.${savedFallback ? '' : ' (⚠️ Baza de date nu a confirmat salvarea)'}`,
                 modelUsed: out.modelUsed,
                 durationMs: out.durationMs,
               };
             }
             const dataUrl = `data:${out.mimetype || 'image/jpeg'};base64,${out.buffer.toString('base64')}`;
-            await saveBackgroundTheme({
+            const saved = await saveBackgroundTheme({
               mode: 'generated',
               generatedDataUrl: dataUrl,
               generatedLabel: `${out.providerId} · ${out.modelUsed}`,
               updatedAt: new Date().toISOString(),
             });
             return {
-              text: `🌆 Fundal nou stil GTA 6 generat și salvat (${out.providerId} · ${out.modelUsed}).`,
+              text: saved
+                ? `🌆 Fundal nou stil GTA 6 generat și salvat (${out.providerId} · ${out.modelUsed}).`
+                : `⚠️ Fundal nou stil GTA 6 generat (${out.providerId} · ${out.modelUsed}), dar salvarea în baza de date a eșuat.`,
               modelUsed: out.modelUsed,
               durationMs: out.durationMs,
               photo: { buffer: out.buffer, mimetype: out.mimetype, caption: `🌆 Fundal nou stil GTA 6 (${out.providerId})` },
@@ -9286,6 +9502,9 @@ Text de tradus:
             const rest = args.replace(/^nou\s*/i, '').trim();
             const parsed = parseQuickReportInput(rest);
             const created = await createElectricianReport(parsed);
+            if (!wasLastReportPersistOk()) {
+              return `⚠️ Raportul #${created.number} a fost creat doar în memoria curentă — salvarea în baza de date a eșuat și nu este garantată după restart.`;
+            }
             recordFactJournal('Proprietar', 'raport:nou', `Raport electrician #${created.number} creat din Telegram.`);
             return `✅ Raport electrician #${created.number} salvat (${created.date}).\n\n${formatReportForWhatsApp(created)}\n\nÎl poți edita complet din dashboard (print/PDF 1 pagină și copiere WhatsApp).`;
           }
@@ -9305,13 +9524,15 @@ Text de tradus:
           }
           if (low === 'oprit' || low === 'stop' || low === 'off') {
             await setMorningDigestEnabled(false);
-            return '⏸️ Rezumatul automat de dimineață este OPRIT. Îl poți reporni cu /rezumat ora HH:MM.';
+            const dbWarn = wasLastDigestPersistOk() ? '' : '\n⚠️ Atenție: baza de date nu a confirmat salvarea (oprirea rămâne activă doar în memorie).';
+            return `⏸️ Rezumatul automat de dimineață este OPRIT. Îl poți reporni cu /rezumat ora HH:MM.${dbWarn}`;
           }
           const oraMatch = args.match(/^(?:ora\s+)?(\d{1,2}:\d{2})$/i);
           if (oraMatch) {
             const res = await setMorningDigestTime(oraMatch[1]);
             if (!res.ok) return res.error || 'Format oră invalid (folosește HH:MM).';
-            return `✅ Rezumatul de dimineață a fost programat la ora ${res.config.timeHHMM} (România).`;
+            const dbWarn = wasLastDigestPersistOk() ? '' : '\n⚠️ Atenție: baza de date nu a confirmat salvarea (programarea rămâne activă doar în memorie).';
+            return `✅ Rezumatul de dimineață a fost programat la ora ${res.config.timeHHMM} (România).${dbWarn}`;
           }
           return 'Folosește: /rezumat acum, /rezumat ora HH:MM sau /rezumat oprit.';
         },

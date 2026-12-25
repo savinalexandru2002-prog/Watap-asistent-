@@ -237,7 +237,15 @@ export async function attachPhotoToReport(
 ): Promise<ElectricianReport | null> {
   const target = getElectricianReportByNumberOrId(numOrId);
   if (!target) return null;
-  if (!photo.dataUrl.startsWith('data:image/') || photo.dataUrl.length > 2_500_000) return target;
+  if (!photo.dataUrl || !photo.dataUrl.startsWith('data:image/')) {
+    throw new Error('Format poză invalid (așteptat data:image/...).');
+  }
+  if (photo.dataUrl.length > 2_500_000) {
+    throw new Error('Poza este prea mare (maxim ~1.8 MB / 2.5M caractere).');
+  }
+  if (target.photos.length >= 12) {
+    throw new Error('Raportul are deja numărul maxim de 12 poze.');
+  }
   target.photos.push({
     id: `ph-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     caption: cleanText(photo.caption || '', 140),
@@ -245,7 +253,6 @@ export async function attachPhotoToReport(
     dataUrl: photo.dataUrl,
     addedAt: new Date().toISOString(),
   });
-  target.photos = target.photos.slice(0, 12);
   target.updatedAt = new Date().toISOString();
   await persistReports();
   return { ...target };

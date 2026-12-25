@@ -2,6 +2,11 @@ import { getSetting, setSetting } from '../db/settings.ts';
 
 let ownerVoiceFingerprint: string | null = null;
 let ultronVoiceMode: boolean = false;
+let lastVoicePersistOk: boolean = true;
+
+export function wasLastVoicePersistOk(): boolean {
+  return lastVoicePersistOk;
+}
 
 export const WEAK_VOICE_CHECK_DISCLAIMER =
   'Atenție (cinstit): aceasta este doar o verificare slabă (compară mărimea și începutul fișierului audio), nu recunoaștere biometrică sigură a vocii.';
@@ -28,13 +33,23 @@ function computeLocalAudioFingerprint(audioBuffer: Buffer): { hash: number; leng
 export async function setOwnerVoiceFingerprint(audioBuffer: Buffer): Promise<string> {
   const { hash, length } = computeLocalAudioFingerprint(audioBuffer);
   ownerVoiceFingerprint = `fp-${hash}-${length}`;
-  await setSetting('owner_voice_fingerprint', ownerVoiceFingerprint).catch(() => {});
+  try {
+    const ok = await setSetting('owner_voice_fingerprint', ownerVoiceFingerprint);
+    lastVoicePersistOk = ok !== false;
+  } catch {
+    lastVoicePersistOk = false;
+  }
   return ownerVoiceFingerprint;
 }
 
 export async function clearOwnerVoiceFingerprint(): Promise<void> {
   ownerVoiceFingerprint = null;
-  await setSetting('owner_voice_fingerprint', '').catch(() => {});
+  try {
+    const ok = await setSetting('owner_voice_fingerprint', '');
+    lastVoicePersistOk = ok !== false;
+  } catch {
+    lastVoicePersistOk = false;
+  }
 }
 
 export function hasOwnerVoiceFingerprint(): boolean {
@@ -79,7 +94,12 @@ export function verifyIncomingVoice(audioBuffer: Buffer): {
 
 export async function setUltronVoiceMode(enabled: boolean): Promise<void> {
   ultronVoiceMode = enabled;
-  await setSetting('ultron_voice_mode', enabled ? 'true' : 'false').catch(() => {});
+  try {
+    const ok = await setSetting('ultron_voice_mode', enabled ? 'true' : 'false');
+    lastVoicePersistOk = ok !== false;
+  } catch {
+    lastVoicePersistOk = false;
+  }
 }
 
 export function isUltronVoiceModeEnabled(): boolean {

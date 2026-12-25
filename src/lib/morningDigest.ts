@@ -8,6 +8,7 @@ export interface MorningDigestConfig {
   enabled: boolean;
   timeHHMM: string; // Europe/Bucharest HH:MM, default '08:00'
   lastSentDateKey: string | null;
+  stoppedByOwner?: boolean;
 }
 
 export interface MorningDigestSnapshotData {
@@ -26,18 +27,28 @@ let config: MorningDigestConfig = {
   enabled: true,
   timeHHMM: '08:00',
   lastSentDateKey: null,
+  stoppedByOwner: false,
 };
+let lastDigestPersistOk = true;
 
 async function persistDigestConfig(): Promise<boolean> {
   try {
-    return await setSetting(DIGEST_CFG_DB_KEY, JSON.stringify(config));
+    const res = await setSetting(DIGEST_CFG_DB_KEY, JSON.stringify(config));
+    lastDigestPersistOk = res !== false;
+    return lastDigestPersistOk;
   } catch {
+    lastDigestPersistOk = false;
     return false;
   }
 }
 
+export function wasLastDigestPersistOk(): boolean {
+  return lastDigestPersistOk;
+}
+
 export function resetMorningDigestForTest(): void {
-  config = { enabled: true, timeHHMM: '08:00', lastSentDateKey: null };
+  config = { enabled: true, timeHHMM: '08:00', lastSentDateKey: null, stoppedByOwner: false };
+  lastDigestPersistOk = true;
 }
 
 export async function initMorningDigestConfig(): Promise<MorningDigestConfig> {
@@ -50,6 +61,7 @@ export async function initMorningDigestConfig(): Promise<MorningDigestConfig> {
           enabled: parsed.enabled !== false,
           timeHHMM: validateHHMM(parsed.timeHHMM) || '08:00',
           lastSentDateKey: typeof parsed.lastSentDateKey === 'string' ? parsed.lastSentDateKey : null,
+          stoppedByOwner: Boolean(parsed.stoppedByOwner || parsed.enabled === false),
         };
       }
     }
@@ -70,19 +82,21 @@ export function getMorningDigestConfig(): MorningDigestConfig {
   return { ...config };
 }
 
-export async function setMorningDigestTime(timeHHMM: string): Promise<{ ok: boolean; config: MorningDigestConfig; error?: string }> {
+export async function setMorningDigestTime(timeHHMM: string): Promise<{ ok: boolean; config: MorningDigestConfig; persisted?: boolean; error?: string }> {
   const valid = validateHHMM(timeHHMM);
   if (!valid) {
-    return { ok: false, config: getMorningDigestConfig(), error: 'Ora invalidă. Folosește formatul HH:MM (ex: 08:00).' };
+    return { ok: false, config: getMorningDigestConfig(), persisted: true, error: 'Ora invalidă. Folosește formatul HH:MM (ex: 08:00).' };
   }
   config.timeHHMM = valid;
   config.enabled = true;
-  await persistDigestConfig();
-  return { ok: true, config: getMorningDigestConfig() };
+  config.stoppedByOwner = false;
+  const persisted = await persistDigestConfig();
+  return { ok: true, config: getMorningDigestConfig(), persisted };
 }
 
 export async function setMorningDigestEnabled(enabled: boolean): Promise<MorningDigestConfig> {
   config.enabled = Boolean(enabled);
+  config.stoppedByOwner = !config.enabled;
   await persistDigestConfig();
   return getMorningDigestConfig();
 }

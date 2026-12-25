@@ -1050,6 +1050,7 @@ export async function callPollinationsDirectDetailed(
   const encoded = encodeURIComponent(fullPrompt);
 
   for (const getModel of effectiveGetModels) {
+    if (!isKeyAvailable('opensource', getModel, 'no-key')) continue;
     if (!tryReserveBudgetCall(localTracker, 1)) break;
     totalAttempts += 1;
     try {
@@ -1062,6 +1063,7 @@ export async function callPollinationsDirectDetailed(
       );
       if (getRes.ok) {
         const rawText = await getRes.text();
+        recordKeyUsage('opensource', getModel, 'no-key', estimateTokensFromStrings(fullPrompt, rawText || ''));
         if (
           rawText &&
           rawText.trim() &&
@@ -1072,6 +1074,10 @@ export async function callPollinationsDirectDetailed(
           return { text: rawText.trim(), status: getRes.status, attemptedCalls: totalAttempts };
         }
       } else {
+        recordKeyUsage('opensource', getModel, 'no-key', estimateTokensFromStrings(fullPrompt, ''));
+        if (getRes.status === 429) {
+          recordKeyCooldown('opensource', getModel, 'no-key', 'HTTP 429', 60);
+        }
         if (lastStatus === undefined) {
           lastStatus = getRes.status;
         }
@@ -1082,6 +1088,7 @@ export async function callPollinationsDirectDetailed(
         }
       }
     } catch (err: any) {
+      recordKeyUsage('opensource', getModel, 'no-key', estimateTokensFromStrings(fullPrompt, ''));
       if (!lastError) {
         const msg = String(err?.message || err);
         const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError' || msg.toLowerCase().includes('timeout');
@@ -2786,8 +2793,9 @@ export async function runAutonomousAiCouncilReview(params: {
   diagnosisContext: string;
   ai: GoogleGenAI | null;
   unavailableIds: Set<string>;
+  maxBudgetCalls?: number;
 }): Promise<AutonomousCouncilReviewOutput> {
-  const { diagnosisContext, ai, unavailableIds } = params;
+  const { diagnosisContext, ai, unavailableIds, maxBudgetCalls } = params;
   const safeDiagnosisContext = redactSecretsBeforeAi(diagnosisContext);
 
   const desteptOrder = getProfileProviderOrder('destept');
@@ -2833,6 +2841,9 @@ NU inventa scoruri sau succese false.`;
   const councilAttemptCounter = { count: 0 };
 
   for (const eng of configuredEngines) {
+    if (typeof maxBudgetCalls === 'number' && totalAiCallsAttempted >= maxBudgetCalls) {
+      break;
+    }
     const t0 = Date.now();
     if (isProviderInCooldown(eng.id)) {
       const cd = getProviderCooldownInfo(eng.id);
@@ -2918,6 +2929,9 @@ Returnează STRICT JSON valid:
 {"verdict":"APROB"|"RESPING","reason":"maxim 2 fraze concise"}`;
 
     for (const eng of configuredEngines) {
+      if (typeof maxBudgetCalls === 'number' && totalAiCallsAttempted >= maxBudgetCalls) {
+        break;
+      }
       if (eng.id === proposerIdUsed) continue;
       if (isProviderInCooldown(eng.id)) continue;
       const beforeRev = councilAttemptCounter.count;

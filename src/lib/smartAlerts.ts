@@ -136,6 +136,13 @@ export function evaluateSmartAlert(params: {
   };
 }
 
+export function rollbackSmartAlertOnDeliveryFailure(scope: string): void {
+  const cleanScope = String(scope || 'system').toLowerCase().trim();
+  if (activeAlerts.delete(cleanScope)) {
+    void flushSmartAlertsToDb();
+  }
+}
+
 /**
  * Announces recovery ONCE when a previously alerted scope becomes healthy again.
  */
@@ -143,7 +150,7 @@ export function evaluateSmartRecovery(params: {
   scope: string;
   summary?: string;
   now?: Date;
-}): SmartAlertEvent {
+}): SmartAlertEvent & { previousState?: ActiveAlertState } {
   const scope = String(params.scope || 'system').toLowerCase().trim();
   const prev = activeAlerts.get(scope);
   const now = params.now || new Date();
@@ -173,5 +180,12 @@ export function evaluateSmartRecovery(params: {
     code: 'OK',
     hour,
     message: `✅ Revenire (${scope}) la ${hour}: ${safeSummary}`,
+    previousState: prev,
   };
+}
+
+export function restoreSmartAlertOnRecoveryFailure(previousState?: ActiveAlertState): void {
+  if (!previousState || !previousState.scope) return;
+  activeAlerts.set(previousState.scope, previousState);
+  void flushSmartAlertsToDb();
 }

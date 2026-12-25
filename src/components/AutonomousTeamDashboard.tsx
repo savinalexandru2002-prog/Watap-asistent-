@@ -697,7 +697,8 @@ export function AutonomousTeamDashboard() {
           <button
             type="button"
             onClick={handleRunDaily}
-            disabled={loading}
+            disabled={loading || !bauState?.enabled}
+            title={!bauState?.enabled ? 'Bau este pe PAUZĂ — pornește Bau mai întâi.' : undefined}
             className="h-9 px-4 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 text-xs font-semibold rounded-xl flex items-center gap-2 cursor-pointer"
           >
             <span>⚡</span>
@@ -792,7 +793,8 @@ export function AutonomousTeamDashboard() {
             <button
               type="button"
               onClick={handleInjectInstruction}
-              disabled={injectLoading || !injectInput.trim()}
+              disabled={injectLoading || !injectInput.trim() || !bauState?.enabled}
+              title={!bauState?.enabled ? 'Bau este pe PAUZĂ — pornește Bau mai întâi.' : undefined}
               className="h-9 px-5 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 text-xs font-bold rounded-xl flex items-center gap-2 cursor-pointer transition-all shadow-md"
             >
               <span>🤖</span>
@@ -1007,8 +1009,9 @@ export function AutonomousTeamDashboard() {
                 <button
                   type="button"
                   onClick={handleRunDaily}
-                  disabled={loading}
-                  className="h-9 px-4 bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 cursor-pointer"
+                  disabled={loading || !bauState?.enabled}
+                  title={!bauState?.enabled ? 'Bau este pe PAUZĂ — pornește Bau mai întâi.' : undefined}
+                  className="h-9 px-4 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold rounded-xl flex items-center gap-1.5 cursor-pointer"
                 >
                   <span>🔄</span>
                   <span>Cere Altă Propunere (Re-run)</span>
