@@ -244,6 +244,18 @@ export function appendContactConversationTurn(
 
   existing.recentMessages = nextTurns;
   map.set(key, existing);
+
+  const MAX_CONTACT_MEMORIES = 500;
+  if (map.size > MAX_CONTACT_MEMORIES) {
+    const entries = Array.from(map.entries()).sort(
+      (a, b) => Date.parse(a[1].lastInteractionAt || '') - Date.parse(b[1].lastInteractionAt || '')
+    );
+    const overflow = map.size - MAX_CONTACT_MEMORIES;
+    for (let i = 0; i < overflow; i++) {
+      if (entries[i][0] !== key) map.delete(entries[i][0]);
+    }
+  }
+
   return existing;
 }
 

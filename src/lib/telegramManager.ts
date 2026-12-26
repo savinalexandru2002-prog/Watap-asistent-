@@ -267,6 +267,7 @@ class TelegramManager {
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private isPollingActive: boolean = false;
   private isShuttingDown: boolean = false;
+  private consecutivePollErrors: number = 0;
   private logs: TelegramLogEntry[] = [];
   private alertCooldowns: Map<string, { signature: string; sentAt: number }> = new Map();
   private activeIncidents: Set<string> = new Set();
@@ -568,6 +569,7 @@ class TelegramManager {
         );
 
         if (res.ok && Array.isArray(res.result)) {
+          this.consecutivePollErrors = 0;
           this.connectionState = 'connected';
           this.lastError = null;
           for (const upd of res.result) {
@@ -588,14 +590,20 @@ class TelegramManager {
             });
           }
         } else if (!res.ok) {
+          this.consecutivePollErrors += 1;
           this.lastError = res.description || 'Eroare getUpdates';
         }
       } catch (e: any) {
+        this.consecutivePollErrors += 1;
         this.lastError = sanitizeForLogs(e?.message || 'Eroare polling');
       }
 
       if (this.isPollingActive && !this.isShuttingDown) {
-        this.pollTimer = setTimeout(tick, 1200);
+        const nextDelayMs =
+          this.consecutivePollErrors === 0
+            ? 1200
+            : Math.min(60_000, 2000 * 2 ** Math.min(this.consecutivePollErrors - 1, 5));
+        this.pollTimer = setTimeout(tick, nextDelayMs);
       }
     };
 
@@ -1923,6 +1931,12 @@ class TelegramManager {
 
     const prev = this.alertCooldowns.get(alertKey);
     const now = Date.now();
+    if (this.alertCooldowns.size > 50) {
+      const expireBefore = now - 24 * 60 * 60_000;
+      for (const [k, v] of this.alertCooldowns.entries()) {
+        if (v.sentAt < expireBefore) this.alertCooldowns.delete(k);
+      }
+    }
     if (prev && prev.signature === signature && now - prev.sentAt < cooldownMs) {
       return false;
     }
@@ -2178,6 +2192,20 @@ class TelegramManager {
       });
     }
     return ok;
+  }
+
+  public shutdown(): void {
+    this.isShuttingDown = true;
+    this.stopPollingLoop();
+    this.lastOwnerPhoto = null;
+  }
+
+  public isShuttingDownForTest(): boolean {
+    return this.isShuttingDown;
+  }
+
+  public getAlertCooldownSizeForTest(): number {
+    return this.alertCooldowns.size;
   }
 }
 

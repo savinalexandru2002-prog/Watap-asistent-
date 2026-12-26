@@ -144,6 +144,7 @@ import {
   loadBauStateFromPayload,
   startBauAutonomy,
   startBauContinuousLoop,
+  stopBauContinuousLoopTimer,
   pauseBauAutonomy,
   runBauAutonomousCycle,
   setDeferredDailyCycleDate,
@@ -171,6 +172,7 @@ import {
   initKeyQuotaManager,
   getKeyDiagnosticsList,
   getEarliestAiResetLabel,
+  flushKeyQuotasToDb,
 } from './src/lib/keyQuotaManager.ts';
 import {
   getStickySessionAi,
@@ -183,6 +185,7 @@ import {
   getFactJournal,
   formatFactJournalForTelegram,
   recordFactJournal,
+  flushJournalsToDb,
 } from './src/lib/actionFactJournal.ts';
 import {
   initVoiceMatcher,
@@ -218,6 +221,7 @@ import {
   getActiveSmartAlerts,
   rollbackSmartAlertOnDeliveryFailure,
   restoreSmartAlertOnRecoveryFailure,
+  flushSmartAlertsToDb,
 } from './src/lib/smartAlerts.ts';
 import {
   initElectricianReports,
@@ -952,6 +956,35 @@ let pairingReadyWaiters: Array<() => void> = [];
 let consecutive515Count = 0;
 let consecutive401Count = 0;
 let waHeartbeatTimer: NodeJS.Timeout | null = null;
+let waConnectingSinceMs = 0;
+let isShuttingDownServer = false;
+const backgroundTimers: NodeJS.Timeout[] = [];
+let isMorningBriefingInFlight = false;
+let isRemindersTickInFlight = false;
+let isScheduledMsgTickInFlight = false;
+let isDigestTickInFlight = false;
+let isAutoAvatarInFlight = false;
+
+function pruneScheduledMessages() {
+  if (scheduledMessages.length <= 200) return;
+  for (let i = scheduledMessages.length - 1; i >= 0 && scheduledMessages.length > 200; i--) {
+    if (scheduledMessages[i].sent || scheduledMessages[i].cancelled) {
+      scheduledMessages.splice(i, 1);
+    }
+  }
+}
+
+function pruneSenderRateMap(windowMs = 600_000) {
+  const g: any = global;
+  const map: Map<string, number[]> | undefined = g._senderRateMap;
+  if (!map || map.size === 0) return;
+  const cutoff = Date.now() - windowMs;
+  for (const [key, timestamps] of map.entries()) {
+    const active = timestamps.filter((t) => t > cutoff);
+    if (active.length === 0) map.delete(key);
+    else if (active.length !== timestamps.length) map.set(key, active);
+  }
+}
 
 function ensureWhatsAppHeartbeat() {
   if (waHeartbeatTimer) return;
@@ -997,6 +1030,7 @@ async function initWhatsAppSocket() {
   try {
     addWaLog('Se inițializează sesiunea WhatsApp Baileys 24/7...');
     waState.status = 'connecting';
+    waConnectingSinceMs = Date.now();
 
     // Restore credentials from cloud database if local auth folder is fresh or missing
     await restoreCredsFromDbIfMissing();
@@ -1072,6 +1106,7 @@ async function initWhatsAppSocket() {
       if (qr) {
         consecutive515Count = 0;
         consecutive401Count = 0;
+        waConnectingSinceMs = 0;
         try {
           waState.qrCodeUrl = await QRCode.toDataURL(qr, { margin: 2, scale: 6 });
           addWaLog('Cod QR generat și socket pregătit pentru conectare.');
@@ -1080,12 +1115,9 @@ async function initWhatsAppSocket() {
       }
 
       if (connection === 'open') {
-        notifySocketReadyForPairing();
-      }
-
-      if (connection === 'open') {
         consecutive515Count = 0;
         consecutive401Count = 0;
+        waConnectingSinceMs = 0;
         notifySocketReadyForPairing();
         waState.status = 'connected';
         waState.qrCodeUrl = null;
@@ -1130,6 +1162,7 @@ async function initWhatsAppSocket() {
 
         if (shouldReconnect) {
           waState.status = 'reconnecting';
+          waConnectingSinceMs = Date.now();
           let delay = Math.min(++waState.reconnectAttempts * 2000, 16_000);
           if (isRestartRequired) {
             consecutive515Count += 1;
@@ -1145,13 +1178,14 @@ async function initWhatsAppSocket() {
             consecutive515Count = 0;
           }
           setTimeout(() => {
-            if (myInstanceId === activeSocketInstanceId) {
+            if (!isShuttingDownServer && myInstanceId === activeSocketInstanceId) {
               initWhatsAppSocket().catch(() => {});
             }
           }, delay);
         } else {
           consecutive515Count = 0;
           consecutive401Count = 0;
+          waConnectingSinceMs = 0;
           waState.status = 'disconnected';
           waState.reconnectAttempts = 0;
           waState.qrCodeUrl = null;
@@ -1160,7 +1194,7 @@ async function initWhatsAppSocket() {
           await cleanAuthDirAsync(true);
           addWaLog('Sesiune reinițializată pe curat. Se generează cod QR nou și socket pentru asociere...');
           setTimeout(() => {
-            if (myInstanceId === activeSocketInstanceId && !isInitializingWhatsApp) {
+            if (!isShuttingDownServer && myInstanceId === activeSocketInstanceId && !isInitializingWhatsApp) {
               initWhatsAppSocket().catch(() => {});
             }
           }, 1200);
@@ -1656,6 +1690,7 @@ async function initWhatsAppSocket() {
               sent: false,
             };
             systemReminders.unshift(remItem);
+            if (systemReminders.length > 200) systemReminders.pop();
             await persistSettingWithLocalFallback(
               'system_reminders',
               JSON.stringify(systemReminders.slice(0, 100)),
@@ -2002,7 +2037,29 @@ function recordAutoHealEvent(event: AutoHealEvent) {
 
 // Autonomous 30-Second Self-Check & Repair Watchdog (mutex prevents overlapping runs; max 3 attempts per incident)
 async function runAutonomousWatchdog() {
-  if (isWatchdogTickInFlight) return;
+  if (isWatchdogTickInFlight || isShuttingDownServer) return;
+
+  // Transport liveness: recover a silently hung WhatsApp socket (>3m connecting/reconnecting with no QR/pairing)
+  // even when Bau is paused, because WhatsApp replies must continue running 24/7.
+  const isWaStuckConnecting =
+    (waState.status === 'connecting' || waState.status === 'reconnecting') &&
+    !waState.qrCodeUrl &&
+    !waState.pairingCode &&
+    waConnectingSinceMs > 0 &&
+    Date.now() - waConnectingSinceMs > 3 * 60_000;
+  if (isWaStuckConnecting) {
+    addWaLog('⚠️ Socket WhatsApp blocat în connecting/reconnecting >3m; se resetează conexiunea fără ștergerea sesiunii.');
+    waConnectingSinceMs = 0;
+    try {
+      waState.sock?.end(new Error('Watchdog stuck-connecting reset'));
+    } catch {}
+    waState.sock = null;
+    waState.status = 'disconnected';
+    activeSocketInstanceId++;
+    isInitializingWhatsApp = false;
+    initWhatsAppSocket().catch(() => {});
+  }
+
   // Când Bau este pe Pauză, nu pornește nicio acțiune autonomă nouă (chatul WA/TG continuă normal)
   if (!getBauStatusSnapshot().enabled) return;
   isWatchdogTickInFlight = true;
@@ -2310,6 +2367,8 @@ async function runHourlyTotalSystemVerificationAndTest(): Promise<SystemVerifica
     return latestVerificationReport;
   }
   isVerificationRunning = true;
+  try {
+  pruneSenderRateMap();
   const runAtIso = new Date().toISOString();
   const nextRunAtIso = new Date(Date.now() + 3600_000).toISOString();
   addWaLog('Pornire verificare totală de sistem și testare completă (ciclu orar 1h-1h)...');
@@ -2473,9 +2532,11 @@ async function runHourlyTotalSystemVerificationAndTest(): Promise<SystemVerifica
   latestVerificationReport = report;
   verificationHistory.unshift(report);
   if (verificationHistory.length > 24) verificationHistory.pop();
-  isVerificationRunning = false;
   addWaLog(`Verificare totală orară completată: Scor ${healthScore}/100 (${overallStatus}).`);
   return report;
+  } finally {
+    isVerificationRunning = false;
+  }
 }
 
 // ==================== HONEST HEALTH & AUTONOMOUS AI TEAM (INCLUSIV REMY) ====================
@@ -3519,6 +3580,7 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
 
   if (remyVerdictType === 'RESPING' && parsedProp.summary && !pastRejectedProposals.includes(parsedProp.summary)) {
     pastRejectedProposals.unshift(parsedProp.summary);
+    if (pastRejectedProposals.length > 30) pastRejectedProposals.length = 30;
     await persistSettingWithLocalFallback(
       'past_rejected_proposals',
       JSON.stringify(pastRejectedProposals.slice(0, 20)),
@@ -3929,6 +3991,7 @@ async function rejectAutonomousProposalShared(
 
     if (targetCycle.teamProposal?.taskSummary && !pastRejectedProposals.includes(targetCycle.teamProposal.taskSummary)) {
       pastRejectedProposals.unshift(targetCycle.teamProposal.taskSummary);
+      if (pastRejectedProposals.length > 30) pastRejectedProposals.length = 30;
       const pRej = await persistSettingWithLocalFallback(
         'past_rejected_proposals',
         JSON.stringify(pastRejectedProposals.slice(0, 20)),
@@ -4012,6 +4075,7 @@ async function rollbackAutonomousProposalShared(
     if (!pC.dbOk || !pH.dbOk) allDbSynced = false;
     if (targetCycle.teamProposal?.taskSummary && !pastRejectedProposals.includes(targetCycle.teamProposal.taskSummary)) {
       pastRejectedProposals.unshift(targetCycle.teamProposal.taskSummary);
+      if (pastRejectedProposals.length > 30) pastRejectedProposals.length = 30;
       const pRej = await persistSettingWithLocalFallback(
         'past_rejected_proposals',
         JSON.stringify(pastRejectedProposals.slice(0, 20)),
@@ -4359,6 +4423,8 @@ async function applyGithubUpdateWithVerification(targetSha?: string): Promise<{
 }
 
 async function runMorningBriefingIfDue() {
+  if (isMorningBriefingInFlight) return;
+  isMorningBriefingInFlight = true;
   try {
     // Point 6 & Point 9: Skip legacy 07:00 briefing when unified digest is enabled OR explicitly stopped by owner (/rezumat oprit)
     const digestCfg = getMorningDigestConfig();
@@ -4419,11 +4485,14 @@ async function runMorningBriefingIfDue() {
       await persistSettingWithLocalFallback('last_morning_briefing_date', dateStr, dateStr, 'last_morning_briefing_date');
       addWaLog(`☀️ Briefing-ul de dimineață (07:00 București) a fost trimis pe Telegram.`);
     }
-  } catch {}
+  } catch {} finally {
+    isMorningBriefingInFlight = false;
+  }
 }
 
 // Scheduled daily runs: 07:00 briefing & 08:00 backup + daily proposal (Europe/Bucharest)
-setInterval(async () => {
+backgroundTimers.push(setInterval(async () => {
+  if (isShuttingDownServer) return;
   try {
     await runMorningBriefingIfDue();
 
@@ -4459,10 +4528,12 @@ setInterval(async () => {
       }
     }
   } catch {}
-}, 60_000);
+}, 60_000));
 
 // System reminders background runner (every 15s, Europe/Bucharest due timestamps)
-setInterval(async () => {
+backgroundTimers.push(setInterval(async () => {
+  if (isRemindersTickInFlight || isShuttingDownServer) return;
+  isRemindersTickInFlight = true;
   try {
     const now = new Date();
     let changed = false;
@@ -4496,11 +4567,15 @@ setInterval(async () => {
     if (changed) {
       await persistSettingWithLocalFallback('system_reminders', JSON.stringify(systemReminders), systemReminders, 'system_reminders');
     }
-  } catch {}
-}, 15_000);
+  } catch {} finally {
+    isRemindersTickInFlight = false;
+  }
+}, 15_000));
 
 // Scheduled messages background runner (every 10s)
-setInterval(async () => {
+backgroundTimers.push(setInterval(async () => {
+  if (isScheduledMsgTickInFlight || isShuttingDownServer) return;
+  isScheduledMsgTickInFlight = true;
   try {
     const now = new Date();
     const pendingToSend = scheduledMessages.filter(
@@ -4532,8 +4607,10 @@ setInterval(async () => {
         }
       }
     }
-  } catch {}
-}, 10_000);
+  } catch {} finally {
+    isScheduledMsgTickInFlight = false;
+  }
+}, 10_000));
 
 // Persisted autonomous state loads once DB pool is warmed inside startServer()
 async function startServer() {
@@ -4551,6 +4628,7 @@ async function startServer() {
       success: true,
       status: health.overallStatus,
       healthScore: health.score,
+      uptimeSeconds: Math.floor(process.uptime()),
       subsystems: health.subsystems,
       time: new Date().toISOString(),
     });
@@ -5731,6 +5809,7 @@ async function startServer() {
       };
 
       scheduledMessages.unshift(newMsg);
+      pruneScheduledMessages();
       const pSched = await persistSettingWithLocalFallback('scheduled_messages', JSON.stringify(scheduledMessages), scheduledMessages, 'scheduled_messages');
       addWaLog(`📅 Mesaj programat pentru ${schedDate.toLocaleTimeString('ro-RO')} către ${cleanPhone || targetJid}${pSched.dbOk ? '' : ' (local backup — DB indisponibilă)'}.`);
       res.json({ success: true, message: newMsg, dbSynced: pSched.dbOk });
@@ -8394,7 +8473,7 @@ Text de tradus:
     new Promise<void>((resolve) => setTimeout(resolve, 4_000)),
   ]);
 
-  app.listen(port, async () => {
+  const httpServer = app.listen(port, async () => {
     console.log(`Server running on http://localhost:${port}`);
     await resumeBauLoopOnStartupIfEnabled({
       getBauCycleDeps: buildBauCycleDeps,
@@ -8406,7 +8485,7 @@ Text de tradus:
     initWhatsAppSocket().catch(() => {});
     autoStartZrokIfConfigured(Number(port)).catch(() => {});
     watchdogTimerStarted = true;
-    setInterval(runAutonomousWatchdog, 30_000);
+    backgroundTimers.push(setInterval(runAutonomousWatchdog, 30_000));
 
     telegramManager
       .init({
@@ -9556,24 +9635,31 @@ Text de tradus:
       .catch(() => {});
 
     // Check Telegram alerts, GitHub new commits & morning digest every 60s
-    setInterval(() => {
-      checkAndDispatchTelegramAlerts().catch(() => {});
-      runMorningBriefingIfDue().catch(() => {});
-      if (shouldSendScheduledDigest()) {
-        buildLiveMorningDigest()
-          .then(async (txt) => {
-            const ok = await telegramManager.sendOwnerAlert('morning-digest-daily', getRomaniaClockSnapshot().dateKey, txt, 0).catch(() => false);
-            if (ok) await markDigestSentForDate();
-          })
-          .catch(() => {});
+    // (runMorningBriefingIfDue is already invoked by the primary 60s daily scheduler above)
+    backgroundTimers.push(setInterval(async () => {
+      if (isDigestTickInFlight || isShuttingDownServer) return;
+      isDigestTickInFlight = true;
+      try {
+        await checkAndDispatchTelegramAlerts().catch(() => {});
+        if (shouldSendScheduledDigest()) {
+          const txt = await buildLiveMorningDigest();
+          const ok = await telegramManager
+            .sendOwnerAlert('morning-digest-daily', getRomaniaClockSnapshot().dateKey, txt, 0)
+            .catch(() => false);
+          if (ok) await markDigestSentForDate();
+        }
+      } catch {} finally {
+        isDigestTickInFlight = false;
       }
-    }, 60_000);
-    setInterval(() => {
+    }, 60_000));
+    backgroundTimers.push(setInterval(() => {
+      if (isShuttingDownServer) return;
       checkForNewGithubCommitAndAlert().catch(() => {});
-    }, 15 * 60_000);
+    }, 15 * 60_000));
 
     // Initial total system verification & missed morning digest catch-up after server stabilizes
-    setTimeout(() => {
+    const startupTimer = setTimeout(() => {
+      if (isShuttingDownServer) return;
       runHourlyTotalSystemVerificationAndTest().catch(() => {});
       checkAndDispatchTelegramAlerts().catch(() => {});
       checkForNewGithubCommitAndAlert().catch(() => {});
@@ -9586,16 +9672,20 @@ Text de tradus:
           .catch(() => {});
       }
     }, 4000);
+    startupTimer.unref?.();
 
     // Recurring total system verification every 1 hour (3600 seconds)
     // "Fa o verificare totala și testare și după să o facă automat din 1h-1h"
-    setInterval(() => {
+    backgroundTimers.push(setInterval(() => {
+      if (isShuttingDownServer) return;
       runHourlyTotalSystemVerificationAndTest().catch(() => {});
-    }, 3600_000);
+    }, 3600_000));
 
     // Auto-avatar automat: o dată pe minut se verifică dacă a trecut
     // intervalul din setări (minute) de la ultima schimbare de poză.
-    setInterval(async () => {
+    backgroundTimers.push(setInterval(async () => {
+      if (isAutoAvatarInFlight || isShuttingDownServer) return;
+      isAutoAvatarInFlight = true;
       try {
         const settings = await getAiSettings();
         const intervalMs = Math.max(1, settings.autoAvatarInterval || 60) * 60_000;
@@ -9605,11 +9695,73 @@ Text de tradus:
         }
       } catch (e: any) {
         addWaLog(`Auto-avatar automat: ${e?.message || 'eroare'}`);
+      } finally {
+        isAutoAvatarInFlight = false;
       }
-    }, 60_000);
+    }, 60_000));
   });
+
+  const gracefulShutdown = async (signal: string) => {
+    if (isShuttingDownServer) return;
+    isShuttingDownServer = true;
+    addWaLog(`Oprire controlată (${signal}): se salvează starea și se închid timerele...`);
+
+    const forceExitTimer = setTimeout(() => {
+      process.exit(0);
+    }, 5000);
+    forceExitTimer.unref?.();
+
+    for (const t of backgroundTimers) {
+      clearInterval(t);
+    }
+    backgroundTimers.length = 0;
+    if (waHeartbeatTimer) {
+      clearInterval(waHeartbeatTimer);
+      waHeartbeatTimer = null;
+    }
+
+    stopBauContinuousLoopTimer();
+    telegramManager.shutdown();
+
+    try {
+      waState.sock?.end(new Error(`Graceful shutdown (${signal})`));
+    } catch {}
+    waState.sock = null;
+
+    await Promise.allSettled([
+      stopZrokTunnel(),
+      flushPendingSettingsToDb(),
+      flushKeyQuotasToDb(),
+      flushJournalsToDb(),
+      flushSmartAlertsToDb(),
+    ]);
+
+    httpServer.close(() => {
+      clearTimeout(forceExitTimer);
+      process.exit(0);
+    });
+  };
+
+  process.once('SIGTERM', () => void gracefulShutdown('SIGTERM'));
+  process.once('SIGINT', () => void gracefulShutdown('SIGINT'));
 }
 
+process.on('unhandledRejection', (reason: any) => {
+  const safeMsg = redactSecretsBeforeAi(String(reason?.stack || reason?.message || reason || 'unknown'));
+  console.error('[UNHANDLED_REJECTION_SHIELD]:', safeMsg.slice(0, 600));
+  try {
+    addWaLog(`⚠️ Eroare asincronă prinsă de scutul 24/7: ${safeMsg.slice(0, 160)}`);
+  } catch {}
+});
+
+process.on('uncaughtException', (err: any) => {
+  const safeMsg = redactSecretsBeforeAi(String(err?.stack || err?.message || err || 'unknown'));
+  console.error('[UNCAUGHT_EXCEPTION_SHIELD]:', safeMsg.slice(0, 600));
+  try {
+    addWaLog(`⚠️ Excepție neprinsă neutralizată de scutul 24/7: ${safeMsg.slice(0, 160)}`);
+  } catch {}
+});
+
 startServer().catch((err) => {
-  console.error('Fatal server startup error:', err);
+  console.error('Fatal server startup error:', redactSecretsBeforeAi(String(err?.message || err)));
 });

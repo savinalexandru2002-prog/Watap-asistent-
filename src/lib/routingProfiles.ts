@@ -94,6 +94,10 @@ export function resetStickySessionsForTest(): void {
   stickySessions.clear();
 }
 
+export function getStickySessionCountForTest(): number {
+  return stickySessions.size;
+}
+
 export function getStickySessionAi(
   conversationKey: string,
   profile: RoutingProfileName,
@@ -154,6 +158,21 @@ export function getStickySessionAi(
     lastActiveAt: now,
     recentMessages: session?.recentMessages || [],
   });
+
+  if (stickySessions.size > 200) {
+    for (const [k, v] of stickySessions.entries()) {
+      if (now - v.lastActiveAt >= STICKY_TIMEOUT_MS && k !== conversationKey) {
+        stickySessions.delete(k);
+      }
+    }
+    if (stickySessions.size > 500) {
+      const oldest = Array.from(stickySessions.entries()).sort((a, b) => a[1].lastActiveAt - b[1].lastActiveAt);
+      const drop = stickySessions.size - 500;
+      for (let i = 0; i < drop; i++) {
+        if (oldest[i][0] !== conversationKey) stickySessions.delete(oldest[i][0]);
+      }
+    }
+  }
 
   return {
     aiId: nextLabel,

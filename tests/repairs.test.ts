@@ -5230,6 +5230,8 @@ import {
   getStickySessionAi,
   recordStickyMessage,
   resetStickySessionsForTest,
+  getStickySessionCountForTest,
+  STICKY_TIMEOUT_MS,
 } from '../src/lib/routingProfiles.ts';
 import {
   recordAnswerAudit,
@@ -6954,3 +6956,67 @@ test('Point 12D: Silent MP4 fallback without TTS, single audit per generateOwner
     assert.equal(item.lastVerifiedAt, undefined, 'Unverified catalog entries must never stamp fake lastVerifiedAt');
   }
 });
+
+test('24/7 reliability: bounded RAM maps, Telegram polling backoff/shutdown, and server shields/mutexes', () => {
+  // 1. contactMemoriesMap caps at 500 and keeps the most recently active contacts
+  const memMap = new Map<string, ContactMemoryRecord>();
+  for (let i = 0; i < 520; i++) {
+    const key = `contact-${i}`;
+    appendContactConversationTurn(memMap, key, `User ${i}`, 'user', `Salut ${i}`);
+    if (i < 50) {
+      // Age the earliest 50 entries so eviction deterministically targets them first
+      const rec = memMap.get(key)!;
+      rec.lastInteractionAt = new Date(Date.now() - (100 - i) * 60_000).toISOString();
+    }
+  }
+  assert.equal(memMap.size, 500, 'Contact memory map must stay capped at 500 entries');
+  assert.equal(memMap.has('contact-0'), false, 'Oldest contact must be evicted first');
+  assert.equal(memMap.has('contact-519'), true, 'Newest contact must be retained');
+
+  // 2. stickySessions prunes expired sessions when exceeding 200 entries
+  resetStickySessionsForTest();
+  const baseNow = Date.now() - STICKY_TIMEOUT_MS - 60_000;
+  for (let i = 0; i < 205; i++) {
+    getStickySessionAi(`stale-${i}`, 'rapid', baseNow);
+  }
+  // At i=200 (201st entry), the first 200 entries are stale relative to baseNow? No: baseNow - baseNow === 0 < STICKY_TIMEOUT_MS!
+  // Trigger pruning with a current timestamp > STICKY_TIMEOUT_MS after baseNow.
+  getStickySessionAi('fresh-now', 'rapid', Date.now());
+  assert.equal(getStickySessionCountForTest(), 1, 'All 205 stale entries must be evicted when a fresh session arrives');
+  resetStickySessionsForTest();
+
+  // 3. Server 24/7 source invariants
+  const serverSrc = fs.readFileSync(path.join(process.cwd(), 'server.ts'), 'utf8');
+  assert.match(serverSrc, /process\.on\('unhandledRejection'/, 'Missing unhandledRejection crash shield');
+  assert.match(serverSrc, /process\.on\('uncaughtException'/, 'Missing uncaughtException crash shield');
+  assert.match(serverSrc, /process\.once\('SIGTERM'/, 'Missing SIGTERM graceful shutdown');
+  assert.match(serverSrc, /process\.once\('SIGINT'/, 'Missing SIGINT graceful shutdown');
+  assert.match(serverSrc, /finally\s*\{\s*isVerificationRunning = false;/, 'runHourlyTotalSystemVerificationAndTest must reset lock in finally');
+  assert.match(serverSrc, /isMorningBriefingInFlight/, 'Missing morning briefing overlap mutex');
+  assert.match(serverSrc, /isRemindersTickInFlight/, 'Missing reminders overlap mutex');
+  assert.match(serverSrc, /isScheduledMsgTickInFlight/, 'Missing scheduled messages overlap mutex');
+  assert.match(serverSrc, /isDigestTickInFlight/, 'Missing digest/alerts overlap mutex');
+  assert.match(serverSrc, /isAutoAvatarInFlight/, 'Missing auto-avatar overlap mutex');
+  assert.match(serverSrc, /uptimeSeconds:\s*Math\.floor\(process\.uptime\(\)\)/, '/api/health must expose uptimeSeconds');
+  assert.match(serverSrc, /pruneScheduledMessages\(\)/, 'scheduledMessages must prune old sent/cancelled items');
+  assert.match(serverSrc, /pruneSenderRateMap\(\)/, '_senderRateMap must be pruned periodically');
+  assert.match(serverSrc, /if \(pastRejectedProposals\.length > 30\)/, 'pastRejectedProposals must stay bounded in RAM');
+  assert.match(serverSrc, /isWaStuckConnecting/, 'Watchdog must detect and recover stuck connecting WA sockets');
+  assert.match(serverSrc, /flushKeyQuotasToDb\(\)/, 'Graceful shutdown must flush key quotas');
+  assert.match(serverSrc, /flushJournalsToDb\(\)/, 'Graceful shutdown must flush journals');
+  assert.match(serverSrc, /flushSmartAlertsToDb\(\)/, 'Graceful shutdown must flush smart alerts');
+  assert.match(serverSrc, /stopBauContinuousLoopTimer\(\)/, 'Graceful shutdown must stop Bau loop timer');
+
+  const briefingCallMatches = serverSrc.match(/runMorningBriefingIfDue\(\)/g) || [];
+  assert.equal(briefingCallMatches.length, 2, 'runMorningBriefingIfDue must be defined once and called from only ONE 60s timer');
+
+  // 4. TelegramManager exponential backoff, cooldown pruning & shutdown()
+  const tgSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'lib', 'telegramManager.ts'), 'utf8');
+  assert.match(tgSrc, /this\.consecutivePollErrors/, 'Telegram polling loop must track consecutive errors for backoff');
+  assert.match(tgSrc, /Math\.min\(60_000,\s*2000 \* 2 \*\*/, 'Telegram polling backoff must cap at 60s');
+  assert.match(tgSrc, /if \(this\.alertCooldowns\.size > 50\)/, 'Telegram alertCooldowns map must prune expired entries');
+
+  telegramManager.shutdown();
+  assert.equal(telegramManager.isShuttingDownForTest(), true, 'telegramManager.shutdown() must mark shutting down state');
+});
+
