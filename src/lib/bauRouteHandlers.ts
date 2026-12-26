@@ -52,6 +52,7 @@ export interface BauRouteRegistrarDeps {
   getBudgetLimit: () => number;
   getBudgetUsed: () => number;
   hasSpeechConfigured: () => boolean;
+  onBauPaused?: () => Promise<unknown> | unknown;
   workspaceRoot: string;
   loopOptions?: { restIntervalMs?: number; maxBackoffMs?: number; runImmediately?: boolean };
 }
@@ -158,7 +159,10 @@ export function registerBauAndStatusRoutes(
   app.post('/api/autonomous/bau/pause', requireAdmin, async (_req, res) => {
     try {
       const paused = await pauseBauAutonomy('Alexandru (Catedră)', deps.persistSetting);
-      deps.logAction('⏸️ Bau și autonomia clasei au fost puse pe Pauză de proprietar (WhatsApp/Telegram/alerte continuă normal).');
+      if (deps.onBauPaused) {
+        await Promise.resolve(deps.onBauPaused()).catch(() => {});
+      }
+      deps.logAction('⏸️ Bau, autonomia și experimentul clasei au fost puse pe Pauză de proprietar (WhatsApp/Telegram/alerte continuă normal).');
       res.json({
         success: true,
         dbOk: paused.dbOk,
@@ -319,12 +323,11 @@ export function registerBauAndStatusRoutes(
         const allTestsPassed = !realChecks.hasFailed && !realChecks.hasUnverified;
         const providers = deps.getProvidersStatus();
         const knownConfiguredNames = providers.filter((p) => p.isDirectKeyConfigured).map((p) => p.name);
-        const lastModel = getBauStatusSnapshot().lastModelUsed;
         const honestChecks = calculateHonestInjectionChecks({
           realChecks,
-          enginesUsed: lastModel ? [lastModel] : [],
+          enginesUsed: [],
           knownConfiguredAis: knownConfiguredNames,
-          respondedEngines: lastModel ? [lastModel] : [],
+          respondedEngines: [],
           emittedOutputs: [desc],
           budgetUsedToday: deps.getBudgetUsed(),
           budgetLimit: deps.getBudgetLimit(),
@@ -352,7 +355,7 @@ export function registerBauAndStatusRoutes(
           repairs: [],
           teamProposal: {
             proposer: {
-              engine: lastModel ? `Bau (${lastModel})` : 'Bau Orchestrator (Determinist Local · fără apel AI)',
+              engine: 'Bau Orchestrator (Determinist Local · fără apel AI)',
               role: 'Propunere Funcție Nouă',
               output: desc,
               durationMs: 0,

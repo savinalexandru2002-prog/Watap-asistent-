@@ -1,6 +1,6 @@
 import { redactSecretsBeforeAi } from './secretRedactor.ts';
 
-export type RoutingProfileName = 'rapid' | 'destept' | 'poze';
+export type RoutingProfileName = 'rapid' | 'destept' | 'poze' | 'vedere';
 
 export interface ProfileRouteStep {
   providerId: string;
@@ -44,13 +44,13 @@ export function getProfileRouteChain(profile: RoutingProfileName): ProfileRouteS
       ];
     case 'destept':
       return [
+        { providerId: 'gemini', model: 'gemini-3.8-flash' },
+        { providerId: 'gemini', model: 'gemini-3.5-flash-lite' },
         { providerId: 'claude', model: 'claude-3-7-sonnet-latest' },
         { providerId: 'deepseek', model: 'deepseek-chat' },
         { providerId: 'mistral', model: 'mistral-large-latest' },
         { providerId: 'github', model: 'openai/gpt-4o' },
         { providerId: 'openrouter', model: 'openai/gpt-4o-mini' },
-        { providerId: 'gemini', model: 'gemini-3.8-flash' },
-        { providerId: 'gemini', model: 'gemini-3.5-flash-lite' },
         { providerId: 'openai', model: 'gpt-4o-mini' },
         { providerId: 'groq', model: 'llama-3.3-70b-versatile' },
         { providerId: 'cerebras', model: 'llama-3.3-70b' },
@@ -58,6 +58,16 @@ export function getProfileRouteChain(profile: RoutingProfileName): ProfileRouteS
         { providerId: 'ollama', model: 'llama3' },
         { providerId: 'xai', model: 'grok-3-mini' },
         { providerId: 'opensource', model: 'openai' },
+      ];
+    case 'vedere':
+      return [
+        { providerId: 'gemini', model: 'gemini-3.5-flash-lite' },
+        { providerId: 'gemini', model: 'gemini-3.8-flash' },
+        { providerId: 'groq', model: 'meta-llama/llama-4-scout-17b-16e-instruct' },
+        { providerId: 'mistral', model: 'pixtral-12b-2409' },
+        { providerId: 'github', model: 'openai/gpt-4o-mini' },
+        { providerId: 'openrouter', model: 'openai/gpt-4o-mini' },
+        { providerId: 'openai', model: 'gpt-4o-mini' },
       ];
     case 'poze':
       return [
@@ -167,9 +177,9 @@ export function getStickySessionAi(
     }
     if (stickySessions.size > 500) {
       const oldest = Array.from(stickySessions.entries()).sort((a, b) => a[1].lastActiveAt - b[1].lastActiveAt);
-      const drop = stickySessions.size - 500;
-      for (let i = 0; i < drop; i++) {
-        if (oldest[i][0] !== conversationKey) stickySessions.delete(oldest[i][0]);
+      for (const [k] of oldest) {
+        if (stickySessions.size <= 500) break;
+        if (k !== conversationKey) stickySessions.delete(k);
       }
     }
   }

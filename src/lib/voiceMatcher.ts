@@ -33,23 +33,39 @@ function computeLocalAudioFingerprint(audioBuffer: Buffer): { hash: number; leng
 export async function setOwnerVoiceFingerprint(audioBuffer: Buffer): Promise<string> {
   const { hash, length } = computeLocalAudioFingerprint(audioBuffer);
   ownerVoiceFingerprint = `fp-${hash}-${length}`;
+  let ok = false;
   try {
-    const ok = await setSetting('owner_voice_fingerprint', ownerVoiceFingerprint);
-    lastVoicePersistOk = ok !== false;
+    ok = (await setSetting('owner_voice_fingerprint', ownerVoiceFingerprint)) !== false;
   } catch {
-    lastVoicePersistOk = false;
+    ok = false;
   }
+  lastVoicePersistOk = ok;
   return ownerVoiceFingerprint;
 }
 
-export async function clearOwnerVoiceFingerprint(): Promise<void> {
-  ownerVoiceFingerprint = null;
+export async function setOwnerVoiceFingerprintWithStatus(audioBuffer: Buffer): Promise<{ fingerprint: string; persistOk: boolean }> {
+  const { hash, length } = computeLocalAudioFingerprint(audioBuffer);
+  ownerVoiceFingerprint = `fp-${hash}-${length}`;
+  let persistOk = false;
   try {
-    const ok = await setSetting('owner_voice_fingerprint', '');
-    lastVoicePersistOk = ok !== false;
+    persistOk = (await setSetting('owner_voice_fingerprint', ownerVoiceFingerprint)) !== false;
   } catch {
-    lastVoicePersistOk = false;
+    persistOk = false;
   }
+  lastVoicePersistOk = persistOk;
+  return { fingerprint: ownerVoiceFingerprint, persistOk };
+}
+
+export async function clearOwnerVoiceFingerprint(): Promise<boolean> {
+  ownerVoiceFingerprint = null;
+  let persistOk = false;
+  try {
+    persistOk = (await setSetting('owner_voice_fingerprint', '')) !== false;
+  } catch {
+    persistOk = false;
+  }
+  lastVoicePersistOk = persistOk;
+  return persistOk;
 }
 
 export function hasOwnerVoiceFingerprint(): boolean {
@@ -92,14 +108,16 @@ export function verifyIncomingVoice(audioBuffer: Buffer): {
   };
 }
 
-export async function setUltronVoiceMode(enabled: boolean): Promise<void> {
+export async function setUltronVoiceMode(enabled: boolean): Promise<boolean> {
   ultronVoiceMode = enabled;
+  let persistOk = false;
   try {
-    const ok = await setSetting('ultron_voice_mode', enabled ? 'true' : 'false');
-    lastVoicePersistOk = ok !== false;
+    persistOk = (await setSetting('ultron_voice_mode', enabled ? 'true' : 'false')) !== false;
   } catch {
-    lastVoicePersistOk = false;
+    persistOk = false;
   }
+  lastVoicePersistOk = persistOk;
+  return persistOk;
 }
 
 export function isUltronVoiceModeEnabled(): boolean {

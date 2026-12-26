@@ -439,7 +439,9 @@ export function AutonomousTeamDashboard() {
       } else {
         setActionNotice(`⚠️ ${data.error || 'Necesită drepturi admin.'}`);
       }
-    } catch {}
+    } catch {
+      setActionNotice('❌ Eroare de rețea la schimbarea nivelului.');
+    }
   };
 
   const handleApproveProposal = async () => {
@@ -995,7 +997,11 @@ export function AutonomousTeamDashboard() {
                       if (res.success) {
                         setActionNotice('❌ Propunere respinsă de la catedră.');
                         fetchAllTeamData();
+                      } else {
+                        setActionNotice(`❌ Eroare la respingere: ${res.error || 'eșuat'}`);
                       }
+                    } catch (e: any) {
+                      setActionNotice(`❌ Eroare: ${e?.message || 'rețea'}`);
                     } finally {
                       setLoading(false);
                     }

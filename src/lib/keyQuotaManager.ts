@@ -46,6 +46,26 @@ const keyQuotaMap = new Map<string, QuotaEntry>();
 let persistChain: Promise<any> = Promise.resolve();
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let initialized = false;
+let lastPruneAt = 0;
+
+export function pruneStaleKeyQuotaEntries(now: number = Date.now(), force: boolean = false): number {
+  if (!force && now - lastPruneAt < 60 * 60_000 && keyQuotaMap.size <= 300) return 0;
+  lastPruneAt = now;
+  let removed = 0;
+  for (const [k, entry] of keyQuotaMap.entries()) {
+    rollWindowsIfNeeded(entry, now);
+    const isStale =
+      entry.reqDay === 0 &&
+      entry.tokDay === 0 &&
+      entry.cooldownUntil <= now &&
+      now - Math.max(entry.lastMinReset, entry.lastDayReset) > 7 * 86_400_000;
+    if (isStale) {
+      keyQuotaMap.delete(k);
+      removed += 1;
+    }
+  }
+  return removed;
+}
 
 /**
  * Masks an API key using a one-way truncated SHA-256 fingerprint WITHOUT exposing
@@ -131,6 +151,7 @@ export async function flushKeyQuotasToDb(): Promise<boolean> {
 }
 
 function schedulePersist(): void {
+  pruneStaleKeyQuotaEntries();
   if (persistTimer) return;
   persistTimer = setTimeout(() => {
     persistTimer = null;
@@ -459,6 +480,7 @@ export function getEarliestAiResetLabel(now: number = Date.now()): string | null
 }
 
 export function getKeyDiagnosticsList(now: number = Date.now()): KeyQuotaInfo[] {
+  pruneStaleKeyQuotaEntries(now);
   const out: KeyQuotaInfo[] = [];
   for (const entry of keyQuotaMap.values()) {
     rollWindowsIfNeeded(entry, now);

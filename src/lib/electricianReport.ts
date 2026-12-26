@@ -32,8 +32,13 @@ export interface ElectricianReport {
   materials: ElectricianMaterialItem[];
   observations: string;
   photos: ElectricianPhotoItem[];
+  idempotencyKey?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ElectricianPhotoItemWithKey extends ElectricianPhotoItem {
+  idempotencyKey?: string;
 }
 
 let reports: ElectricianReport[] = [];
@@ -85,6 +90,35 @@ function cleanPhotos(raw: unknown): ElectricianPhotoItem[] {
       addedAt: typeof p.addedAt === 'string' ? p.addedAt : new Date().toISOString(),
     }))
     .slice(0, 12);
+}
+
+function cleanPhotosStrict(raw: unknown): ElectricianPhotoItem[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    throw new Error('Lista de poze trebuie să fie un array.');
+  }
+  if (raw.length > 12) {
+    throw new Error('Un raport poate avea cel mult 12 poze.');
+  }
+  return raw.map((p: any, idx: number) => {
+    if (!p || typeof p.dataUrl !== 'string' || !p.dataUrl.startsWith('data:image/')) {
+      throw new Error(`Poza #${idx + 1} are format invalid (așteptat data:image/...).`);
+    }
+    if (p.dataUrl.length > 2_500_000) {
+      throw new Error(`Poza #${idx + 1} este prea mare (maxim ~1.8 MB / 2.5M caractere).`);
+    }
+    const item: ElectricianPhotoItemWithKey = {
+      id: typeof p.id === 'string' && p.id.trim() ? p.id.trim().slice(0, 40) : `ph-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      caption: cleanText(p.caption, 140),
+      mimeType: cleanText(p.mimeType || 'image/jpeg', 40),
+      dataUrl: p.dataUrl,
+      addedAt: typeof p.addedAt === 'string' ? p.addedAt : new Date().toISOString(),
+    };
+    if (typeof p.idempotencyKey === 'string' && p.idempotencyKey.trim()) {
+      item.idempotencyKey = p.idempotencyKey.trim().slice(0, 80);
+    }
+    return item;
+  });
 }
 
 let lastPersistOk = true;
@@ -153,7 +187,19 @@ export function getElectricianReportByNumberOrId(numOrId: number | string): Elec
   return reports.find((r) => r.id === idStr) || null;
 }
 
-export async function createElectricianReport(input: Partial<ElectricianReport> = {}): Promise<ElectricianReport> {
+export async function createElectricianReportWithStatus(
+  input: Partial<ElectricianReport> & { idempotencyKey?: string } = {}
+): Promise<{ report: ElectricianReport; persistOk: boolean; deduplicated: boolean }> {
+  const idemKey = typeof input.idempotencyKey === 'string' && input.idempotencyKey.trim()
+    ? input.idempotencyKey.trim().slice(0, 80)
+    : undefined;
+  if (idemKey) {
+    const existing = reports.find((r) => r.idempotencyKey === idemKey);
+    if (existing) {
+      return { report: { ...existing }, persistOk: lastPersistOk, deduplicated: true };
+    }
+  }
+  const validatedPhotos = input.photos !== undefined ? cleanPhotosStrict(input.photos) : [];
   const todayRo = getRomaniaClockSnapshot().dateKey;
   const nowIso = new Date().toISOString();
   const num = nextReportNumber++;
@@ -169,22 +215,33 @@ export async function createElectricianReport(input: Partial<ElectricianReport> 
     preparedBy: cleanText(input.preparedBy || 'Alexandru', 100),
     materials: cleanMaterials(input.materials),
     observations: cleanText(input.observations, 800),
-    photos: cleanPhotos(input.photos),
+    photos: validatedPhotos,
+    ...(idemKey ? { idempotencyKey: idemKey } : {}),
     createdAt: nowIso,
     updatedAt: nowIso,
   };
   reports.unshift(report);
   reports = reports.slice(0, 200);
-  await persistReports();
+  const persistOk = await persistReports();
+  return { report: { ...report }, persistOk, deduplicated: false };
+}
+
+export async function createElectricianReport(
+  input: Partial<ElectricianReport> & { idempotencyKey?: string } = {}
+): Promise<ElectricianReport> {
+  const { report } = await createElectricianReportWithStatus(input);
   return report;
 }
 
-export async function updateElectricianReport(
+export async function updateElectricianReportWithStatus(
   numOrId: number | string,
   patch: Partial<ElectricianReport>
-): Promise<ElectricianReport | null> {
+): Promise<{ report: ElectricianReport | null; persistOk: boolean }> {
   const target = getElectricianReportByNumberOrId(numOrId);
-  if (!target) return null;
+  if (!target) return { report: null, persistOk: true };
+  if (patch.photos !== undefined) {
+    target.photos = cleanPhotosStrict(patch.photos);
+  }
   if (patch.date !== undefined) target.date = cleanText(patch.date, 20);
   if (patch.beneficiary !== undefined) target.beneficiary = cleanText(patch.beneficiary, 120);
   if (patch.location !== undefined) target.location = cleanText(patch.location, 160);
@@ -194,10 +251,17 @@ export async function updateElectricianReport(
   if (patch.preparedBy !== undefined) target.preparedBy = cleanText(patch.preparedBy, 100);
   if (patch.materials !== undefined) target.materials = cleanMaterials(patch.materials);
   if (patch.observations !== undefined) target.observations = cleanText(patch.observations, 800);
-  if (patch.photos !== undefined) target.photos = cleanPhotos(patch.photos);
   target.updatedAt = new Date().toISOString();
-  await persistReports();
-  return { ...target };
+  const persistOk = await persistReports();
+  return { report: { ...target }, persistOk };
+}
+
+export async function updateElectricianReport(
+  numOrId: number | string,
+  patch: Partial<ElectricianReport>
+): Promise<ElectricianReport | null> {
+  const { report } = await updateElectricianReportWithStatus(numOrId, patch);
+  return report;
 }
 
 export async function addMaterialToReport(
@@ -231,31 +295,50 @@ export async function removeMaterialFromReport(
   return { ...target };
 }
 
-export async function attachPhotoToReport(
+export async function attachPhotoToReportWithStatus(
   numOrId: number | string,
-  photo: { caption?: string; mimeType: string; dataUrl: string }
-): Promise<ElectricianReport | null> {
+  photo: { caption?: string; mimeType: string; dataUrl: string; idempotencyKey?: string }
+): Promise<{ report: ElectricianReport | null; persistOk: boolean; deduplicated: boolean }> {
   const target = getElectricianReportByNumberOrId(numOrId);
-  if (!target) return null;
+  if (!target) return { report: null, persistOk: true, deduplicated: false };
   if (!photo.dataUrl || !photo.dataUrl.startsWith('data:image/')) {
     throw new Error('Format poză invalid (așteptat data:image/...).');
   }
   if (photo.dataUrl.length > 2_500_000) {
     throw new Error('Poza este prea mare (maxim ~1.8 MB / 2.5M caractere).');
   }
+  const idemKey = typeof photo.idempotencyKey === 'string' && photo.idempotencyKey.trim()
+    ? photo.idempotencyKey.trim().slice(0, 80)
+    : undefined;
+  if (idemKey) {
+    const existing = (target.photos as ElectricianPhotoItemWithKey[]).find((p) => p.idempotencyKey === idemKey);
+    if (existing) {
+      return { report: { ...target }, persistOk: lastPersistOk, deduplicated: true };
+    }
+  }
   if (target.photos.length >= 12) {
     throw new Error('Raportul are deja numărul maxim de 12 poze.');
   }
-  target.photos.push({
+  const newPhoto: ElectricianPhotoItemWithKey = {
     id: `ph-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     caption: cleanText(photo.caption || '', 140),
     mimeType: cleanText(photo.mimeType || 'image/jpeg', 40),
     dataUrl: photo.dataUrl,
     addedAt: new Date().toISOString(),
-  });
+    ...(idemKey ? { idempotencyKey: idemKey } : {}),
+  };
+  target.photos.push(newPhoto);
   target.updatedAt = new Date().toISOString();
-  await persistReports();
-  return { ...target };
+  const persistOk = await persistReports();
+  return { report: { ...target }, persistOk, deduplicated: false };
+}
+
+export async function attachPhotoToReport(
+  numOrId: number | string,
+  photo: { caption?: string; mimeType: string; dataUrl: string; idempotencyKey?: string }
+): Promise<ElectricianReport | null> {
+  const { report } = await attachPhotoToReportWithStatus(numOrId, photo);
+  return report;
 }
 
 export async function deleteElectricianReport(

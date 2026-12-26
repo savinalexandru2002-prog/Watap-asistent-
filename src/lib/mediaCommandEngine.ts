@@ -18,6 +18,7 @@ export interface MediaPhotoResult {
   caption: string;
   error?: string;
   alertMessage?: string;
+  recoveryMessage?: string;
 }
 
 export interface MediaVideoResult {
@@ -33,6 +34,7 @@ export interface MediaVideoResult {
   caption: string;
   error?: string;
   alertMessage?: string;
+  recoveryMessage?: string;
 }
 
 export interface MediaCommandDeps {
@@ -197,7 +199,7 @@ export async function generateOwnerPhoto(
   if (imgRes.ok && imgRes.buffer) {
     const provider = imgRes.providerId || 'poze';
     const model = imgRes.modelUsed || 'poze';
-    evaluateSmartRecovery({ scope: 'media_photo', summary: `Generarea de poze a revenit (${provider}).`, now: nowFn() });
+    const recovery = evaluateSmartRecovery({ scope: 'media_photo', summary: `Generarea de poze a revenit (${provider}).`, now: nowFn() });
     // routeImageGeneration already records the audit entry when used directly; avoid double logging
     if (!usedDefaultRouter) {
       recordAnswerAudit({ provider, model, durationMs, statusCode: 200, profile: 'poze' });
@@ -212,6 +214,7 @@ export async function generateOwnerPhoto(
       durationMs,
       statusCode: 200,
       caption: `🖼️ Poză generată (${provider} · ${model}, ${durationMs}ms)\nDescriere: ${safeDesc.slice(0, 180)}`,
+      recoveryMessage: recovery.shouldNotify ? recovery.message : undefined,
     };
   }
 
@@ -299,7 +302,7 @@ export async function generateOwnerVideo(
         const durationMs = Date.now() - t0;
         const provider = realRes.providerId || 'video-gen';
         const model = realRes.modelUsed || 'video-model';
-        evaluateSmartRecovery({ scope: 'media_video', summary: `Generarea video a revenit (${provider}).`, now: nowFn() });
+        const recovery = evaluateSmartRecovery({ scope: 'media_video', summary: `Generarea video a revenit (${provider}).`, now: nowFn() });
         recordAnswerAudit({ provider, model, durationMs, statusCode: realRes.statusCode || 200, profile: 'poze' });
         recordFactJournal('Media', 'video:real', `Video real generat via ${provider} (${durationMs}ms).`);
         return {
@@ -313,14 +316,19 @@ export async function generateOwnerVideo(
           durationMs,
           statusCode: 200,
           caption: `🎬 Video real generat (${provider} · ${model}, ${durationMs}ms)\nDescriere: ${effectiveDesc.slice(0, 180)}`,
+          recoveryMessage: recovery.shouldNotify ? recovery.message : undefined,
         };
       }
       if (realRes && !realRes.ok) {
         const failCode = realRes.statusCode || 503;
-        realVideoFailNote = ` (furnizor video real indisponibil: HTTP ${failCode})`;
+        const provName = realRes.providerId || 'video-gen';
+        realVideoFailNote = ` (furnizor video real ${provName} indisponibil: HTTP ${failCode})`;
+        recordFactJournal('Media', 'video:real-eroare', `${provName} HTTP ${failCode}: ${redactSecretsBeforeAi(realRes.error || 'indisponibil').slice(0, 160)}`);
       }
     } catch (err: any) {
-      realVideoFailNote = ` (eroare video real: ${redactSecretsBeforeAi(err?.message || 'eroare')})`;
+      const safeErr = redactSecretsBeforeAi(err?.message || 'eroare').slice(0, 160);
+      realVideoFailNote = ` (eroare video real: ${safeErr})`;
+      recordFactJournal('Media', 'video:real-eroare', `excepție video real: ${safeErr}`);
     }
   }
 
@@ -395,7 +403,7 @@ export async function generateOwnerVideo(
     });
     const durationMs = Date.now() - t0;
     if (clip && clip.buffer) {
-      evaluateSmartRecovery({ scope: 'media_video', summary: `Generarea de video compus a revenit (${lastProvider}).`, now: nowFn() });
+      const recovery = evaluateSmartRecovery({ scope: 'media_video', summary: `Generarea de video compus a revenit (${lastProvider}).`, now: nowFn() });
       // Write exactly ONE audit entry per video generation when routeImageGeneration hasn't already written one
       if (!frameAlreadyAudited) {
         recordAnswerAudit({
@@ -418,6 +426,7 @@ export async function generateOwnerVideo(
         durationMs,
         statusCode: 200,
         caption: `🎞️ ${clip.engine} (nu este video AI real${realVideoFailNote}) · cadru: ${framesCollected[0].engine} · ${durationMs}ms\nDescriere: ${effectiveDesc.slice(0, 180)}`,
+        recoveryMessage: recovery.shouldNotify ? recovery.message : undefined,
       };
     }
     throw new Error('ffmpeg/encoder nu a produs buffer video');

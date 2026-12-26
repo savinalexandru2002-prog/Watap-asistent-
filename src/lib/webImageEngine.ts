@@ -2064,6 +2064,8 @@ export async function createCustomFallbackImageJpeg(options: {
         const msg = String(err?.message || err);
         if (/429|quota|rate|resource_exhausted/i.test(msg)) {
           recordKeyCooldown('gemini', modelName, activeGeminiKey, 'HTTP 429', 60);
+        } else if (/\b(401|403)\b|api_key_invalid|permission_denied|unauthorized/i.test(msg)) {
+          recordKeyCooldown('gemini', modelName, activeGeminiKey, 'HTTP 401/403', 300);
         }
         if (msg.includes('404') || msg.includes('NOT_FOUND')) {
           continue;

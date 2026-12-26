@@ -199,7 +199,11 @@ export function ElectricianReportPanel() {
     const reader = new FileReader();
     reader.onload = async () => {
       const dataUrl = typeof reader.result === 'string' ? reader.result : '';
-      if (!dataUrl.startsWith('data:image/')) return;
+      if (!dataUrl.startsWith('data:image/')) {
+        setNoticeIsError(true);
+        setNotice('Fișier invalid: selectează o imagine (JPEG/PNG/WebP).');
+        return;
+      }
       setNoticeIsError(false);
       try {
         const res = await authedFetch(`/api/reports/${encodeURIComponent(active.id)}/photos`, {
@@ -214,7 +218,9 @@ export function ElectricianReportPanel() {
           return;
         }
         setActive(d.report);
-        setNotice('Poză atașată raportului.');
+        if (typeof d.whatsappText === 'string') setWhatsappText(d.whatsappText);
+        await loadReports();
+        setNotice(d.persistOk === false ? 'Poză atașată doar local (verifică baza de date).' : 'Poză atașată raportului.');
       } catch {
         setNoticeIsError(true);
         setNotice('Eroare rețea la atașarea pozei.');
@@ -261,6 +267,12 @@ export function ElectricianReportPanel() {
   };
 
   const handlePrint = () => {
+    if (!active) return;
+    if (showList) {
+      setShowList(false);
+      setTimeout(() => window.print(), 80);
+      return;
+    }
     window.print();
   };
 

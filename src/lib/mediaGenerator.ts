@@ -6,6 +6,7 @@ import sharp from 'sharp';
 import type { GoogleGenAI } from '@google/genai';
 import { createCustomFallbackImageJpeg } from './webImageEngine.ts';
 import { isKeyAvailable, recordKeyUsage, recordKeyCooldown, estimateTokensFromStrings } from './keyQuotaManager.ts';
+import { recordAnswerAudit } from './actionFactJournal.ts';
 
 export interface GeneratedAudioResult {
   buffer: Buffer;
@@ -85,6 +86,7 @@ async function generateRawSpeechFile(
   // 1. Real configured AI TTS (OpenAI tts-1 when OPENAI_API_KEY is configured)
   const openAiKey = (process.env.OPENAI_API_KEY || '').trim();
   if (openAiKey && isKeyAvailable('openai', 'tts-1', openAiKey)) {
+    const t0 = Date.now();
     try {
       const res = await fetch('https://api.openai.com/v1/audio/speech', {
         method: 'POST',
@@ -105,22 +107,27 @@ async function generateRawSpeechFile(
         const buf = Buffer.from(await res.arrayBuffer());
         if (buf.length > 256) {
           fs.writeFileSync(mp3Path, buf);
+          recordAnswerAudit({ provider: 'openai', model: 'tts-1', durationMs: Date.now() - t0, statusCode: 200, profile: 'rapid' });
           return { filePath: mp3Path, engine: 'OpenAI TTS-1' };
         }
+        recordAnswerAudit({ provider: 'openai', model: 'tts-1', durationMs: Date.now() - t0, statusCode: 502, profile: 'rapid' });
         ttsErrors.push('OpenAI TTS răspuns gol');
       } else {
-        if (res.status === 429) {
-          recordKeyCooldown('openai', 'tts-1', openAiKey, 'HTTP 429', 60);
+        if (res.status === 429 || res.status === 401 || res.status === 403) {
+          recordKeyCooldown('openai', 'tts-1', openAiKey, `HTTP ${res.status}`, res.status === 429 ? 60 : 300);
         }
+        recordAnswerAudit({ provider: 'openai', model: 'tts-1', durationMs: Date.now() - t0, statusCode: res.status, profile: 'rapid' });
         ttsErrors.push(`OpenAI TTS HTTP ${res.status}`);
       }
     } catch (err: any) {
       recordKeyUsage('openai', 'tts-1', openAiKey, estimateTokensFromStrings(cleanText, ''));
+      recordAnswerAudit({ provider: 'openai', model: 'tts-1', durationMs: Date.now() - t0, statusCode: 500, profile: 'rapid' });
       ttsErrors.push(`OpenAI TTS ${err?.message || 'timeout'}`);
     }
   }
 
   // 2. Fallback Google Romanian TTS (only when network returns real audio bytes)
+  const gT0 = Date.now();
   const chunks = splitSpeechChunks(cleanText, 175);
   const mp3Parts: Buffer[] = [];
   for (const chunk of chunks) {
@@ -133,6 +140,8 @@ async function generateRawSpeechFile(
       signal: AbortSignal.timeout(12000),
     });
     if (!res.ok) {
+      recordKeyUsage('google-tts', 'translate_tts', 'public', estimateTokensFromStrings(chunk, ''));
+      recordAnswerAudit({ provider: 'google-tts', model: 'translate_tts-ro', durationMs: Date.now() - gT0, statusCode: res.status, profile: 'rapid' });
       const prefix = ttsErrors.length > 0 ? `${ttsErrors.join(', ')}, ` : '';
       throw new Error(`${prefix}Google TTS HTTP ${res.status}`);
     }
@@ -141,6 +150,7 @@ async function generateRawSpeechFile(
   }
 
   if (mp3Parts.length === 0) {
+    recordAnswerAudit({ provider: 'google-tts', model: 'translate_tts-ro', durationMs: Date.now() - gT0, statusCode: 502, profile: 'rapid' });
     const prefix = ttsErrors.length > 0 ? `${ttsErrors.join(', ')}, ` : '';
     throw new Error(`${prefix}niciun motor TTS nu a returnat audio real`);
   }
@@ -159,6 +169,8 @@ async function generateRawSpeechFile(
     await execBinary('ffmpeg', ['-y', '-f', 'concat', '-safe', '0', '-i', listFile, '-c:a', 'libmp3lame', '-b:a', '64k', mp3Path]);
   }
 
+  recordKeyUsage('google-tts', 'translate_tts', 'public', estimateTokensFromStrings(cleanText, ''));
+  recordAnswerAudit({ provider: 'google-tts', model: 'translate_tts-ro', durationMs: Date.now() - gT0, statusCode: 200, profile: 'rapid' });
   return { filePath: mp3Path, engine: 'Google Romanian TTS' };
 }
 

@@ -696,8 +696,15 @@ async function callOpenAICompatibleDetailed(
     const learned = learnRateLimitFromHeaders(providerId, model, keyVal, res.headers, res.status);
     if (!res.ok) {
       recordKeyUsage(providerId, model, keyVal, estimateTokensFromStrings(safePrompt, ''));
-      if (res.status === 429) {
-        recordKeyCooldown(providerId, model, keyVal, `HTTP 429`, learned.retryAfterSeconds ?? 60, res.headers?.get?.('retry-after'));
+      if (res.status === 429 || res.status === 401 || res.status === 403) {
+        recordKeyCooldown(
+          providerId,
+          model,
+          keyVal,
+          `HTTP ${res.status}`,
+          learned.retryAfterSeconds ?? (res.status === 429 ? 60 : 300),
+          res.headers?.get?.('retry-after')
+        );
       }
       return { text: null, status: res.status, error: `HTTP ${res.status}`, attemptedCalls: 1 };
     }
@@ -759,8 +766,15 @@ async function callAnthropicDirectDetailed(
     const learned = learnRateLimitFromHeaders('claude', model, apiKey, res.headers, res.status);
     if (!res.ok) {
       recordKeyUsage('claude', model, apiKey, estimateTokensFromStrings(safePrompt, ''));
-      if (res.status === 429) {
-        recordKeyCooldown('claude', model, apiKey, 'HTTP 429', learned.retryAfterSeconds ?? 60, res.headers?.get?.('retry-after'));
+      if (res.status === 429 || res.status === 401 || res.status === 403) {
+        recordKeyCooldown(
+          'claude',
+          model,
+          apiKey,
+          `HTTP ${res.status}`,
+          learned.retryAfterSeconds ?? (res.status === 429 ? 60 : 300),
+          res.headers?.get?.('retry-after')
+        );
       }
       return { text: null, status: res.status, error: `HTTP ${res.status}`, attemptedCalls: 1 };
     }
@@ -808,8 +822,8 @@ export async function callOllamaApiDetailed(
     });
     recordKeyUsage('ollama', targetModel, host, estimateTokensFromStrings(safePrompt, ''));
     if (!res.ok) {
-      if (res.status === 429) {
-        recordKeyCooldown('ollama', targetModel, host, 'HTTP 429', 60, res.headers?.get?.('retry-after'));
+      if (res.status === 429 || res.status === 401 || res.status === 403) {
+        recordKeyCooldown('ollama', targetModel, host, `HTTP ${res.status}`, res.status === 429 ? 60 : 300, res.headers?.get?.('retry-after'));
       }
       return { text: null, status: res.status, error: `HTTP ${res.status}`, attemptedCalls: 1 };
     }
@@ -2191,99 +2205,86 @@ export async function executeAiRotationChain(
     };
   }
 
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  // Single pass over configured candidates — never wipe cooldowns or retry a second pass automatically
+  const attemptsLog: Array<{ providerId: string; status?: number; error?: string }> = [];
+
+  for (const cand of candidates) {
     if (typeof maxBudgetCalls === 'number' && totalAttemptedCalls >= maxBudgetCalls) {
       break;
     }
-    if (attempt === 2) {
-      await new Promise((r) => setTimeout(r, 1000));
-      for (const [id, entry] of providerCooldownMap.entries()) {
-        if (!entry.code.includes('401') && !entry.code.includes('403')) {
-          providerCooldownMap.delete(id);
-        }
-      }
+    if (!cand.configured) continue;
+    if (isProviderInCooldown(cand.id)) {
+      const info = getProviderCooldownInfo(cand.id);
+      attemptsLog.push({
+        providerId: cand.id,
+        error: `blocat temporar (${info?.code || 'cooldown'})`,
+      });
+      continue;
     }
-    const attemptsLog: Array<{ providerId: string; status?: number; error?: string }> = [];
 
-    for (const cand of candidates) {
-      if (typeof maxBudgetCalls === 'number' && totalAttemptedCalls >= maxBudgetCalls) {
-        break;
-      }
-      if (!cand.configured) continue;
-      if (isProviderInCooldown(cand.id)) {
-        const info = getProviderCooldownInfo(cand.id);
-        attemptsLog.push({
+    const remainingBudget =
+      typeof maxBudgetCalls === 'number' ? Math.max(0, Math.floor(maxBudgetCalls) - totalAttemptedCalls) : undefined;
+    if (typeof remainingBudget === 'number' && remainingBudget <= 0) {
+      break;
+    }
+
+    try {
+      const out = await cand.execute(remainingBudget);
+      const callCount = Math.max(0, Number(out.attemptedCalls ?? 1));
+      totalAttemptedCalls += callCount;
+      if (out.text && out.text.trim()) {
+        markProviderTestResult(cand.id, true);
+        return {
+          ok: true,
+          text: out.text.trim(),
+          modelUsed: out.modelUsed,
           providerId: cand.id,
-          error: `blocat temporar (${info?.code || 'cooldown'})`,
-        });
+          attemptedCalls: totalAttemptedCalls,
+          attemptsLog,
+        };
+      }
+
+      const errText = sanitizeProviderError(out.error || (out.status ? `HTTP ${out.status}` : 'fără răspuns'));
+      if (callCount === 0) {
+        // Skipped due to fresh negative cache or budget cap — keep original cached timestamp untouched
+        attemptsLog.push({ providerId: cand.id, status: out.status, error: errText });
         continue;
       }
 
-      const remainingBudget =
-        typeof maxBudgetCalls === 'number' ? Math.max(0, Math.floor(maxBudgetCalls) - totalAttemptedCalls) : undefined;
-      if (typeof remainingBudget === 'number' && remainingBudget <= 0) {
-        break;
+      const codeNum = out.status;
+      const isTimeout = errText.toLowerCase().includes('timeout');
+      const explicitCode = codeNum ? `HTTP ${codeNum}` : isTimeout ? 'timeout' : extractErrorCodeFromMessage(errText);
+      const isCooldownCode = codeNum === 429 || codeNum === 401 || codeNum === 403 || codeNum === 404 || (cand.id === 'opensource' && codeNum === 400) || isTimeout;
+      if (isCooldownCode) {
+        const blockMs = codeNum === 401 || codeNum === 403 ? 5 * 60_000 : cooldownDurationMs;
+        setProviderCooldown(cand.id, explicitCode || 'timeout', errText, blockMs);
       }
-
-      try {
-        const out = await cand.execute(remainingBudget);
-        const callCount = Math.max(0, Number(out.attemptedCalls ?? 1));
-        totalAttemptedCalls += callCount;
-        if (out.text && out.text.trim()) {
-          markProviderTestResult(cand.id, true);
-          return {
-            ok: true,
-            text: out.text.trim(),
-            modelUsed: out.modelUsed,
-            providerId: cand.id,
-            attemptedCalls: totalAttemptedCalls,
-            attemptsLog,
-          };
-        }
-
-        const errText = sanitizeProviderError(out.error || (out.status ? `HTTP ${out.status}` : 'fără răspuns'));
-        if (callCount === 0) {
-          // Skipped due to fresh negative cache or budget cap — keep original cached timestamp untouched
-          attemptsLog.push({ providerId: cand.id, status: out.status, error: errText });
-          continue;
-        }
-
-        const codeNum = out.status;
-        const isTimeout = errText.toLowerCase().includes('timeout');
-        const explicitCode = codeNum ? `HTTP ${codeNum}` : isTimeout ? 'timeout' : extractErrorCodeFromMessage(errText);
-        const isCooldownCode = codeNum === 429 || codeNum === 401 || codeNum === 403 || codeNum === 404 || (cand.id === 'opensource' && codeNum === 400) || isTimeout;
-        if (isCooldownCode) {
-          const blockMs = codeNum === 401 || codeNum === 403 ? 5 * 60_000 : cooldownDurationMs;
-          setProviderCooldown(cand.id, explicitCode || 'timeout', errText, blockMs);
-        }
-        markProviderTestResult(cand.id, false, errText, explicitCode);
-        attemptsLog.push({ providerId: cand.id, status: codeNum, error: errText });
-      } catch (err: any) {
-        const errCallCount = Math.max(0, Number(err?.attemptedCalls ?? 1));
-        totalAttemptedCalls += errCallCount;
-        const msg = sanitizeProviderError(err?.message || String(err));
-        const codeMatch = msg.match(/\b(400|401|402|403|429|404)\b/);
-        const extractedCode = codeMatch ? `HTTP ${codeMatch[1]}` : (msg.toLowerCase().includes('timeout') ? 'timeout' : 'eșuat');
-        const isCooldownErr =
-          msg.includes('429') ||
-          msg.includes('401') ||
-          msg.includes('403') ||
-          msg.includes('404') ||
-          msg.toLowerCase().includes('timeout');
-        if (isCooldownErr) {
-          const blockMs = extractedCode === 'HTTP 401' || extractedCode === 'HTTP 403' ? 5 * 60_000 : cooldownDurationMs;
-          setProviderCooldown(cand.id, extractedCode, msg, blockMs);
-        }
-        if (errCallCount > 0) {
-          markProviderTestResult(cand.id, false, msg, extractedCode);
-        }
-        attemptsLog.push({ providerId: cand.id, error: msg });
+      markProviderTestResult(cand.id, false, errText, explicitCode);
+      attemptsLog.push({ providerId: cand.id, status: codeNum, error: errText });
+    } catch (err: any) {
+      const errCallCount = Math.max(0, Number(err?.attemptedCalls ?? 1));
+      totalAttemptedCalls += errCallCount;
+      const msg = sanitizeProviderError(err?.message || String(err));
+      const codeMatch = msg.match(/\b(400|401|402|403|429|404)\b/);
+      const extractedCode = codeMatch ? `HTTP ${codeMatch[1]}` : (msg.toLowerCase().includes('timeout') ? 'timeout' : 'eșuat');
+      const isCooldownErr =
+        msg.includes('429') ||
+        msg.includes('401') ||
+        msg.includes('403') ||
+        msg.includes('404') ||
+        msg.toLowerCase().includes('timeout');
+      if (isCooldownErr) {
+        const blockMs = extractedCode === 'HTTP 401' || extractedCode === 'HTTP 403' ? 5 * 60_000 : cooldownDurationMs;
+        setProviderCooldown(cand.id, extractedCode, msg, blockMs);
       }
+      if (errCallCount > 0) {
+        markProviderTestResult(cand.id, false, msg, extractedCode);
+      }
+      attemptsLog.push({ providerId: cand.id, error: msg });
     }
-
-    lastAttemptsLog = attemptsLog;
   }
 
+  lastAttemptsLog = attemptsLog;
   return { ok: false, attemptedCalls: totalAttemptedCalls, attemptsLog: lastAttemptsLog };
 }
 
@@ -3343,11 +3344,11 @@ export async function routeVisionAnalysis(params: {
     },
   ];
 
-  // Strictly follow ONLY the 'poze' routing profile from routingProfiles.ts (no extra providers outside the chain)
-  const pozeOrder = getProfileProviderOrder('poze');
+  // Strictly follow the 'vedere' routing profile from routingProfiles.ts (includes Gemini, Groq, Mistral, GitHub, OpenRouter, OpenAI vision)
+  const visionOrder = getProfileProviderOrder('vedere');
   const orderedCandidates = candidates
-    .filter((c) => pozeOrder.includes(c.id))
-    .sort((a, b) => pozeOrder.indexOf(a.id) - pozeOrder.indexOf(b.id));
+    .filter((c) => visionOrder.includes(c.id))
+    .sort((a, b) => visionOrder.indexOf(a.id) - visionOrder.indexOf(b.id));
 
   for (const cand of orderedCandidates) {
     if (!cand.configured) continue;
@@ -3367,7 +3368,7 @@ export async function routeVisionAnalysis(params: {
           model: res.modelUsed,
           durationMs,
           statusCode: res.status || 200,
-          profile: 'poze',
+          profile: 'vedere',
         });
         return {
           ok: true,
@@ -3383,7 +3384,7 @@ export async function routeVisionAnalysis(params: {
         model: res.modelUsed,
         durationMs,
         statusCode: res.status || 500,
-        profile: 'poze',
+        profile: 'vedere',
       });
       if (res.status === 429 || res.status === 401 || res.status === 403) {
         setProviderCooldown(cand.id, code || 'HTTP error', res.error || 'failed', res.status === 429 ? 60_000 : 300_000);
@@ -3398,7 +3399,7 @@ export async function routeVisionAnalysis(params: {
         model: `${cand.id}-vision`,
         durationMs,
         statusCode: 500,
-        profile: 'poze',
+        profile: 'vedere',
       });
       markProviderTestResult(cand.id, false, msg, extractErrorCodeFromMessage(msg));
       attemptsLog.push({ providerId: cand.id, error: msg });
@@ -3411,7 +3412,7 @@ export async function routeVisionAnalysis(params: {
     text: null,
     error:
       configuredCount === 0
-        ? `Niciun AI cu vedere din profilul „poze” (${pozeOrder.join(', ')}) nu este configurat.`
+        ? `Niciun AI cu vedere din profilul „vedere” (${visionOrder.join(', ')}) nu este configurat.`
         : attemptsLog.map((a) => `${a.providerId}: ${a.error || a.status || 'eșuat'}`).join('; '),
     attemptsLog,
   };
@@ -3744,10 +3745,19 @@ export async function routeAudioTranscription(params: {
       });
       continue;
     }
+    const t0 = Date.now();
     try {
       const res = await cand.execute();
+      const durationMs = Date.now() - t0;
       if (res.text) {
         markProviderTestResult(cand.id, true, undefined, 'HTTP 200');
+        recordAnswerAudit({
+          provider: cand.id,
+          model: res.modelUsed,
+          durationMs,
+          statusCode: res.status || 200,
+          profile: 'rapid',
+        });
         audioDiagBatch.push({
           providerId: cand.id,
           model: res.modelUsed,
@@ -3765,6 +3775,13 @@ export async function routeAudioTranscription(params: {
         };
       }
       const code = res.status ? `HTTP ${res.status}` : extractErrorCodeFromMessage(res.error) || 'eșuat';
+      recordAnswerAudit({
+        provider: cand.id,
+        model: res.modelUsed,
+        durationMs,
+        statusCode: res.status || 500,
+        profile: 'rapid',
+      });
       if (res.status === 429 || res.status === 401 || res.status === 403) {
         setProviderCooldown(cand.id, code, res.error || 'failed', res.status === 429 ? 60_000 : 300_000);
       }
@@ -3874,7 +3891,9 @@ export async function routeImageGeneration(params: {
         gemEntries.push({ client: geminiClientFactory(k), key: k });
       }
     }
-    if (gemEntries.length === 0 && params.ai) gemEntries.push({ client: params.ai });
+    if (gemEntries.length === 0 && geminiKeys.length === 0 && params.ai) {
+      gemEntries.push({ client: params.ai });
+    }
     if (gemEntries.length === 0 && geminiKeys.length > 0) {
       attemptsLog.push({ providerId: 'gemini-imagen', status: 429, error: 'cheie în pauză/cotă' });
       return null;

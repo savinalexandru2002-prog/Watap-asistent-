@@ -2456,6 +2456,14 @@ export default function App() {
             <h1 className="font-display text-sm sm:text-base font-semibold text-white truncate">
               {activeNav.label}
             </h1>
+            {roTimeLabel && (
+              <span
+                className="md:hidden font-mono text-[10px] text-slate-400 tabular-nums shrink-0 ml-1"
+                title="Ora oficială a României (Europe/Bucharest)"
+              >
+                🇷🇴 {roTimeLabel}
+              </span>
+            )}
           </div>
 
           {/* Zone 2: Quiet Unboxed Telemetry */}

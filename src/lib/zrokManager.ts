@@ -834,6 +834,11 @@ async function syncLocalEnvWithSettings(fallbackPort?: number): Promise<void> {
     if (!configuredToken) return;
 
     const localEnv = readLocalZrokEnv();
+    const tokenChanged = Boolean(localEnv && localEnv.zrokToken && localEnv.zrokToken !== configuredToken);
+    const pausedUntil = Math.max(zrokRetryAfterMs, Number(settings.authPauseUntilMs || 0));
+    if (!tokenChanged && pausedUntil > Date.now()) {
+      return;
+    }
     if (!localEnv || localEnv.zrokToken !== configuredToken) {
       pushZrokLog('Token Zrok actualizat detectat; se sincronizează mediul local cu noul token...');
       const resolvedFallback = Number.isFinite(fallbackPort) ? Number(fallbackPort) : Number(process.env.PORT || 3000);

@@ -265,8 +265,9 @@ export function evaluatePreAiMessageFilter(params: {
     return { allow: false, action: 'ignored', reason: 'Răspunsuri automate OPRITE.' };
   }
 
-  const night = isQuietHour(params.currentHour, params.quietFromHour, params.quietUntilHour);
-  if (night) {
+  const hasGlobalQuiet = params.quietFromHour !== params.quietUntilHour;
+  const globalNight = hasGlobalQuiet && isQuietHour(params.currentHour, params.quietFromHour, params.quietUntilHour);
+  if (globalNight) {
     if (!isVip) {
       return {
         allow: false,
@@ -281,7 +282,7 @@ export function evaluatePreAiMessageFilter(params: {
     };
   }
 
-  // Daytime rules
+  // Daytime rules — per-VIP quiet hours never bypass group @Alexandru gate during daytime
   if (params.isGroup) {
     if (!explicitMention) {
       return {

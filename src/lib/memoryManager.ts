@@ -250,9 +250,10 @@ export function appendContactConversationTurn(
     const entries = Array.from(map.entries()).sort(
       (a, b) => Date.parse(a[1].lastInteractionAt || '') - Date.parse(b[1].lastInteractionAt || '')
     );
-    const overflow = map.size - MAX_CONTACT_MEMORIES;
-    for (let i = 0; i < overflow; i++) {
-      if (entries[i][0] !== key) map.delete(entries[i][0]);
+    let idx = 0;
+    while (map.size > MAX_CONTACT_MEMORIES && idx < entries.length) {
+      if (entries[idx][0] !== key) map.delete(entries[idx][0]);
+      idx += 1;
     }
   }
 
@@ -831,7 +832,7 @@ export function sanitizeNonSecretBackupValue(value: unknown, depth: number = 0):
   if (depth > 8) return '[TRUNCATED]';
   if (value === null || value === undefined) return value;
   if (typeof value === 'string') {
-    return value
+    const preRedacted = value
       .replace(/\bAIza[0-9A-Za-z\-_]{20,}\b/g, '[REDACTED_KEY]')
       .replace(/\bAQ\.[0-9A-Za-z\-_]{20,}\b/g, '[REDACTED_KEY]')
       .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{20,}\b/g, '[REDACTED_TOKEN]')
@@ -839,6 +840,7 @@ export function sanitizeNonSecretBackupValue(value: unknown, depth: number = 0):
       .replace(/\bsk-(?:or-v1-)?[0-9A-Za-z\-_]{16,}\b/g, '[REDACTED_KEY]')
       .replace(/\bBearer\s+[0-9A-Za-z\-._~+/]+=*/gi, 'Bearer [REDACTED]')
       .replace(/\+\d{8,15}/g, '[REDACTED_PHONE]');
+    return redactSecretsBeforeAi(preRedacted);
   }
   if (typeof value === 'number' || typeof value === 'boolean') return value;
   if (Array.isArray(value)) {

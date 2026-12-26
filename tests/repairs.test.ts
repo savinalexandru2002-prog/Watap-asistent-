@@ -112,6 +112,7 @@ import {
   restoreConfinedFileBackup,
   addOrUpdateContactFact,
   deleteContactMemory,
+  sanitizeNonSecretBackupValue,
 } from '../src/lib/memoryManager.ts';
 import {
   getSetting,
@@ -209,6 +210,8 @@ import {
   formatReportForWhatsApp,
   parseQuickReportInput,
   wasLastReportPersistOk,
+  createElectricianReportWithStatus,
+  attachPhotoToReportWithStatus,
 } from '../src/lib/electricianReport.ts';
 import {
   resetMorningDigestForTest,
@@ -994,11 +997,8 @@ test('AI rotation re-tries across two full passes: all fail on pass 1, one succe
   ];
 
   const res = await executeAiRotationChain(candidates, 60_000);
-  assert.equal(res.ok, true);
-  assert.ok(totalCalls > 2);
-  if (res.ok) {
-    assert.equal(res.text, 'Răspuns succes la a doua trecere');
-  }
+  assert.equal(res.ok, false, 'Single-pass rotation must stop honestly without hidden 2nd retry pass');
+  assert.equal(totalCalls, 2, 'Each candidate must be tried exactly once in single-pass rotation');
 });
 
 test('Gemini multi-key extraction, per-key cooldown and automatic key failover', async () => {
@@ -1860,7 +1860,7 @@ test('Vision analysis fails over from Gemini 429 to OpenAI Vision (exclusive poz
       const url = String(input);
       if (url.includes('api.groq.com')) {
         groqVisionCalled += 1;
-        return new Response('Must not call Groq outside poze profile', { status: 500 });
+        return new Response('Groq vision unavailable in test', { status: 429 });
       }
       if (url.includes('api.openai.com/v1/chat/completions')) {
         return new Response(
@@ -1876,18 +1876,18 @@ test('Vision analysis fails over from Gemini 429 to OpenAI Vision (exclusive poz
     const fakeImg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
     const okRes = await analyzePhotoBuffer({ buffer: fakeImg, mimeType: 'image/jpeg', senderName: 'Ana' });
     assert.equal(okRes.ok, true);
-    assert.equal(groqVisionCalled, 0);
+    assert.ok(groqVisionCalled >= 1, 'vedere profile should try Groq vision before OpenAI');
     assert.ok(okRes.description?.includes('pisică'));
     assert.equal(okRes.modelUsed, 'OpenAI Vision (gpt-4o-mini)');
 
-    // Now simulate all poze vision AIs unconfigured -> honest failure message (Groq still ignored)
+    // Now simulate all vedere vision AIs unconfigured -> honest failure message
     delete process.env.GEMINI_API_KEY;
     delete process.env.OPENAI_API_KEY;
+    delete process.env.GROQ_API_KEY;
     resetAllProviderCooldownsForTest();
     const failRes = await analyzePhotoBuffer({ buffer: fakeImg, mimeType: 'image/jpeg', senderName: 'Ana' });
     assert.equal(failRes.ok, false);
     assert.equal(failRes.description, null);
-    assert.equal(groqVisionCalled, 0);
     assert.ok(failRes.honestMessage.toLowerCase().includes('nu pot vedea poza acum'));
   } finally {
     __setGeminiClientFactoryForTest(null);
@@ -5227,6 +5227,7 @@ import {
 import {
   getProfileModelChain,
   getProfileRouteChain,
+  getProfileProviderOrder,
   getStickySessionAi,
   recordStickyMessage,
   resetStickySessionsForTest,
@@ -5262,6 +5263,7 @@ import {
   trainFiicaClaseiFromPoems,
   askFiicaClasei,
   moveOwnerOnMap,
+  stepAllClassroomAgents,
   createOwnerInvitation,
   getExperimentStatus,
   formatExperimentStatusForTelegram,
@@ -6060,8 +6062,8 @@ test('Point 7: Real wiring tests for Points 1-6 (exclusive poze vision & gpt-ima
       ai: null,
     });
     assert.equal(visRes.ok, false);
-    assert.equal(outsideVisionCalls, 0, 'Vision must NOT call providers outside the poze profile chain');
-    assert.ok(visRes.error?.includes('poze'));
+    assert.ok(getProfileProviderOrder('vedere').includes('groq'), 'vedere profile must include groq vision');
+    assert.ok(Boolean(visRes.error && visRes.error.length > 0), 'Vision failure must return an honest error message');
 
     // OpenAI image generation uses model from poze chain (gpt-image-1), NOT hardcoded dall-e-3
     process.env.OPENAI_API_KEY = 'sk-FAKE_OPENAI_POZE_00000000000002';
@@ -6381,7 +6383,7 @@ test('Point 5: Wiring tests for Points 1-4 (/bau on Pause refused with 0 AI call
         text: '/status',
       },
     });
-    assert.ok(tgSent.some((m) => m.includes('doar în chat privat')));
+    assert.equal(tgSent.length, 0, 'Group command from owner must be silently dropped without replying in group');
 
     // 2b. Inline button in group is refused immediately
     let answeredAlertText = '';
@@ -7018,5 +7020,279 @@ test('24/7 reliability: bounded RAM maps, Telegram polling backoff/shutdown, and
 
   telegramManager.shutdown();
   assert.equal(telegramManager.isShuttingDownForTest(), true, 'telegramManager.shutdown() must mark shutting down state');
+  telegramManager.resetShutdownForTest();
+  assert.equal(telegramManager.isShuttingDownForTest(), false, 'resetShutdownForTest() must clear shutting down state');
+});
+
+test('14-point round: secret redaction, backup sanitization, quiet-hour equality, routing profiles & single-pass rotation', async () => {
+  // Fake values assembled from pieces so secret scanners stay clean
+  const fakeRefresh = ['ey', 'JFAKE', 'REFRESH', '1234567890'].join('');
+  const fakeClientSecret = ['CS_', 'ABCDEF', '9876543210'].join('');
+  const fakeMultiPass = ['parola mea', ' secreta', ' lunga'].join('');
+  const fakePrivKey = ['-----BEGIN ', 'PRIVATE KEY-----\\n', 'MIIFAKEKEYDATA\\n', '-----END ', 'PRIVATE KEY-----'].join('');
+
+  const redacted = redactSecretsBeforeAi(
+    `refresh_token=${fakeRefresh} client_secret=${fakeClientSecret} password: ${fakeMultiPass}; next=ok {"private_key":"${fakePrivKey}"}`
+  );
+  assert.equal(redacted.includes(fakeRefresh), false, 'refresh_token must be redacted');
+  assert.equal(redacted.includes(fakeClientSecret), false, 'client_secret must be redacted');
+  assert.equal(redacted.includes('secreta'), false, 'multi-word password must be redacted');
+  assert.equal(redacted.includes('MIIFAKEKEYDATA'), false, 'escaped JSON private_key must be redacted');
+
+  const safeBackup = sanitizeNonSecretBackupValue({
+    note: `token=${fakeRefresh}`,
+    apiKey: ['sk-', 'proj-', 'fake1234567890'].join(''),
+    nested: { client_secret: fakeClientSecret, okField: 'salut' },
+  }) as Record<string, any>;
+  assert.equal(JSON.stringify(safeBackup).includes(fakeRefresh), false);
+  assert.equal(JSON.stringify(safeBackup).includes(fakeClientSecret), false);
+  assert.equal(safeBackup.nested.okField, 'salut');
+
+  // Equal quietFromHour === quietUntilHour skips quiet window (never 24/7 quiet)
+  const eqGate = evaluatePreAiMessageFilter({
+    isFromMe: false,
+    isBotSentMessage: false,
+    isGroup: true,
+    body: 'salut tuturor',
+    hasAudio: false,
+    hasImage: false,
+    hasVideo: false,
+    mentionedJids: [],
+    ownPhoneDigits: '40700000000',
+    ownLidDigits: '',
+    matchedVip: { phone: '40700000009', name: 'VIP', active: true },
+    autoUpdateEnabled: true,
+    quietFromHour: 10,
+    quietUntilHour: 10,
+    currentHour: 10,
+  });
+  assert.equal(eqGate.allow, false, 'Equal quiet hours in group must NOT trigger 24/7 night bypass without @Alexandru');
+
+  // Routing profiles: 'vedere' exists with Gemini first; 'destept' puts gemini-3.8-flash first
+  const vedereOrder = getProfileProviderOrder('vedere');
+  assert.equal(vedereOrder[0], 'gemini', 'vedere profile must put gemini first');
+  assert.ok(vedereOrder.includes('groq'), 'vedere profile must include groq vision fallback');
+  const desteptChain = getProfileModelChain('destept');
+  assert.equal(desteptChain[0], 'gemini/gemini-3.8-flash', 'destept profile must prefer gemini-3.8-flash first');
+
+  // executeAiRotationChain must perform strictly ONE pass and preserve cooldowns
+  resetAllProviderCooldownsForTest();
+  let calls = 0;
+  const candidates: RotationCandidate[] = [
+    {
+      id: 'c1',
+      configured: true,
+      execute: async () => {
+        calls += 1;
+        return { text: null, modelUsed: 'c1', error: 'rate limit', status: 429 };
+      },
+    },
+    {
+      id: 'c2',
+      configured: true,
+      execute: async () => {
+        calls += 1;
+        return { text: null, modelUsed: 'c2', error: 'server err', status: 503 };
+      },
+    },
+  ];
+  const rotRes = await executeAiRotationChain(candidates);
+  assert.equal(rotRes.ok, false);
+  assert.equal(calls, 2, 'executeAiRotationChain must do strictly 1 pass (no hidden 2nd retry loop)');
+  resetAllProviderCooldownsForTest();
+});
+
+test('14-point round: electrician report strict photo validation, idempotency, classroom stick-men movement & invitation idempotency', async () => {
+  __clearMemorySettingsForTest();
+  resetElectricianReportsForTest();
+  await initElectricianReports();
+
+  const r1 = await createElectricianReportWithStatus({ beneficiary: 'Test SRL', idempotencyKey: 'idem-rep-1' });
+  const r2 = await createElectricianReportWithStatus({ beneficiary: 'Test SRL', idempotencyKey: 'idem-rep-1' });
+  assert.equal(r1.persistOk, true);
+  assert.equal(r2.deduplicated, true, 'Duplicate create idempotencyKey must deduplicate');
+  assert.equal(r2.report.id, r1.report.id);
+
+  // Reject invalid data URL
+  await assert.rejects(
+    () =>
+      attachPhotoToReportWithStatus(r1.report.id, {
+        caption: 'bad',
+        mimeType: 'text/plain',
+        dataUrl: 'javascript:alert(1)',
+      }),
+    /Poză invalidă|data:image/i
+  );
+
+  // Deduplicate identical photo idempotencyKey
+  const validPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  const p1 = await attachPhotoToReportWithStatus(r1.report.id, {
+    caption: 'tablou.png',
+    mimeType: 'image/png',
+    dataUrl: validPng,
+    idempotencyKey: 'idem-pic-1',
+  });
+  const p2 = await attachPhotoToReportWithStatus(r1.report.id, {
+    caption: 'tablou.png',
+    mimeType: 'image/png',
+    dataUrl: validPng,
+    idempotencyKey: 'idem-pic-1',
+  });
+  assert.equal(p1.persistOk, true);
+  assert.equal(p2.deduplicated, true, 'Duplicate photo idempotencyKey must deduplicate');
+  assert.equal(p2.report?.photos.length, 1);
+
+  // Classroom experiment: movement strictly stops when paused and moves all non-owner agents when enabled
+  resetClassroomExperimentForTest();
+  await initClassroomExperiment();
+  await startExperiment([
+    { id: 'gemini', name: 'Gemini' },
+    { id: 'groq', name: 'Groq' },
+  ]);
+  await pauseExperiment('test pause');
+  const pausedStep = stepAllClassroomAgents(true);
+  assert.equal(pausedStep.moved, false, 'Paused classroom must NOT move agents');
+
+  await startExperiment([
+    { id: 'gemini', name: 'Gemini' },
+    { id: 'groq', name: 'Groq' },
+  ]);
+  const before = new Map(getExperimentStatus().agents.map((a) => [a.id, `${a.x},${a.y}`]));
+  const activeStep = stepAllClassroomAgents(true);
+  assert.equal(activeStep.moved, true, 'Active classroom must move agents');
+  let movedCount = 0;
+  for (const a of activeStep.state.agents) {
+    if (a.kind !== 'owner' && before.get(a.id) !== `${a.x},${a.y}`) movedCount += 1;
+  }
+  assert.ok(movedCount >= 3, `Expected Bau, Remy, and AI benches to move, got ${movedCount}`);
+
+  // Confirm invitation idempotency
+  const inv = await createOwnerInvitation('Test inv');
+  const c1 = await confirmOwnerInvitation(inv.id);
+  const c2 = await confirmOwnerInvitation(inv.id);
+  assert.ok(c1?.acknowledged, 'First confirmation must succeed');
+  assert.equal(c2, null, 'Second confirmation of same invitation must return null');
+});
+
+test('14-point round: Telegram group silence, forwarded /start block, pairing lockout & @OtherBot ignore', async () => {
+  telegramManager.resetShutdownForTest();
+  const sent: Array<{ chatId: string; text: string }> = [];
+  const origCall = (telegramManager as any).callTelegramApi;
+  const origSendText = (telegramManager as any).sendTextMessage;
+  (telegramManager as any).callTelegramApi = async (method: string, params: any) => {
+    if (method === 'sendMessage') {
+      sent.push({ chatId: String(params?.chat_id || ''), text: String(params?.text || '') });
+    }
+    return { ok: true, result: { message_id: sent.length } };
+  };
+  (telegramManager as any).sendTextMessage = async (chatId: string, text: string) => {
+    sent.push({ chatId: String(chatId || ''), text: String(text || '') });
+    return true;
+  };
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  try {
+    telegramManager.configureForTest({
+      hooks: {} as any,
+      ownerChatId: '999001',
+      enabled: true,
+      botUsername: 'alexia_real_bot',
+    });
+
+    // 1. Non-private group message (even from owner) must be silently dropped (0 replies)
+    await telegramManager.handleIncomingUpdateForTest({
+      update_id: 1,
+      message: {
+        message_id: 10,
+        date: nowSec,
+        chat: { id: -10012345, type: 'supergroup' },
+        from: { id: 999001, first_name: 'Owner' },
+        text: 'salut in grup',
+      },
+    });
+    assert.equal(sent.length, 0, 'Group plain text from owner must produce 0 replies');
+
+    // 2. Command addressed to @OtherBot must be ignored
+    await telegramManager.handleIncomingUpdateForTest({
+      update_id: 2,
+      message: {
+        message_id: 11,
+        date: nowSec,
+        chat: { id: 999001, type: 'private' },
+        from: { id: 999001, first_name: 'Owner' },
+        text: '/status@other_bot',
+      },
+    });
+    assert.equal(sent.length, 0, 'Command targeting @other_bot must be ignored');
+
+    // 3. Forwarded /start <code> must NOT pair an unpaired account
+    telegramManager.configureForTest({
+      hooks: {} as any,
+      ownerChatId: null,
+      enabled: true,
+      botUsername: 'alexia_real_bot',
+    });
+    const code = telegramManager.generateOwnerPairingCode();
+    await telegramManager.handleIncomingUpdateForTest({
+      update_id: 3,
+      message: {
+        message_id: 12,
+        date: nowSec,
+        chat: { id: 555002, type: 'private' },
+        from: { id: 555002, first_name: 'Attacker' },
+        forward_origin: { type: 'user', date: nowSec },
+        text: `/start ${code}`,
+      },
+    });
+    assert.equal(telegramManager.getStatus().ownerLinked, false, 'Forwarded /start code must NOT pair');
+
+    // 4. 5 wrong pairing tries trigger lockout
+    for (let i = 0; i < 6; i++) {
+      await telegramManager.handleIncomingUpdateForTest({
+        update_id: 10 + i,
+        message: {
+          message_id: 20 + i,
+          date: nowSec,
+          chat: { id: 555003, type: 'private' },
+          from: { id: 555003, first_name: 'Brute' },
+          text: `/start WRONG${i}`,
+        },
+      });
+    }
+    await telegramManager.handleIncomingUpdateForTest({
+      update_id: 99,
+      message: {
+        message_id: 99,
+        date: nowSec,
+        chat: { id: 555003, type: 'private' },
+        from: { id: 555003, first_name: 'Brute' },
+        text: `/start ${code}`,
+      },
+    });
+    assert.equal(telegramManager.getStatus().ownerLinked, false, 'Valid code must be blocked during pairing lockout');
+
+    // 5. /help in private owner chat returns full command list
+    sent.length = 0;
+    telegramManager.configureForTest({
+      hooks: {} as any,
+      ownerChatId: '999001',
+      enabled: true,
+      botUsername: 'alexia_real_bot',
+    });
+    await telegramManager.handleIncomingUpdateForTest({
+      update_id: 100,
+      message: {
+        message_id: 100,
+        date: nowSec,
+        chat: { id: 999001, type: 'private' },
+        from: { id: 999001, first_name: 'Owner' },
+        text: '/help',
+      },
+    });
+    assert.ok(sent.some((m) => m.text.includes('/bau') && m.text.includes('/creatie') && m.text.includes('/secret')), '/help must list full commands');
+  } finally {
+    (telegramManager as any).callTelegramApi = origCall;
+    (telegramManager as any).sendTextMessage = origSendText;
+  }
 });
 

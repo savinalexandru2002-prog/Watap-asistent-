@@ -2,6 +2,7 @@ import { getSetting, setSetting } from '../db/settings.ts';
 import { redactSecretsBeforeAi } from './secretRedactor.ts';
 import { sanitizeTextForClassroom } from './autonomousInjectionEngine.ts';
 import { recordFactJournal, recordAnswerAudit } from './actionFactJournal.ts';
+import { saveSafeLocalFallbackSnapshot, loadSafeLocalFallbackSnapshot } from './memoryManager.ts';
 
 const EXPERIMENT_DB_KEY = 'classroom_experiment_state_v1';
 
@@ -115,9 +116,13 @@ async function persistState(): Promise<boolean> {
   try {
     const ok = await setSetting(EXPERIMENT_DB_KEY, JSON.stringify(state));
     state.lastPersistOk = ok !== false;
+    if (!state.lastPersistOk) {
+      saveSafeLocalFallbackSnapshot(process.cwd(), EXPERIMENT_DB_KEY, state);
+    }
     return state.lastPersistOk;
   } catch {
     state.lastPersistOk = false;
+    saveSafeLocalFallbackSnapshot(process.cwd(), EXPERIMENT_DB_KEY, state);
     return false;
   }
 }
@@ -255,10 +260,10 @@ export function syncExperimentAgentsWithConfiguredAis(configuredAis: Array<{ id:
     [1, 6], [3, 6], [5, 6], [7, 6], [9, 6], [10, 6],
   ];
 
-  configuredAis.slice(0, benchSlots.length).forEach((ai, idx) => {
+  configuredAis.forEach((ai, idx) => {
     const id = `ai:${ai.id}`;
     const prev = existingById.get(id);
-    const [hx, hy] = benchSlots[idx];
+    const [hx, hy] = benchSlots[idx % benchSlots.length];
     next.push(
       prev
         ? { ...prev, name: ai.name, providerId: ai.id }
@@ -281,8 +286,16 @@ export function syncExperimentAgentsWithConfiguredAis(configuredAis: Array<{ id:
 }
 
 export async function initClassroomExperiment(configuredAis: Array<{ id: string; name: string }> = []): Promise<void> {
+  let raw: string | null = null;
   try {
-    const raw = await getSetting(EXPERIMENT_DB_KEY);
+    raw = await getSetting(EXPERIMENT_DB_KEY);
+  } catch {
+    const local = loadSafeLocalFallbackSnapshot(process.cwd(), EXPERIMENT_DB_KEY);
+    if (local.ok && local.payload) {
+      raw = JSON.stringify(local.payload);
+    }
+  }
+  try {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
@@ -366,6 +379,7 @@ export async function confirmOwnerInvitation(invitationId?: string): Promise<Own
     ? state.ownerInvitations.find((inv) => inv.id === invitationId)
     : state.ownerInvitations.find((inv) => !inv.acknowledged && (!inv.expiresAt || Date.parse(inv.expiresAt) > nowMs));
   if (!target) return null;
+  if (target.acknowledged) return null;
   if (target.expiresAt && Date.parse(target.expiresAt) <= nowMs) {
     return null;
   }
@@ -388,6 +402,52 @@ export async function moveOwnerOnMap(dx: number, dy: number): Promise<Experiment
   owner.y = Math.max(0, Math.min(MAP_HEIGHT - 1, owner.y + stepY));
   await persistState();
   return { ...owner };
+}
+
+/**
+ * Advances every non-owner classroom agent (Bau, Remy, and all AI benches) by 1 tile
+ * with ZERO AI calls. Respects Pause strictly when onlyWhenEnabled is true.
+ */
+export function stepAllClassroomAgents(onlyWhenEnabled: boolean = true): { moved: boolean; state: ClassroomExperimentState } {
+  if (onlyWhenEnabled && !state.enabled) {
+    return { moved: false, state: getExperimentStatus() };
+  }
+  const occupied = new Set<string>(state.agents.map((a) => `${a.x},${a.y}`));
+  const dirs: Array<[number, number]> = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+    [1, 1],
+    [-1, 1],
+    [1, -1],
+    [-1, -1],
+  ];
+  let movedAny = false;
+  for (let i = 0; i < state.agents.length; i++) {
+    const a = state.agents[i];
+    if (a.kind === 'owner') continue;
+    occupied.delete(`${a.x},${a.y}`);
+    // Pick a shuffled-looking step preferring unoccupied tiles inside rows 2..MAP_HEIGHT-1
+    const candidates: Array<[number, number]> = [];
+    const offset = Math.floor(Math.random() * dirs.length);
+    for (let k = 0; k < dirs.length; k++) {
+      const [dx, dy] = dirs[(offset + k) % dirs.length];
+      const nx = Math.max(0, Math.min(MAP_WIDTH - 1, a.x + dx));
+      const ny = Math.max(2, Math.min(MAP_HEIGHT - 1, a.y + dy));
+      if (nx === a.x && ny === a.y) continue;
+      candidates.push([nx, ny]);
+    }
+    const free = candidates.find(([nx, ny]) => !occupied.has(`${nx},${ny}`));
+    const chosen = free || candidates[0];
+    if (chosen) {
+      a.x = chosen[0];
+      a.y = chosen[1];
+      movedAny = true;
+    }
+    occupied.add(`${a.x},${a.y}`);
+  }
+  return { moved: movedAny, state: getExperimentStatus() };
 }
 
 export function addBoardPost(post: {
@@ -434,7 +494,8 @@ export interface ExperimentRoundDeps {
     prompt: string;
     systemInstruction: string;
     kind: ClassroomPostKind;
-  }) => Promise<{ ok: boolean; text: string; providerId: string; modelUsed?: string; statusCode?: number; error?: string }>;
+    maxBudgetCalls?: number;
+  }) => Promise<{ ok: boolean; text: string; providerId: string; modelUsed?: string; statusCode?: number; error?: string; alreadyAudited?: boolean }>;
   budgetLimitOverride?: number;
   maxMessagesOverride?: number;
   timeoutMsOverride?: number;
@@ -533,7 +594,10 @@ export async function runExperimentRound(deps: ExperimentRoundDeps): Promise<Exp
       }
 
       const agent = roundParticipants[i];
-      const requestedProviderId = agent.providerId || defaultProviderId;
+      const requestedProviderId =
+        agent.providerId ||
+        rotatedAiAgents[(agent.kind === 'bau' ? 1 : agent.kind === 'remy' ? 2 : i) % rotatedAiAgents.length]?.providerId ||
+        defaultProviderId;
       const kind = kinds[(state.roundCount + i) % kinds.length];
 
       // Reserve separate budget BEFORE calling AI
@@ -554,13 +618,14 @@ export async function runExperimentRound(deps: ExperimentRoundDeps): Promise<Exp
           ? 'Ești Remy, verificatorul atent și cinstit al clasei.'
           : 'Ești un elev creativ în experimentul artistic al clasei.';
 
-      let res: { ok: boolean; text: string; providerId: string; modelUsed?: string; statusCode?: number; error?: string };
+      let res: { ok: boolean; text: string; providerId: string; modelUsed?: string; statusCode?: number; error?: string; alreadyAudited?: boolean };
       try {
         res = await deps.callAgentAi({
           providerId: requestedProviderId,
           prompt: promptMap[kind],
           systemInstruction: `${rolePersona} Scrie scurt, curat, în română. Fără secrete, fără scopuri de auto-conservare sau internet.`,
           kind,
+          maxBudgetCalls: 1,
         });
       } catch (err: any) {
         res = {
@@ -574,13 +639,15 @@ export async function runExperimentRound(deps: ExperimentRoundDeps): Promise<Exp
 
       const durationMs = Date.now() - t0;
       const actualProviderId = (res.providerId || requestedProviderId).trim();
-      recordAnswerAudit({
-        provider: actualProviderId,
-        model: res.modelUsed || agent.name,
-        durationMs,
-        statusCode: res.ok ? (res.statusCode || 200) : (res.statusCode || 500),
-        profile: 'creatie',
-      });
+      if (!res.alreadyAudited) {
+        recordAnswerAudit({
+          provider: actualProviderId,
+          model: res.modelUsed || agent.name,
+          durationMs,
+          statusCode: res.ok ? (res.statusCode || 200) : (res.statusCode || 500),
+          profile: 'creatie',
+        });
+      }
 
       if (!res.ok) {
         const code = res.statusCode || 429;

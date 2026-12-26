@@ -50,6 +50,9 @@ interface ClassroomBoardPost {
   timestamp: string;
   authorId: string;
   authorName: string;
+  authorRole?: string;
+  providerId?: string;
+  plannedAuthorName?: string;
   kind: 'mesaj' | 'poezie' | 'cantec' | 'desen';
   content: string;
 }
@@ -65,7 +68,15 @@ interface ExperimentState {
   agents: ExperimentAgent[];
   fiicaCorpusCount: number;
   fiicaVocabSize: number;
-  ownerInvitations: Array<{ id: string; createdAt: string; message: string; ownerOnly: true }>;
+  ownerInvitations: Array<{
+    id: string;
+    createdAt: string;
+    expiresAt?: string;
+    message: string;
+    ownerOnly: true;
+    acknowledged?: boolean;
+    acknowledgedAt?: string | null;
+  }>;
 }
 
 interface ContactMemorySummary {
@@ -96,15 +107,17 @@ export function ClassroomExperimentPanel() {
   const [busy, setBusy] = useState(false);
   const [fiicaPrompt, setFiicaPrompt] = useState('');
   const [fiicaReply, setFiicaReply] = useState<string | null>(null);
+  const [fiicaReplyCount, setFiicaReplyCount] = useState(0);
   const [fiicaAudioUrl, setFiicaAudioUrl] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [walkPhase, setWalkPhase] = useState(0);
 
   // Point 6: Media generator in Clasa AI (supports optional owner photo for video)
   const [mediaDesc, setMediaDesc] = useState('');
   const [videoSourcePhoto, setVideoSourcePhoto] = useState<string | null>(null);
   const [videoSourceName, setVideoSourceName] = useState<string | null>(null);
   const [mediaBusy, setMediaBusy] = useState(false);
-  const [mediaResult, setMediaResult] = useState<{ kind: 'photo' | 'video'; label?: string; dataUrl?: string; caption: string } | null>(null);
+  const [mediaResult, setMediaResult] = useState<{ kind: 'photo' | 'video'; label?: string; dataUrl?: string; caption: string; recoveryMessage?: string } | null>(null);
 
   // Point 8: Background theme controls (normal / GTA 6 local / generated)
   const [bgMode, setBgMode] = useState<'normal' | 'gta6' | 'generated'>('normal');
@@ -181,6 +194,40 @@ export function ClassroomExperimentPanel() {
     return () => clearInterval(timer);
   }, [loadAll]);
 
+  const stepAllAgents = useCallback(async (manualClick = false) => {
+    try {
+      const res = await authedFetch('/api/classroom-experiment/tick', { method: 'POST' });
+      const d = await res.json().catch(() => ({}));
+      if (res.ok && d.state) {
+        setExp(d.state);
+        if (d.moved) {
+          setWalkPhase((p) => (p + 1) % 4);
+        } else if (manualClick && d.paused) {
+          setNotice('Experimentul sau Bau este pe Pauză — apasă „Plimbare (0 AI)” sau „Start Rundă” după ce pornești Bau.');
+        }
+      } else if (manualClick) {
+        setNotice(d.error || 'Nu s-au putut mișca personajele acum.');
+      }
+    } catch {
+      if (manualClick) setNotice('Eroare rețea la mișcarea clasei.');
+    }
+  }, []);
+
+  // Auto-animate stick men and advance all agents locally (0 AI calls) while experiment is active
+  useEffect(() => {
+    if (!exp?.enabled) return;
+    const walkTimer = setInterval(() => {
+      setWalkPhase((p) => (p + 1) % 4);
+    }, 500);
+    const moveTimer = setInterval(() => {
+      void stepAllAgents(false);
+    }, 1500);
+    return () => {
+      clearInterval(walkTimer);
+      clearInterval(moveTimer);
+    };
+  }, [exp?.enabled, stepAllAgents]);
+
   const moveOwner = useCallback(async (dx: number, dy: number) => {
     try {
       const res = await authedFetch('/api/classroom-experiment/move-owner', {
@@ -188,11 +235,16 @@ export function ClassroomExperimentPanel() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ dx, dy }),
       });
-      if (res.ok) {
-        const d = await res.json();
-        setExp(d.state || null);
+      const d = await res.json().catch(() => ({}));
+      if (res.ok && d.state) {
+        setExp(d.state);
+        setWalkPhase((p) => (p + 1) % 4);
+      } else {
+        setNotice(d.error || 'Nu s-a putut muta avatarul.');
       }
-    } catch {}
+    } catch {
+      setNotice('Eroare rețea la mutarea avatarului.');
+    }
   }, []);
 
   const handleMapKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -211,18 +263,23 @@ export function ClassroomExperimentPanel() {
     }
   };
 
-  const handleStart = async () => {
+  const handleStart = async (runRound: boolean = true) => {
     setBusy(true);
     setNotice(null);
     try {
       const res = await authedFetch('/api/classroom-experiment/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ runRound: true }),
+        body: JSON.stringify({ runRound }),
       });
-      const d = await res.json();
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setNotice(d.error || 'Experimentul nu a putut porni (verifică dacă Bau este pornit).');
+        return;
+      }
       if (d.state) setExp(d.state);
       if (d.round?.stoppedReason) setNotice(d.round.stoppedReason);
+      else if (!runRound) setNotice('Plimbarea clasei a pornit (0 apeluri AI). Toți stick men se mișcă acum!');
       else setNotice('Rundă pornită și salvată pe tablă.');
       await loadAll();
     } catch {
@@ -236,9 +293,15 @@ export function ClassroomExperimentPanel() {
     setBusy(true);
     try {
       const res = await authedFetch('/api/classroom-experiment/pause', { method: 'POST' });
-      const d = await res.json();
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setNotice(d.error || 'Nu s-a putut pune pe Pauză.');
+        return;
+      }
       if (d.state) setExp(d.state);
-      setNotice('Experimentul este pe Pauză (WhatsApp/Telegram și alertele rămân active).');
+      setNotice('Experimentul este pe Pauză (mișcarea oprită; WhatsApp/Telegram și alertele rămân active).');
+    } catch {
+      setNotice('Eroare rețea la punerea pe Pauză.');
     } finally {
       setBusy(false);
     }
@@ -248,9 +311,37 @@ export function ClassroomExperimentPanel() {
     setBusy(true);
     try {
       const res = await authedFetch('/api/classroom-experiment/invite', { method: 'POST' });
-      const d = await res.json();
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setNotice(d.error || 'Nu s-a putut crea invitația.');
+        return;
+      }
       if (d.state) setExp(d.state);
       setNotice(d.invitation?.message || 'Invitație exclusivă pentru proprietar creată.');
+    } catch {
+      setNotice('Eroare rețea la crearea invitației.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmInvite = async (invitationId: string) => {
+    setBusy(true);
+    try {
+      const res = await authedFetch('/api/classroom-experiment/invite/confirm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ invitationId }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setNotice(d.error || 'Invitația nu mai este activă sau a expirat.');
+        return;
+      }
+      if (d.state) setExp(d.state);
+      setNotice('Invitație confirmată de proprietar.');
+    } catch {
+      setNotice('Eroare rețea la confirmarea invitației.');
     } finally {
       setBusy(false);
     }
@@ -259,17 +350,26 @@ export function ClassroomExperimentPanel() {
   const handleAskFiica = async (e: React.FormEvent, withVoice = false) => {
     e.preventDefault();
     setFiicaAudioUrl(null);
-    const res = await authedFetch('/api/classroom-experiment/fiica', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt: fiicaPrompt, withVoice }),
-    });
-    if (res.ok) {
-      const d = await res.json();
+    try {
+      const res = await authedFetch('/api/classroom-experiment/fiica', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: fiicaPrompt, withVoice }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setFiicaReply(d.error || 'Nu s-a putut genera răspunsul local.');
+        return;
+      }
       setFiicaReply(d.reply || 'Fără răspuns local.');
+      setFiicaReplyCount((c) => c + 1);
       if (d.voiceBase64 && d.voiceMime) {
         setFiicaAudioUrl(`data:${d.voiceMime};base64,${d.voiceBase64}`);
+      } else if (withVoice) {
+        setNotice('Răspuns text generat local; vocea nu a fost disponibilă acum.');
       }
+    } catch {
+      setFiicaReply('Eroare rețea la interogarea modelului local.');
     }
   };
 
@@ -282,8 +382,13 @@ export function ClassroomExperimentPanel() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ description: mediaDesc }),
       });
-      const d = await res.json();
-      setMediaResult({ kind: 'photo', dataUrl: d.dataUrl, caption: d.caption || d.error || 'Eroare generare poză.' });
+      const d = await res.json().catch(() => ({}));
+      setMediaResult({
+        kind: 'photo',
+        dataUrl: d.dataUrl,
+        caption: [d.caption || d.error || 'Eroare generare poză.', d.alertMessage].filter(Boolean).join(' · '),
+        recoveryMessage: d.recoveryMessage,
+      });
       await loadAll();
     } catch {
       setMediaResult({ kind: 'photo', caption: 'Eroare rețea la generarea pozei.' });
@@ -317,12 +422,13 @@ export function ClassroomExperimentPanel() {
           sourcePhotoDataUrl: videoSourcePhoto || undefined,
         }),
       });
-      const d = await res.json();
+      const d = await res.json().catch(() => ({}));
       setMediaResult({
         kind: 'video',
         label: d.label || 'video compus',
         dataUrl: d.dataUrl,
-        caption: d.caption || d.error || 'Eroare generare video.',
+        caption: [d.caption || d.error || 'Eroare generare video.', d.alertMessage].filter(Boolean).join(' · '),
+        recoveryMessage: d.recoveryMessage,
       });
       await loadAll();
     } catch {
@@ -379,38 +485,58 @@ export function ClassroomExperimentPanel() {
   };
 
   const handleDeleteContactMemory = async (phoneKey: string) => {
-    const res = await authedFetch(`/api/memory/contacts/${encodeURIComponent(phoneKey)}`, {
-      method: 'DELETE',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ confirmed: true }),
-    });
-    if (res.ok) {
+    try {
+      const res = await authedFetch(`/api/memory/contacts/${encodeURIComponent(phoneKey)}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirmed: true }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setNotice(d.error || 'Nu s-a putut șterge memoria contactului.');
+        return;
+      }
       setConfirmMemDelete(null);
+      setNotice('Memoria contactului a fost ștearsă cu confirmare.');
       await loadAll();
+    } catch {
+      setNotice('Eroare rețea la ștergerea memoriei.');
     }
   };
 
   const handleSaveDigestConfig = async (patch: Partial<DigestConfig>) => {
     setDigestNotice(null);
-    const res = await authedFetch('/api/morning-digest/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-    const d = await res.json();
-    if (d.config) {
-      setDigestCfg(d.config);
-      setDigestNotice(`Salvat: ${d.config.enabled ? `activ la ${d.config.timeHHMM}` : 'oprit'}.`);
-    } else if (d.error) {
-      setDigestNotice(d.error);
+    try {
+      const res = await authedFetch('/api/morning-digest/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (res.ok && d.config) {
+        setDigestCfg(d.config);
+        setDigestNotice(`Salvat: ${d.config.enabled ? `activ la ${d.config.timeHHMM}` : 'oprit'}.`);
+      } else {
+        setDigestNotice(d.error || 'Nu s-a putut salva configurația.');
+      }
+    } catch {
+      setDigestNotice('Eroare rețea la salvarea configurației.');
     }
   };
 
   const handleSendDigestNow = async () => {
     setDigestNotice(null);
-    const res = await authedFetch('/api/morning-digest/send-now', { method: 'POST' });
-    const d = await res.json();
-    setDigestNotice(d.sent ? 'Rezumat trimis pe Telegram proprietarului.' : 'Rezumat generat (Telegram neconectat / neconfigurat).');
+    try {
+      const res = await authedFetch('/api/morning-digest/send-now', { method: 'POST' });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setDigestNotice(d.error || 'Nu s-a putut trimite rezumatul.');
+        return;
+      }
+      setDigestNotice(d.sent ? 'Rezumat trimis pe Telegram proprietarului.' : 'Rezumat generat (Telegram neconectat / neconfigurat).');
+    } catch {
+      setDigestNotice('Eroare rețea la trimiterea rezumatului.');
+    }
   };
 
   const fmtTime = (iso: string) => {
@@ -610,10 +736,19 @@ export function ClassroomExperimentPanel() {
             <button
               type="button"
               disabled={busy}
-              onClick={() => void handleStart()}
+              onClick={() => void handleStart(true)}
               className="h-8 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold cursor-pointer disabled:opacity-50"
             >
               Start Rundă
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleStart(false)}
+              title="Pornește plimbarea tuturor stick men din clasă fără niciun apel AI"
+              className="h-8 px-3 rounded-lg bg-sky-500/25 hover:bg-sky-500/35 border border-sky-400/40 text-sky-100 text-xs font-semibold cursor-pointer disabled:opacity-50"
+            >
+              Plimbare (0 AI)
             </button>
             <button
               type="button"
@@ -636,22 +771,50 @@ export function ClassroomExperimentPanel() {
 
         {(notice || exp?.lastStopReason) && (
           <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-white/[0.06] text-xs text-slate-300">
-            Status: <span className="font-semibold text-white">{exp?.enabled ? 'PORNIT' : 'PAUZĂ'}</span> · {notice || exp?.lastStopReason}
+            Status: <span className="font-semibold text-white">{exp?.enabled ? 'PORNIT (Stick Men în mișcare)' : 'PAUZĂ'}</span> · {notice || exp?.lastStopReason}
           </div>
         )}
 
-        {exp && exp.ownerInvitations.length > 0 && (
-          <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200">
-            Invitație exclusivă proprietar: {exp.ownerInvitations[0].message}
-          </div>
-        )}
+        {exp && exp.ownerInvitations.length > 0 && (() => {
+          const inv = exp.ownerInvitations[0];
+          const expired = Boolean(inv.expiresAt && Date.parse(inv.expiresAt) <= Date.now());
+          const expLabel = inv.expiresAt
+            ? new Date(inv.expiresAt).toLocaleString('ro-RO', { timeZone: 'Europe/Bucharest', hour12: false })
+            : null;
+          return (
+            <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
+              <div>
+                <span className="font-semibold">Invitație exclusivă proprietar:</span> {inv.message}
+                {expLabel && (
+                  <span className="text-[10px] text-amber-300/80 ml-2">
+                    ({expired ? 'Expirată' : `Expiră: ${expLabel}`})
+                  </span>
+                )}
+              </div>
+              {inv.acknowledged ? (
+                <span className="text-[10px] font-semibold text-emerald-300">Confirmată</span>
+              ) : !expired ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleConfirmInvite(inv.id)}
+                  className="h-7 px-2.5 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-[11px] cursor-pointer disabled:opacity-50"
+                >
+                  Confirmă invitația
+                </button>
+              ) : null}
+            </div>
+          );
+        })()}
 
-        {/* Playable CSS Grid Map */}
+        {/* Playable CSS Grid Map with animated SVG Stick Men for every agent */}
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
           <div className="space-y-2">
-            <div className="flex items-center justify-between text-xs text-slate-300">
-              <span className="font-semibold">Harta „Nunta Clasei” (apasă săgeți / WASD)</span>
-              <span className="text-[10px] text-slate-400">Agenții se mișcă doar când runda e activă</span>
+            <div className="flex flex-wrap items-center justify-between gap-1 text-xs text-slate-300">
+              <span className="font-semibold">Harta „Nunta Clasei” — Stick Men (săgeți / WASD)</span>
+              <span className="text-[10px] text-slate-400">
+                {exp?.enabled ? `Toți se mișcă · ${exp.agents.length} personaje` : `${exp?.agents.length ?? 0} personaje (pauză)`}
+              </span>
             </div>
             <div
               tabIndex={0}
@@ -662,47 +825,99 @@ export function ClassroomExperimentPanel() {
               {Array.from({ length: MAP_H * MAP_W }).map((_, idx) => {
                 const x = idx % MAP_W;
                 const y = Math.floor(idx / MAP_W);
+                const isCatedra = y === 0;
                 const here = (exp?.agents || []).filter((a) => a.x === x && a.y === y);
+                const palette = ['#a78bfa', '#22d3ee', '#fb7185', '#2dd4bf', '#818cf8', '#a3e635', '#f472b6', '#fb923c'];
                 return (
                   <div
                     key={`${x}-${y}`}
-                    className="h-7 rounded bg-white/[0.03] border border-white/[0.04] flex items-center justify-center relative"
-                    title={here.map((a) => `${a.name}: ${a.lastLine || a.role}`).join(' | ')}
+                    className={`h-11 rounded border flex items-center justify-center relative overflow-hidden transition-colors ${
+                      isCatedra
+                        ? 'bg-emerald-950/20 border-emerald-500/20'
+                        : 'bg-white/[0.03] border-white/[0.05]'
+                    }`}
+                    title={here.map((a) => `${a.name} (${a.role}): ${a.lastLine || 'pregătit'}`).join(' | ')}
                   >
-                    {here.slice(0, 1).map((a) => (
-                      <span
-                        key={a.id}
-                        className={`text-[9px] font-bold px-1 rounded truncate max-w-full ${
-                          a.kind === 'owner'
-                            ? 'bg-emerald-500 text-slate-950'
-                            : a.kind === 'bau'
-                            ? 'bg-sky-500/80 text-slate-950'
-                            : a.kind === 'remy'
-                            ? 'bg-amber-400/90 text-slate-950'
-                            : 'bg-slate-600 text-white'
-                        }`}
-                      >
-                        {a.name.slice(0, 4)}
-                      </span>
-                    ))}
+                    {here.length > 0 && (
+                      <div className="flex items-end justify-center gap-0.5 w-full h-full py-0.5">
+                        {here.map((a, ai) => {
+                          const color =
+                            a.kind === 'owner'
+                              ? '#34d399'
+                              : a.kind === 'bau'
+                              ? '#38bdf8'
+                              : a.kind === 'remy'
+                              ? '#fbbf24'
+                              : palette[(a.id.charCodeAt(a.id.length - 1) + ai) % palette.length];
+                          const swinging = Boolean(exp?.enabled) || a.kind === 'owner';
+                          const swing = swinging ? ((walkPhase + ai) % 2 === 0 ? 4 : -4) : 0;
+                          const armLift = swinging && (walkPhase + ai) % 2 === 0 ? -3 : 2;
+                          const bob = Boolean(exp?.enabled) && (walkPhase + ai) % 2 === 0 ? -1.5 : 0;
+                          return (
+                            <div
+                              key={a.id}
+                              className="flex flex-col items-center justify-end leading-none min-w-0 transition-transform duration-300"
+                              style={{ transform: `translateY(${bob}px)` }}
+                            >
+                              <svg
+                                viewBox="0 0 24 28"
+                                className={here.length > 1 ? 'w-4 h-5' : 'w-6 h-7'}
+                                aria-label={a.name}
+                              >
+                                {a.kind === 'owner' && (
+                                  <path d="M7 3 L12 0 L17 3 L12 5 Z" fill={color} />
+                                )}
+                                {a.kind === 'bau' && (
+                                  <line x1="12" y1="0" x2="12" y2="3" stroke={color} strokeWidth="2" strokeLinecap="round" />
+                                )}
+                                {a.kind === 'remy' && (
+                                  <path d="M12 12 L10.5 16 L12 18 L13.5 16 Z" fill={color} />
+                                )}
+                                <circle cx="12" cy="7" r="3.4" fill="none" stroke={color} strokeWidth="2" />
+                                <line x1="12" y1="10.4" x2="12" y2="19.5" stroke={color} strokeWidth="2" strokeLinecap="round" />
+                                <line x1="12" y1="13" x2="5" y2={13 + armLift} stroke={color} strokeWidth="1.9" strokeLinecap="round" />
+                                <line x1="12" y1="13" x2="19" y2={13 - armLift} stroke={color} strokeWidth="1.9" strokeLinecap="round" />
+                                <line x1="12" y1="19.5" x2={8 + swing} y2="26.5" stroke={color} strokeWidth="1.9" strokeLinecap="round" />
+                                <line x1="12" y1="19.5" x2={16 - swing} y2="26.5" stroke={color} strokeWidth="1.9" strokeLinecap="round" />
+                              </svg>
+                              <span
+                                className="text-[7px] font-bold truncate max-w-[34px]"
+                                style={{ color }}
+                              >
+                                {a.name.slice(0, 5)}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 );
               })}
             </div>
-            <div className="flex items-center gap-1.5">
-              <button type="button" onClick={() => void moveOwner(0, -1)} className="h-7 w-9 rounded bg-white/[0.08] text-white text-xs cursor-pointer">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button type="button" onClick={() => void moveOwner(0, -1)} className="h-7 w-8 rounded bg-white/[0.08] hover:bg-white/[0.16] text-white text-xs cursor-pointer" title="Mută sus">
                 ↑
               </button>
-              <button type="button" onClick={() => void moveOwner(-1, 0)} className="h-7 w-9 rounded bg-white/[0.08] text-white text-xs cursor-pointer">
+              <button type="button" onClick={() => void moveOwner(-1, 0)} className="h-7 w-8 rounded bg-white/[0.08] hover:bg-white/[0.16] text-white text-xs cursor-pointer" title="Mută stânga">
                 ←
               </button>
-              <button type="button" onClick={() => void moveOwner(0, 1)} className="h-7 w-9 rounded bg-white/[0.08] text-white text-xs cursor-pointer">
+              <button type="button" onClick={() => void moveOwner(0, 1)} className="h-7 w-8 rounded bg-white/[0.08] hover:bg-white/[0.16] text-white text-xs cursor-pointer" title="Mută jos">
                 ↓
               </button>
-              <button type="button" onClick={() => void moveOwner(1, 0)} className="h-7 w-9 rounded bg-white/[0.08] text-white text-xs cursor-pointer">
+              <button type="button" onClick={() => void moveOwner(1, 0)} className="h-7 w-8 rounded bg-white/[0.08] hover:bg-white/[0.16] text-white text-xs cursor-pointer" title="Mută dreapta">
                 →
               </button>
-              <span className="text-[10px] text-slate-400 ml-2">Verde = Tu (Alexandru)</span>
+              <button
+                type="button"
+                onClick={() => void stepAllAgents(true)}
+                className="h-7 px-2.5 rounded bg-sky-500/20 hover:bg-sky-500/35 border border-sky-400/35 text-sky-200 text-[11px] font-semibold cursor-pointer ml-1"
+              >
+                Mișcă toți
+              </button>
+              <span className="text-[10px] text-slate-400 ml-1">
+                <span className="text-emerald-400">Verde=Tu</span> · <span className="text-sky-400">Albastru=Bau</span> · <span className="text-amber-300">Galben=Remy</span>
+              </span>
             </div>
           </div>
 
@@ -718,9 +933,11 @@ export function ClassroomExperimentPanel() {
                 ) : (
                   (exp?.board || []).map((post) => (
                     <div key={post.id} className="p-2 rounded-lg bg-[#0B0E14] border border-white/[0.05] text-[11px] text-slate-200">
-                      <div className="flex justify-between text-[10px] text-slate-400 mb-0.5">
+                      <div className="flex flex-wrap justify-between gap-1 text-[10px] text-slate-400 mb-0.5">
                         <span className="font-semibold text-emerald-400">
                           {post.authorName} · {post.kind}
+                          {post.authorRole ? ` (${post.authorRole})` : ''}
+                          {post.providerId ? ` [${post.providerId}]` : ''}
                         </span>
                         <span>{fmtTime(post.timestamp)}</span>
                       </div>
@@ -733,7 +950,7 @@ export function ClassroomExperimentPanel() {
 
             <div className="p-3 rounded-xl bg-[#0B0E14] border border-white/[0.06] space-y-2">
               <div className="text-xs font-bold text-white">
-                Fiica Clasei (Model Markov local · {exp?.fiicaCorpusCount ?? 0} poezii · 0 cotă AI)
+                Fiica Clasei (Model Markov local · {exp?.fiicaCorpusCount ?? 0} poezii · {fiicaReplyCount} răspunsuri · 0 cotă AI)
               </div>
               <p className="text-[10px] text-slate-400">
                 Model mic local antrenat doar din poeziile salvate în clasă — nu este un AI mare, nu este viu și nu folosește internet.
@@ -817,6 +1034,9 @@ export function ClassroomExperimentPanel() {
         {mediaResult && (
           <div className="p-3 rounded-xl bg-[#0B0E14] border border-white/[0.06] space-y-2 text-xs text-slate-200">
             <div>{mediaResult.caption}</div>
+            {mediaResult.recoveryMessage && (
+              <div className="text-emerald-300 text-[11px]">{mediaResult.recoveryMessage}</div>
+            )}
             {mediaResult.dataUrl && mediaResult.kind === 'photo' && (
               <img src={mediaResult.dataUrl} alt="Poză generată" className="max-h-72 rounded-lg border border-white/[0.08]" />
             )}

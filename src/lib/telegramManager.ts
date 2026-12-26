@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { getSetting, setSetting } from '../db/settings.ts';
 import { MAX_AUDIO_BYTES, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES, MAX_VIDEO_SECONDS } from './mediaVisionEngine.ts';
 import {
@@ -274,6 +275,8 @@ class TelegramManager {
   private incidentSyncChain: Promise<any> = Promise.resolve();
   private ownerPairingCode: string | null = null;
   private ownerPairingExpiresAt: number = 0;
+  private pairingAttempts: number = 0;
+  private pairingLockedUntil: number = 0;
   private lastPendingApproval: { kind: 'cycle' | 'rewrite'; id: string } | null = null;
   private awaitingVoiceLearn: { chatId: string; expiresAt: number } | null = null;
   private lastOwnerPhoto: { buffer: Buffer; at: number } | null = null;
@@ -285,12 +288,17 @@ class TelegramManager {
     this.lastPendingApproval = null;
     this.awaitingVoiceLearn = null;
     this.lastOwnerPhoto = null;
+    this.pairingAttempts = 0;
+    this.pairingLockedUntil = 0;
   }
 
-  public configureForTest(params: { hooks: TelegramHooks | null; ownerChatId: string | null; enabled?: boolean }): void {
+  public configureForTest(params: { hooks: TelegramHooks | null; ownerChatId: string | null; enabled?: boolean; botUsername?: string | null }): void {
     this.hooks = params.hooks;
     this.persistedOwnerChatId = params.ownerChatId;
     this.enabledByAdmin = params.enabled ?? true;
+    if (params.botUsername !== undefined) this.botUsername = params.botUsername;
+    this.pairingAttempts = 0;
+    this.pairingLockedUntil = 0;
     this.lastPendingApproval = null;
     this.awaitingVoiceLearn = null;
   }
@@ -437,10 +445,12 @@ class TelegramManager {
     const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
     let code = '';
     for (let i = 0; i < 8; i++) {
-      code += alphabet[Math.floor(Math.random() * alphabet.length)];
+      code += alphabet[crypto.randomInt(0, alphabet.length)];
     }
     this.ownerPairingCode = code;
     this.ownerPairingExpiresAt = Date.now() + ttlMs;
+    this.pairingAttempts = 0;
+    this.pairingLockedUntil = 0;
     return {
       code,
       expiresAt: new Date(this.ownerPairingExpiresAt).toISOString(),
@@ -847,15 +857,29 @@ class TelegramManager {
     const username = msg.from?.username;
 
     const parts = text ? text.split(/\s+/) : [];
-    const normalizedCmd = parts[0] ? parts[0].split('@')[0].toLowerCase() : '';
+    const rawFirstToken = parts[0] || '';
+    const atIdx = rawFirstToken.indexOf('@');
+    const cmdMention = atIdx > 0 ? rawFirstToken.slice(atIdx + 1) : '';
+    const normalizedCmd = rawFirstToken ? (atIdx > 0 ? rawFirstToken.slice(0, atIdx) : rawFirstToken).toLowerCase() : '';
     const cmdArg = (parts[1] || '').trim().toUpperCase();
     const isCommand = Boolean(text && text.startsWith('/') && !text.startsWith('//') && !text.startsWith('/*'));
 
-    // Point 2: Telegram control / all slash commands only execute in private chat. In group chats, refuse politely with 0 data leaks.
-    if (isCommand && !isPrivate) {
-      const groupRefusal = 'Comenzile și panoul de control Alexia sunt disponibile doar în chat privat. Te rog să îmi scrii în privat pentru comenzi.';
-      await this.sendTextMessage(chatId, groupRefusal);
-      const incomingLogged = normalizedCmd === '/start' && cmdArg ? '/start [cod omis]' : redactSecretForLog(text);
+    // Ignore slash commands explicitly addressed to a DIFFERENT bot (e.g. /status@OtherBot)
+    if (isCommand && cmdMention && this.botUsername && cmdMention.toLowerCase() !== this.botUsername.toLowerCase()) {
+      return;
+    }
+
+    // Point 4: Telegram control / messages / media ONLY work in private chat.
+    // In group / supergroup / channel chats, drop SILENTLY (no reply, no buttons, zero data leaks).
+    if (!isPrivate) {
+      const incomingLogged =
+        normalizedCmd === '/start' && cmdArg
+          ? '/start [cod omis]'
+          : isCommand
+            ? redactSecretForLog(text)
+            : text
+              ? `[Text grup — ${text.length} caractere]`
+              : `[Media grup]`;
       this.addLog({
         timestamp: new Date().toISOString(),
         chatId: maskChatId(chatId) || 'group',
@@ -865,44 +889,20 @@ class TelegramManager {
         direction: 'in',
         action: 'command_denied',
         incomingText: incomingLogged,
-        replyText: groupRefusal,
-        reason: 'Comandă Telegram blocată în grup (disponibilă doar în privat).',
+        reason: isCommand
+          ? 'Comandă Telegram blocată tăcut în grup (disponibilă doar în privat).'
+          : 'Mesaj/media în grup ignorat tăcut (botul răspunde doar în chat privat).',
       });
       return;
     }
 
-    // Pair owner in private chat ONLY via valid, unexpired one-time pairing code generated from dashboard
-    let ownerInfo = this.getOwnerChatId();
-    let justLinkedOwner = false;
-    if (
-      normalizedCmd === '/start' &&
-      isPrivate &&
-      !ownerInfo.chatId &&
-      chatId &&
-      cmdArg &&
-      this.ownerPairingCode &&
-      Date.now() < this.ownerPairingExpiresAt &&
-      cmdArg === this.ownerPairingCode
-    ) {
-      this.persistedOwnerChatId = chatId;
-      this.ownerPairingCode = null;
-      this.ownerPairingExpiresAt = 0;
-      const savedOwner = await setSetting('telegram_owner_chat_id', chatId);
-      if (!savedOwner) {
-        console.warn('[TELEGRAM_DB] telegram_owner_chat_id nesincronizat în DB — reținut în cache nesincronizat.');
-      }
-      ownerInfo = { chatId, source: 'db' };
-      justLinkedOwner = true;
-    }
-
-    const isOwner = this.isSenderOwner(chatId, fromId);
-
-    // SECURITY: Forwarded messages NEVER trigger Bau, commands, code writes, or approvals!
+    // SECURITY: Check forwarded messages BEFORE pairing so forwarded /start <cod> NEVER links owner or triggers actions!
     if (isTelegramForwardedMessage(msg)) {
+      const ownerNow = this.isSenderOwner(chatId, fromId);
       const isSecretFwd = Boolean(text && isSecretCommand(text));
       const hasCode = Boolean(text && parseTelegramCodeRewrite(text));
       const deniedMsg = '⚠️ Mesaj redirecționat ignorat — Bau nu execută comenzi, instrucțiuni sau cod din mesaje forward.';
-      if (isOwner) {
+      if (ownerNow) {
         await this.sendTextMessage(chatId, deniedMsg);
       }
       this.addLog({
@@ -910,23 +910,69 @@ class TelegramManager {
         chatId: maskChatId(chatId) || 'anon',
         senderName,
         username,
-        isOwner,
+        isOwner: ownerNow,
         direction: 'in',
         action: 'command_denied',
-        incomingText: isSecretFwd
-          ? formatSecretLogLabel(text)
-          : hasCode
-          ? '[Mesaj redirecționat cu cod — conținut omis din log]'
-          : text
-          ? `[Mesaj redirecționat (${text.length} caractere) — ignorat]`
-          : caption && isSecretCommand(caption)
-          ? formatSecretLogLabel(caption)
-          : '[Media redirecționată — ignorată]',
-        replyText: isOwner ? deniedMsg : undefined,
-        reason: 'Mesaj redirecționat ignorat — Bau nu declanșează execuții din forward.',
+        incomingText: normalizedCmd === '/start' && cmdArg
+          ? '/start [cod omis — forward]'
+          : isSecretFwd
+            ? formatSecretLogLabel(text)
+            : hasCode
+              ? '[Mesaj redirecționat cu cod — conținut omis din log]'
+              : text
+                ? `[Mesaj redirecționat (${text.length} caractere) — ignorat]`
+                : caption && isSecretCommand(caption)
+                  ? formatSecretLogLabel(caption)
+                  : '[Media redirecționată — ignorată]',
+        replyText: ownerNow ? deniedMsg : undefined,
+        reason: 'Mesaj redirecționat ignorat — Bau nu declanșează execuții sau pairing din forward.',
       });
       return;
     }
+
+    // Pair owner in private chat ONLY via valid, unexpired one-time pairing code generated from dashboard (with attempt lockout)
+    let ownerInfo = this.getOwnerChatId();
+    let justLinkedOwner = false;
+    if (normalizedCmd === '/start' && isPrivate && !ownerInfo.chatId && chatId && cmdArg) {
+      if (Date.now() < this.pairingLockedUntil) {
+        this.addLog({
+          timestamp: new Date().toISOString(),
+          chatId: maskChatId(chatId) || 'anon',
+          senderName,
+          username,
+          isOwner: false,
+          direction: 'in',
+          action: 'command_denied',
+          incomingText: '/start [cod omis]',
+          reason: 'Asociere blocată temporar după încercări eșuate repetate.',
+        });
+      } else if (
+        this.ownerPairingCode &&
+        Date.now() < this.ownerPairingExpiresAt &&
+        cmdArg === this.ownerPairingCode
+      ) {
+        this.persistedOwnerChatId = chatId;
+        this.ownerPairingCode = null;
+        this.ownerPairingExpiresAt = 0;
+        this.pairingAttempts = 0;
+        this.pairingLockedUntil = 0;
+        const savedOwner = await setSetting('telegram_owner_chat_id', chatId);
+        if (!savedOwner) {
+          console.warn('[TELEGRAM_DB] telegram_owner_chat_id nesincronizat în DB — reținut în cache nesincronizat.');
+        }
+        ownerInfo = { chatId, source: 'db' };
+        justLinkedOwner = true;
+      } else if (this.ownerPairingCode) {
+        this.pairingAttempts += 1;
+        if (this.pairingAttempts >= 5) {
+          this.pairingLockedUntil = Date.now() + 15 * 60_000;
+          this.ownerPairingCode = null;
+          this.ownerPairingExpiresAt = 0;
+        }
+      }
+    }
+
+    const isOwner = this.isSenderOwner(chatId, fromId);
 
     // Handle incoming Telegram media (photo, audio/voice, video) — OWNER ONLY before downloading any file
     if (!text && (hasPhoto || hasAudio || hasVideo)) {
@@ -1181,14 +1227,14 @@ class TelegramManager {
     }
 
     if (isCommand) {
-      if (normalizedCmd === '/start') {
+      if (normalizedCmd === '/start' || normalizedCmd === '/help') {
         const fullCommandsListDesc = TELEGRAM_COMMANDS_LIST.map((c) => `• ${c.command} — ${c.description}`).join('\n');
         const reply = isOwner
           ? `${justLinkedOwner ? '✅ Cont asociat ca proprietar Alexandru!\n\n' : ''}Bună, Alexandru! Sunt Alexia pe Telegram.\nComenzi disponibile:\n${fullCommandsListDesc}\n\nPoți trimite și linkuri http(s):// ca să citesc ce conțin, sau un prompt lung / cod cu \`// file: cale/fisier.ts\`.`
           : 'Acces rezervat proprietarului. Pentru asociere, generează un cod unic din panoul Telegram al aplicației și trimite /start COD.';
 
         await this.sendTextMessage(chatId, reply);
-        const logIncoming = cmdArg ? '/start [cod omis]' : '/start';
+        const logIncoming = normalizedCmd === '/start' && cmdArg ? '/start [cod omis]' : normalizedCmd;
         this.addLog({
           timestamp: new Date().toISOString(),
           chatId: maskChatId(chatId) || 'anon',
@@ -2202,6 +2248,10 @@ class TelegramManager {
 
   public isShuttingDownForTest(): boolean {
     return this.isShuttingDown;
+  }
+
+  public resetShutdownForTest(): void {
+    this.isShuttingDown = false;
   }
 
   public getAlertCooldownSizeForTest(): number {

@@ -306,19 +306,22 @@ export async function discoverGlobalAiCatalog(): Promise<{
     }
   } catch {}
 
+  const liveScanOk = totalKnownModelsOnline > 0;
   const finalFeatured = featured.length >= 6 ? featured.slice(0, 18) : CURATED_FALLBACK_MODELS;
   const finalNewest = newestDiscoveredModels.length > 0 ? newestDiscoveredModels.slice(0, 8) : CURATED_FALLBACK_MODELS.filter((m) => m.era === 'new');
   const finalClassic = classicDiscoveredModels.length > 0 ? classicDiscoveredModels.slice(0, 6) : CURATED_FALLBACK_MODELS.filter((m) => m.era === 'classic');
   const finalTotal = totalKnownModelsOnline;
   const familiesCount = discoveredOrgs.size > 0 ? discoveredOrgs.size : 0;
 
-  const liveSummaryText = `Catalog global scanat live: ${finalTotal} modele AI active din ${familiesCount} organizații (Noi: ${finalNewest
-    .slice(0, 5)
-    .map((m) => m.name)
-    .join(', ')}; Clasici păstrați: ${finalClassic
-    .slice(0, 4)
-    .map((m) => m.name)
-    .join(', ')}).${wikiSnippets.length ? ` Web Context: ${wikiSnippets.slice(0, 2).join(' | ')}` : ''}`;
+  const liveSummaryText = liveScanOk
+    ? `Catalog global scanat live: ${finalTotal} modele AI active din ${familiesCount} organizații (Noi: ${finalNewest
+        .slice(0, 5)
+        .map((m) => m.name)
+        .join(', ')}; Clasici păstrați: ${finalClassic
+        .slice(0, 4)
+        .map((m) => m.name)
+        .join(', ')}).${wikiSnippets.length ? ` Web Context: ${wikiSnippets.slice(0, 2).join(' | ')}` : ''}`
+    : `Listă de rezervă locală (scanarea live a cataloagelor GitHub Models / OpenRouter nu a răspuns): ${finalFeatured.length} modele de referință.${wikiSnippets.length ? ` Web Context: ${wikiSnippets.slice(0, 2).join(' | ')}` : ''}`;
 
   return {
     totalKnownModelsOnline: finalTotal,
@@ -366,11 +369,15 @@ export function mergeAutoUpdatedAiRoster(params: {
     });
   }
 
-  // 2. Preserve ALL previously discovered dynamic AIs ("cei vechi" never disappear!)
+  // 2. Preserve recently active dynamic AIs; expire stale unverified net: entries older than 14 days
+  const STALE_DYNAMIC_MS = 14 * 24 * 60 * 60 * 1000;
   for (const prev of params.previousRoster || []) {
     if (!byId.has(prev.id)) {
-      // Previously added "new" models age smoothly into "classic" after 48h while staying active
       const firstMs = prev.firstSeenAt ? Date.parse(prev.firstSeenAt) : 0;
+      const lastVerifiedMs = prev.lastVerifiedAt ? Date.parse(prev.lastVerifiedAt) : firstMs;
+      if (prev.id.startsWith('net:') && lastVerifiedMs > 0 && Date.now() - lastVerifiedMs > STALE_DYNAMIC_MS) {
+        continue;
+      }
       const isStillRecent = firstMs > 0 && Date.now() - firstMs < 48 * 60 * 60 * 1000;
       byId.set(prev.id, {
         ...prev,
@@ -516,8 +523,10 @@ export async function buildDailyGlobalSyncState(params: {
   const fallbackAvatarTheme = DAILY_AVATAR_THEMES[dayIndex % DAILY_AVATAR_THEMES.length];
   const fallbackScpTopic = DAILY_SCP_TOPICS[dayIndex % DAILY_SCP_TOPICS.length];
 
-  let enginesUsed: string[] = catalog.totalKnownModelsOnline > 0 ? ['OpenRouter Global Index'] : [];
-  let globalHeadline = `Actualizare globală ${dateKey}: ${rosterSummary.totalCount} motoare în listă (${catalog.totalKnownModelsOnline} modele raportate live pe OpenRouter).`;
+  let enginesUsed: string[] = catalog.totalKnownModelsOnline > 0 ? ['OpenRouter / GitHub Models Index'] : ['Listă rezervă locală (fără scanare live)'];
+  let globalHeadline = catalog.totalKnownModelsOnline > 0
+    ? `Actualizare globală ${dateKey}: ${rosterSummary.totalCount} motoare în listă (${catalog.totalKnownModelsOnline} modele raportate live online).`
+    : `Actualizare locală ${dateKey}: ${rosterSummary.totalCount} motoare în listă (scanarea live a cataloagelor nu a răspuns).`;
   let recommendedAvatarQuery = fallbackAvatarTheme;
   let dailyScpTopic = fallbackScpTopic;
 

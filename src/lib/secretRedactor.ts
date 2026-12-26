@@ -12,8 +12,8 @@ export function redactSecretsBeforeAi(rawText: string): string {
     .replace(/\b(Basic)\s+[A-Za-z0-9+/=]{4,}/gi, '$1 [ASCUNS]')
     // 2. URL credentials user:pass@host
     .replace(/:\/\/[^:\s/]+:[^@\s/]+@/g, '://[ASCUNS]:[ASCUNS]@')
-    // 3. Query & fragment params like ?token=..., &sig=..., #access_token=...
-    .replace(/([?&#](?:token|api_?key|key|secret|password|passwd|auth|access_token|sig|signature)=)[^&#\s"'<>]+/gi, '$1[ASCUNS]')
+    // 3. Query & fragment params like ?token=..., &refresh_token=..., &id_token=..., &client_secret=..., &sig=..., #access_token=...
+    .replace(/([?&#](?:token|api_?key|key|secret|password|passwd|auth|access_token|refresh_token|id_token|client_secret|sig|signature)=)[^&#\s"'<>]+/gi, '$1[ASCUNS]')
     // 4. Credit card numbers (13-19 digits with optional spaces/hyphens)
     .replace(/\b(?:\d[ -]*?){13,19}\b/g, '[ASCUNS]')
     // 5. Known API keys & tokens (Google AIza/AQ., OpenAI sk-, GitHub ghp_/gho_/github_pat_, HF hf_, Groq gsk_, Cerebras csk_, Anthropic sk-ant-/ant-, Stripe sk_live_/rk_live_, Telegram bot tokens)
@@ -23,14 +23,14 @@ export function redactSecretsBeforeAi(rawText: string): string {
     )
     // 6. JWT tokens
     .replace(/\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[ASCUNS]')
-    // 7. Natural language Romanian/English password phrases: "parola mea e abc123", "parola mea: abc", "my password is abc"
+    // 7. Natural language Romanian/English password phrases (including multi-word unquoted passwords up to punctuation/newline)
     .replace(
-      /\b((?:parola(?:\s+mea|\s+de\s+la\s+\S+)?|password(?:\s+is)?|my\s+password(?:\s+is)?))(?:\s*:\s*|\s+(?:este|e|is)\s*:?\s*)(?:"[^"]+"|'[^']+'|[^\s,;]+)/gi,
+      /\b((?:parola(?:\s+mea|\s+de\s+la\s+\S+)?|password(?:\s+is)?|my\s+password(?:\s+is)?))(?:\s*:\s*|\s+(?:este|e|is)\s*:?\s*)(?:"[^"]+"|'[^']+'|[^,;\r\n.!?]+?(?=\s*(?:[,;\r\n.!?]|$)))/gi,
       '$1 [ASCUNS]'
     )
-    // 8. Env vars, JSON fields, and key-value secrets: GEMINI_API_KEY=..., *_TOKEN=..., "password": "...", parola=...
+    // 8. Env vars, JSON fields, and key-value secrets: GEMINI_API_KEY=..., *_TOKEN=..., "private_key": "...", "sig": "...", "auth": "...", parola=...
     .replace(
-      /(["']?\b(?:[A-Z0-9_]*?(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD)|token|api_?key|secret|password|passwd|parola|auth_?token)\b["']?)\s*[:=]\s*(?:"[^"]+"|'[^']+'|[^\s,;}\]]+)/gi,
+      /(["']?\b(?:[A-Z0-9_]*?(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY)|token|api_?key|secret|password|passwd|parola|auth_?token|refresh_token|id_token|client_secret|private_key|sig|signature|auth)\b["']?)\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)/gi,
       '$1=[ASCUNS]'
     )
     .replace(
