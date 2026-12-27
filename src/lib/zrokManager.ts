@@ -2,6 +2,7 @@ import { spawn, execFile, ChildProcess } from 'child_process';
 import https from 'https';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { getSetting, setSetting } from '../db/settings.ts';
 
 const ROOT_DIR = process.cwd();
@@ -39,6 +40,7 @@ export interface ZrokStatusSnapshot {
   hasBasicAuth: boolean;
   error: string | null;
   errorAt: string | null;
+  authPauseUntilMs?: number;
   logs: string[];
 }
 
@@ -520,6 +522,47 @@ async function killOrphanedZrokShareProcesses(): Promise<void> {
   await new Promise((r) => setTimeout(r, 300));
 }
 
+function getZrokCryptoKey(): Buffer | null {
+  const secret = (process.env.ADMIN_API_TOKEN || process.env.SESSION_SECRET || '').trim();
+  if (secret.length < 8) return null;
+  return crypto.createHash('sha256').update(`zrok:${secret}`).digest();
+}
+
+function encryptZrokTokenForDb(rawToken: string): string {
+  const clean = String(rawToken || '').trim();
+  if (!clean) return '';
+  const key = getZrokCryptoKey();
+  if (!key) return ''; // Never store plaintext token in DB without server encryption key
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([cipher.update(clean, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `enc:v1:${iv.toString('base64')}:${tag.toString('base64')}:${enc.toString('base64')}`;
+}
+
+function decryptZrokTokenFromDb(stored: string): string {
+  const clean = String(stored || '').trim();
+  if (!clean) return '';
+  if (!clean.startsWith('enc:v1:')) {
+    // Legacy plaintext value in DB: accept in-memory once, caller should migrate/stop re-saving plaintext
+    return clean;
+  }
+  const key = getZrokCryptoKey();
+  if (!key) return '';
+  try {
+    const parts = clean.split(':');
+    if (parts.length !== 5) return '';
+    const iv = Buffer.from(parts[2], 'base64');
+    const tag = Buffer.from(parts[3], 'base64');
+    const enc = Buffer.from(parts[4], 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
 async function loadZrokSettings(): Promise<ZrokSettings> {
   if (settingsLoaded) return zrokSettingsCache;
   try {
@@ -530,8 +573,11 @@ async function loadZrokSettings(): Promise<ZrokSettings> {
         authPauseStateVersion > 0
           ? Number(zrokSettingsCache.authPauseUntilMs || 0)
           : (typeof parsed.authPauseUntilMs === 'number' ? parsed.authPauseUntilMs : 0);
+      const decryptedToken = parsed.tokenEncrypted
+        ? decryptZrokTokenFromDb(String(parsed.tokenEncrypted))
+        : (parsed.token ? decryptZrokTokenFromDb(String(parsed.token)) : '');
       zrokSettingsCache = {
-        token: parsed.token || process.env.ZROK_TOKEN || '',
+        token: decryptedToken || process.env.ZROK_TOKEN || '',
         customName: parsed.customName || process.env.ZROK_CUSTOM_NAME || '',
         autoStart: typeof parsed.autoStart === 'boolean' ? parsed.autoStart : process.env.ZROK_AUTO_START === 'true',
         basicAuth: parsed.basicAuth || '',
@@ -558,9 +604,19 @@ async function saveZrokSettings(partial: Partial<ZrokSettings>): Promise<void> {
     const current = await loadZrokSettings();
     zrokSettingsCache = { ...current, ...partial };
     try {
-      await setSetting('zrok_settings', JSON.stringify(zrokSettingsCache));
-    } catch (err) {
-      console.warn('[ZROK] Could not persist zrok_settings to DB:', err);
+      const encrypted = encryptZrokTokenForDb(zrokSettingsCache.token);
+      const dbPayload = {
+        tokenEncrypted: encrypted,
+        hasTokenStored: Boolean(zrokSettingsCache.token),
+        customName: zrokSettingsCache.customName,
+        autoStart: zrokSettingsCache.autoStart,
+        basicAuth: zrokSettingsCache.basicAuth,
+        lastPublicUrl: zrokSettingsCache.lastPublicUrl,
+        authPauseUntilMs: zrokSettingsCache.authPauseUntilMs || 0,
+      };
+      await setSetting('zrok_settings', JSON.stringify(dbPayload));
+    } catch (err: any) {
+      console.warn('[ZROK] Could not persist zrok_settings to DB:', sanitizeZrokLogLine(err?.message || String(err)));
     }
   };
   settingsPersistChain = settingsPersistChain.then(run, run);
@@ -821,6 +877,7 @@ async function buildStatusSnapshot(): Promise<ZrokStatusSnapshot> {
     hasBasicAuth: Boolean(settings.basicAuth),
     error: zrokLastError,
     errorAt: zrokLastErrorAt,
+    authPauseUntilMs: Math.max(zrokRetryAfterMs, Number(settings.authPauseUntilMs || 0)),
     logs: [...zrokLogs],
   };
 }
@@ -879,17 +936,7 @@ function maskToken(tok: string): string | null {
 }
 
 export async function getZrokStatus(): Promise<ZrokStatusSnapshot> {
-  const settings = await loadZrokSettings();
-  const activeToken = (settings.token || process.env.ZROK_TOKEN || '').trim();
-  const localEnv = readLocalZrokEnv();
-
-  // Auto-sync silently if DB holds a newer token than .zrok2/environment.json and tunnel isn't active or paused on 401
-  if (activeToken && (!localEnv || localEnv.zrokToken !== activeToken) && !zrokRunning && Date.now() >= zrokRetryAfterMs) {
-    try {
-      await syncLocalEnvWithSettings();
-    } catch {}
-  }
-
+  // Strictly read-only: never trigger enable/sync/network side effects from a status read
   return buildStatusSnapshot();
 }
 
@@ -936,22 +983,37 @@ export async function enableZrok(
     pushZrokLog('Token Zrok schimbat: se curăță mediul anterior și se configurează noul token...');
   }
 
+  // Back up existing working environment before switching tokens so failure never destroys it
+  const backupDirs: Array<{ dir: string; content: string; file: string }> = [];
+  if (!opts?.execFn && localEnv && fs.existsSync(localEnv.filePath)) {
+    try {
+      backupDirs.push({
+        dir: path.dirname(localEnv.filePath),
+        file: localEnv.filePath,
+        content: fs.readFileSync(localEnv.filePath, 'utf8'),
+      });
+    } catch {}
+  }
+  const restoreBackupEnv = () => {
+    for (const b of backupDirs) {
+      try {
+        fs.mkdirSync(b.dir, { recursive: true });
+        fs.writeFileSync(b.file, b.content, { encoding: 'utf8', mode: 0o600 });
+      } catch {}
+    }
+  };
+
   if (!opts?.execFn) {
     await stopTunnelProcessOnly();
     await killOrphanedZrokShareProcesses();
   }
 
-  // Attempt graceful disable first (ignore 401 if old token was revoked)
+  // Test the new token with a clean environment ONLY after snapshotting old env
   try {
     await runExec(['disable'], 8000);
   } catch {}
   if (!opts?.execFn) {
     wipeLocalZrokEnv();
-  }
-
-  // Persist token immediately so DB stays in sync with user intent
-  if (!opts?.execFn) {
-    await saveZrokSettings({ token: cleanToken });
   }
 
   pushZrokLog('Se activează mediul Zrok cu noul token...');
@@ -962,10 +1024,16 @@ export async function enableZrok(
     if (!opts?.execFn) {
       const freshEnv = readLocalZrokEnv();
       await cleanupStaleZrokResources(freshEnv?.envZId);
+      await saveZrokSettings({ token: cleanToken });
     }
     clearZrokAuthPause();
     pushZrokLog('Zrok activat cu succes! Conexiunile vechi au fost curățate.');
   } catch (err: any) {
+    // Restore previous working environment if activation failed
+    if (!opts?.execFn && backupDirs.length > 0) {
+      restoreBackupEnv();
+      pushZrokLog('Activarea noului token a eșuat; mediul Zrok anterior a fost restaurat intact.');
+    }
     const rawMsg = String(err?.message || 'Activarea Zrok a eșuat.');
     if (isZrokUnauthorizedError(rawMsg)) {
       if (typeof opts?.fallbackPort === 'number') {
@@ -979,6 +1047,9 @@ export async function enableZrok(
       throw new Error(pausedMsg);
     }
     const msg = sanitizeTunnelError(rawMsg);
+    // Throttle non-401 retries as well so status checks / watchdogs don't hammer Zrok
+    zrokBackoffAttempts = Math.min(5, zrokBackoffAttempts + 1);
+    zrokRetryAfterMs = Date.now() + Math.min(30 * 60 * 1000, 30_000 * Math.pow(2, zrokBackoffAttempts));
     setZrokLastError(msg);
     pushZrokLog(`EROARE activare: ${msg}`, [cleanToken]);
     throw new Error(msg);
@@ -1062,6 +1133,10 @@ async function startZrokTunnelInternal(
   registerZrokShutdownHooks();
   await ensureZrokBinary();
   const settings = await loadZrokSettings();
+  const pausedUntil = Math.max(zrokRetryAfterMs, Number(settings.authPauseUntilMs || 0));
+  if (!opts?.token && pausedUntil > Date.now() && opts?.fromWatchdog) {
+    throw new Error(zrokLastError || buildZrokAuthPausedMessage());
+  }
 
   if (opts?.token && opts.token.trim()) {
     const enRes = await enableZrok(opts.token.trim(), ZROK_ENV_DESC, { fallbackPort: port });

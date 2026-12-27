@@ -307,13 +307,14 @@ export async function discoverGlobalAiCatalog(): Promise<{
   } catch {}
 
   const liveScanOk = totalKnownModelsOnline > 0;
-  const finalFeatured = featured.length >= 6 ? featured.slice(0, 18) : CURATED_FALLBACK_MODELS;
+  const usedFallbackFeatured = featured.length < 6;
+  const finalFeatured = !usedFallbackFeatured ? featured.slice(0, 18) : CURATED_FALLBACK_MODELS;
   const finalNewest = newestDiscoveredModels.length > 0 ? newestDiscoveredModels.slice(0, 8) : CURATED_FALLBACK_MODELS.filter((m) => m.era === 'new');
   const finalClassic = classicDiscoveredModels.length > 0 ? classicDiscoveredModels.slice(0, 6) : CURATED_FALLBACK_MODELS.filter((m) => m.era === 'classic');
   const finalTotal = totalKnownModelsOnline;
   const familiesCount = discoveredOrgs.size > 0 ? discoveredOrgs.size : 0;
 
-  const liveSummaryText = liveScanOk
+  const liveSummaryText = liveScanOk && !usedFallbackFeatured && sources.length >= 2
     ? `Catalog global scanat live: ${finalTotal} modele AI active din ${familiesCount} organizații (Noi: ${finalNewest
         .slice(0, 5)
         .map((m) => m.name)
@@ -321,6 +322,8 @@ export async function discoverGlobalAiCatalog(): Promise<{
         .slice(0, 4)
         .map((m) => m.name)
         .join(', ')}).${wikiSnippets.length ? ` Web Context: ${wikiSnippets.slice(0, 2).join(' | ')}` : ''}`
+    : liveScanOk
+    ? `Scanare parțială (cu fallback local pentru sursele care nu au răspuns): ${finalTotal} modele raportate live, ${finalFeatured.length} afișate.${wikiSnippets.length ? ` Web Context: ${wikiSnippets.slice(0, 2).join(' | ')}` : ''}`
     : `Listă de rezervă locală (scanarea live a cataloagelor GitHub Models / OpenRouter nu a răspuns): ${finalFeatured.length} modele de referință.${wikiSnippets.length ? ` Web Context: ${wikiSnippets.slice(0, 2).join(' | ')}` : ''}`;
 
   return {

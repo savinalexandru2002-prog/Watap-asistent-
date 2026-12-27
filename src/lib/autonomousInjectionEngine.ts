@@ -372,6 +372,8 @@ export interface AutonomousInjectionHandlerDeps {
   logAction: (msg: string) => void;
   getBudget: () => number;
   setBudget: (val: number) => void;
+  reserveBudgetAtomic?: (amount: number, maxCap?: number) => { ok: boolean; reserved: number; dateKey: string; usedAfter: number };
+  refundBudgetAtomic?: (unused: number, dateKey?: string) => number;
   getBudgetDate: () => string;
   setBudgetDate: (val: string) => void;
   getBudgetLimit: () => number;
@@ -424,11 +426,45 @@ export async function handleInjectInstructionEndpoint(
   setIsInjectionRunning(true);
   setLastInjectionTimestamp(Date.now());
   const budgetLimit = Math.max(0, deps.getBudgetLimit());
-  const budgetBeforeRun = Math.max(0, Math.min(budgetLimit, validation.updatedBudgetUsed));
-  const remainingBudget = Math.max(0, budgetLimit - budgetBeforeRun);
-  const preReservedCalls = Math.min(remainingBudget, Math.max(1, validation.estimatedSwarmCalls));
-  deps.setBudget(Math.min(budgetLimit, budgetBeforeRun + preReservedCalls));
-  deps.setBudgetDate(validation.updatedBudgetDate);
+  const wantReserve = Math.max(1, validation.estimatedSwarmCalls);
+  const remainingBudgetFallback = Math.max(
+    0,
+    budgetLimit - Math.max(0, Math.min(budgetLimit, validation.updatedBudgetUsed))
+  );
+  let reservedCalls = 0;
+  let maxAllowedForRun = 0;
+  let reservedDateKey = validation.updatedBudgetDate;
+  if (deps.reserveBudgetAtomic) {
+    const resv = deps.reserveBudgetAtomic(wantReserve, budgetLimit);
+    if (!resv.ok || resv.reserved <= 0) {
+      setIsInjectionRunning(false);
+      res.status(429).json({
+        success: false,
+        error: `Cota Bau atinsă (${resv.usedAfter}/${budgetLimit} apeluri zilnic).`,
+      });
+      return;
+    }
+    reservedCalls = resv.reserved;
+    maxAllowedForRun = reservedCalls;
+    reservedDateKey = resv.dateKey;
+  } else {
+    const budgetBeforeRun = Math.max(0, Math.min(budgetLimit, validation.updatedBudgetUsed));
+    reservedCalls = Math.min(remainingBudgetFallback, wantReserve);
+    maxAllowedForRun = remainingBudgetFallback;
+    deps.setBudget(Math.min(budgetLimit, budgetBeforeRun + reservedCalls));
+    deps.setBudgetDate(validation.updatedBudgetDate);
+  }
+  const applyAtomicDelta = (actualCalls: number): number => {
+    const clamped = Math.max(0, Math.min(maxAllowedForRun, actualCalls));
+    if (deps.refundBudgetAtomic) {
+      const unused = Math.max(0, reservedCalls - clamped);
+      if (unused > 0) return deps.refundBudgetAtomic(unused, reservedDateKey);
+      return deps.getBudget();
+    }
+    const next = Math.min(budgetLimit, Math.max(0, validation.updatedBudgetUsed + clamped));
+    deps.setBudget(next);
+    return next;
+  };
   // NOTE: lastAutonomousRunDate is intentionally NOT touched here so 08:00 morning backup and cycle are NOT skipped!
 
   try {
@@ -437,15 +473,14 @@ export async function handleInjectInstructionEndpoint(
     const swarmRes = await deps.runSwarm({
       prompt: `Instrucțiune/Cod injectat de proprietar pentru clasa AI:\n${prompt}\n\nFiecare AI configurat scrie separat: 1) Cauza identificată, 2) Propunerea ta concretă, 3) Comentariu/Observație față de abordare. Scurt și la obiect.`,
       systemInstruction: 'Ești motorul central al clasei AI a Alexiei. Analizează solicitarea tehnic, fără secrete.',
-      maxBudgetCalls: remainingBudget,
+      maxBudgetCalls: maxAllowedForRun,
     });
     recordFactJournal('Clasa AI', 'runSwarm', `Motoare: ${(swarmRes.enginesUsed || []).join(', ') || swarmRes.modelUsed || 'necunoscut'} · ${prompt.length} bytes.`);
 
     const successfulEnginesCount = Math.max(1, swarmRes.enginesUsed?.length || 1);
     const rawCountedCalls = Math.max(successfulEnginesCount, Number(swarmRes.attemptedCalls || 0));
-    const totalCountedCalls = Math.min(remainingBudget, rawCountedCalls);
-    const updatedBudget = Math.min(budgetLimit, budgetBeforeRun + totalCountedCalls);
-    deps.setBudget(updatedBudget);
+    const totalCountedCalls = Math.min(maxAllowedForRun, rawCountedCalls);
+    const updatedBudget = applyAtomicDelta(totalCountedCalls);
 
     // Salvează persistent bugetul imediat și nu ignora rezultatul
     const pBudget = await deps.persistSetting(
@@ -660,9 +695,8 @@ export async function handleInjectInstructionEndpoint(
     const rawAttemptedCalls = hasExplicitAttempted
       ? Math.max(0, e.attemptedCalls)
       : Math.max(1, validation.estimatedSwarmCalls || 1);
-    const attemptedCalls = Math.min(remainingBudget, rawAttemptedCalls);
-    const updatedBudgetFail = Math.min(budgetLimit, budgetBeforeRun + attemptedCalls);
-    deps.setBudget(updatedBudgetFail);
+    const attemptedCalls = Math.min(maxAllowedForRun, rawAttemptedCalls);
+    const updatedBudgetFail = applyAtomicDelta(attemptedCalls);
 
     const pFail = await deps.persistSetting(
       'autonomous_daily_budget',

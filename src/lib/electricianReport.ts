@@ -82,13 +82,19 @@ function cleanPhotos(raw: unknown): ElectricianPhotoItem[] {
   if (!Array.isArray(raw)) return [];
   return raw
     .filter((p: any) => p && typeof p.dataUrl === 'string' && p.dataUrl.startsWith('data:image/') && p.dataUrl.length <= 2_500_000)
-    .map((p: any) => ({
-      id: typeof p.id === 'string' && p.id.trim() ? p.id.trim().slice(0, 40) : `ph-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-      caption: cleanText(p.caption, 140),
-      mimeType: cleanText(p.mimeType || 'image/jpeg', 40),
-      dataUrl: p.dataUrl,
-      addedAt: typeof p.addedAt === 'string' ? p.addedAt : new Date().toISOString(),
-    }))
+    .map((p: any) => {
+      const item: ElectricianPhotoItemWithKey = {
+        id: typeof p.id === 'string' && p.id.trim() ? p.id.trim().slice(0, 40) : `ph-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        caption: cleanText(p.caption, 140),
+        mimeType: cleanText(p.mimeType || 'image/jpeg', 40),
+        dataUrl: p.dataUrl,
+        addedAt: typeof p.addedAt === 'string' ? p.addedAt : new Date().toISOString(),
+      };
+      if (typeof p.idempotencyKey === 'string' && p.idempotencyKey.trim()) {
+        item.idempotencyKey = p.idempotencyKey.trim().slice(0, 80);
+      }
+      return item;
+    })
     .slice(0, 12);
 }
 
@@ -163,6 +169,9 @@ export async function initElectricianReports(): Promise<number> {
         materials: cleanMaterials(r.materials),
         observations: cleanText(r.observations, 800),
         photos: cleanPhotos(r.photos),
+        ...(typeof r.idempotencyKey === 'string' && r.idempotencyKey.trim()
+          ? { idempotencyKey: r.idempotencyKey.trim().slice(0, 80) }
+          : {}),
         createdAt: String(r.createdAt || new Date().toISOString()),
         updatedAt: String(r.updatedAt || new Date().toISOString()),
       }));
@@ -264,14 +273,14 @@ export async function updateElectricianReport(
   return report;
 }
 
-export async function addMaterialToReport(
+export async function addMaterialToReportWithStatus(
   numOrId: number | string,
   mat: { name: string; quantity: string; unit: string }
-): Promise<ElectricianReport | null> {
+): Promise<{ report: ElectricianReport | null; persistOk: boolean }> {
   const target = getElectricianReportByNumberOrId(numOrId);
-  if (!target) return null;
+  if (!target) return { report: null, persistOk: true };
   const safeName = cleanText(mat.name, 100);
-  if (!safeName) return target;
+  if (!safeName) return { report: { ...target }, persistOk: true };
   target.materials.push({
     id: `mat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     name: safeName,
@@ -279,20 +288,36 @@ export async function addMaterialToReport(
     unit: cleanText(mat.unit || 'buc', 24),
   });
   target.updatedAt = new Date().toISOString();
-  await persistReports();
-  return { ...target };
+  const persistOk = await persistReports();
+  return { report: { ...target }, persistOk };
+}
+
+export async function addMaterialToReport(
+  numOrId: number | string,
+  mat: { name: string; quantity: string; unit: string }
+): Promise<ElectricianReport | null> {
+  const { report } = await addMaterialToReportWithStatus(numOrId, mat);
+  return report;
+}
+
+export async function removeMaterialFromReportWithStatus(
+  numOrId: number | string,
+  materialId: string
+): Promise<{ report: ElectricianReport | null; persistOk: boolean }> {
+  const target = getElectricianReportByNumberOrId(numOrId);
+  if (!target) return { report: null, persistOk: true };
+  target.materials = target.materials.filter((m) => m.id !== materialId);
+  target.updatedAt = new Date().toISOString();
+  const persistOk = await persistReports();
+  return { report: { ...target }, persistOk };
 }
 
 export async function removeMaterialFromReport(
   numOrId: number | string,
   materialId: string
 ): Promise<ElectricianReport | null> {
-  const target = getElectricianReportByNumberOrId(numOrId);
-  if (!target) return null;
-  target.materials = target.materials.filter((m) => m.id !== materialId);
-  target.updatedAt = new Date().toISOString();
-  await persistReports();
-  return { ...target };
+  const { report } = await removeMaterialFromReportWithStatus(numOrId, materialId);
+  return report;
 }
 
 export async function attachPhotoToReportWithStatus(
@@ -344,7 +369,7 @@ export async function attachPhotoToReport(
 export async function deleteElectricianReport(
   numOrId: number | string,
   confirmed: boolean
-): Promise<{ ok: boolean; deleted: boolean; error?: string }> {
+): Promise<{ ok: boolean; deleted: boolean; persistOk?: boolean; error?: string }> {
   if (!confirmed) {
     return { ok: false, deleted: false, error: 'Confirmarea explicită este necesară pentru a șterge raportul.' };
   }
@@ -353,8 +378,8 @@ export async function deleteElectricianReport(
     return { ok: false, deleted: false, error: 'Raport negăsit.' };
   }
   reports = reports.filter((r) => r.id !== target.id);
-  await persistReports();
-  return { ok: true, deleted: true };
+  const persistOk = await persistReports();
+  return { ok: true, deleted: true, persistOk };
 }
 
 export function formatReportForWhatsApp(r: ElectricianReport): string {

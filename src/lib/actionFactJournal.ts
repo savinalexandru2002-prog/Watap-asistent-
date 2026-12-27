@@ -73,10 +73,10 @@ export async function initActionFactJournal(): Promise<{ answersLoaded: number; 
     if (rawAns) {
       const parsed = JSON.parse(rawAns);
       if (Array.isArray(parsed)) {
-        answerHistory = parsed
-          .filter((x) => x && typeof x === 'object' && x.provider)
-          .slice(0, 120);
-        answersLoaded = answerHistory.length;
+        const dbAns = parsed.filter((x) => x && typeof x === 'object' && x.provider);
+        const existingIds = new Set(answerHistory.map((x) => x.id));
+        answerHistory = [...answerHistory, ...dbAns.filter((x) => !existingIds.has(x.id))].slice(0, 120);
+        answersLoaded = dbAns.length;
       }
     }
   } catch {}
@@ -85,10 +85,10 @@ export async function initActionFactJournal(): Promise<{ answersLoaded: number; 
     if (rawFacts) {
       const parsed = JSON.parse(rawFacts);
       if (Array.isArray(parsed)) {
-        factJournal = parsed
-          .filter((x) => x && typeof x === 'object' && x.toolName)
-          .slice(0, 120);
-        factsLoaded = factJournal.length;
+        const dbFacts = parsed.filter((x) => x && typeof x === 'object' && x.toolName);
+        const existingIds = new Set(factJournal.map((x) => x.id));
+        factJournal = [...factJournal, ...dbFacts.filter((x) => !existingIds.has(x.id))].slice(0, 120);
+        factsLoaded = dbFacts.length;
       }
     }
   } catch {}

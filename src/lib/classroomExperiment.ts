@@ -29,6 +29,7 @@ export interface ClassroomBoardPost {
   authorName: string;
   authorRole: string;
   providerId?: string;
+  modelUsed?: string;
   plannedAuthorName?: string;
   kind: ClassroomPostKind;
   content: string;
@@ -455,6 +456,7 @@ export function addBoardPost(post: {
   authorName: string;
   authorRole: string;
   providerId?: string;
+  modelUsed?: string;
   plannedAuthorName?: string;
   kind: ClassroomPostKind;
   content: string;
@@ -467,6 +469,7 @@ export function addBoardPost(post: {
     authorName: cleanClassroomText(post.authorName, 60) || 'AI Clasa',
     authorRole: cleanClassroomText(post.authorRole, 60) || 'Bancă AI',
     providerId: post.providerId,
+    modelUsed: post.modelUsed ? cleanClassroomText(post.modelUsed, 80) : undefined,
     plannedAuthorName: post.plannedAuthorName ? cleanClassroomText(post.plannedAuthorName, 60) : undefined,
     kind: post.kind,
     content: clean,
@@ -574,6 +577,7 @@ export async function runExperimentRound(deps: ExperimentRoundDeps): Promise<Exp
       roundParticipants.push(rotatedAiAgents[k]);
     }
     const maxToRun = Math.min(maxMessages, roundParticipants.length);
+    const usedProvidersThisRound = new Set<string>();
 
     for (let i = 0; i < maxToRun; i++) {
       if (!state.enabled) {
@@ -588,16 +592,19 @@ export async function runExperimentRound(deps: ExperimentRoundDeps): Promise<Exp
         stoppedReason = `Bugetul separat al rundei epuizat (${state.roundBudgetUsed}/${roundBudgetLimit}).`;
         break;
       }
-      if (deps.reserveGlobalBudget && !deps.reserveGlobalBudget()) {
-        stoppedReason = 'Plafonul zilnic Bau/autonomie a fost atins.';
-        break;
-      }
 
       const agent = roundParticipants[i];
       const requestedProviderId =
         agent.providerId ||
-        rotatedAiAgents[(agent.kind === 'bau' ? 1 : agent.kind === 'remy' ? 2 : i) % rotatedAiAgents.length]?.providerId ||
+        rotatedAiAgents.find((a) => a.providerId && !usedProvidersThisRound.has(a.providerId.toLowerCase()))?.providerId ||
+        rotatedAiAgents[i % rotatedAiAgents.length]?.providerId ||
         defaultProviderId;
+      if (!requestedProviderId) continue;
+      usedProvidersThisRound.add(requestedProviderId.toLowerCase());
+      if (deps.reserveGlobalBudget && !deps.reserveGlobalBudget()) {
+        stoppedReason = 'Plafonul zilnic Bau/autonomie a fost atins.';
+        break;
+      }
       const kind = kinds[(state.roundCount + i) % kinds.length];
 
       // Reserve separate budget BEFORE calling AI
@@ -690,6 +697,7 @@ export async function runExperimentRound(deps: ExperimentRoundDeps): Promise<Exp
         authorName: postAuthorName,
         authorRole: postAuthorRole,
         providerId: actualProviderId,
+        modelUsed: res.modelUsed || actualProviderLabel,
         plannedAuthorName,
         kind,
         content: res.text,

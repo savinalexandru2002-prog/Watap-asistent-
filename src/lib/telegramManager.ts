@@ -92,6 +92,7 @@ export interface TelegramHooks {
   onStartCommand: (senderName: string) => Promise<string>;
   onBauStartCommand?: (senderName: string) => Promise<string>;
   onBauPauseCommand?: (senderName: string) => Promise<string>;
+  onConfirmProtectedCommand?: (confirmationId: string, senderName: string) => Promise<string>;
   isBauEnabled?: () => boolean;
   onBauInstruction?: (params: {
     instruction: string;
@@ -157,6 +158,7 @@ const TELEGRAM_COMMANDS_LIST = [
   { command: '/respinge', description: 'Respinge ultima propunere Bau sau rescriere cod', ownerOnly: true },
   { command: '/bau_start', description: 'Pornește autonomia lui Bau și a clasei AI', ownerOnly: true },
   { command: '/bau_pauza', description: 'Pune pe pauză autonomia Bau (chatul WA/TG continuă)', ownerOnly: true },
+  { command: '/confirmare', description: 'Confirmă separat o zonă protejată: /confirmare <id>', ownerOnly: true },
   { command: '/stop', description: 'Oprește răspunsurile automate Alexia', ownerOnly: true },
   { command: '/porneste', description: 'Pornește răspunsurile automate Alexia', ownerOnly: true },
   { command: '/status', description: 'Sănătate reală WhatsApp / DB / AI / zrok', ownerOnly: true },
@@ -1409,6 +1411,15 @@ class TelegramManager {
           reply = this.hooks.onBauPauseCommand
             ? await this.hooks.onBauPauseCommand(senderName)
             : 'Controlul Bau nu este configurat în server.';
+        } else if (normalizedCmd === '/confirmare') {
+          const confId = text.replace(/^\/confirmare(?:@[A-Za-z0-9_]+)?\s*/i, '').trim();
+          if (!confId) {
+            reply = 'Folosește: /confirmare <confirmationId> (primit la o propunere Bau care atinge o zonă protejată).';
+          } else if (typeof (this.hooks as any).onConfirmProtectedCommand === 'function') {
+            reply = await (this.hooks as any).onConfirmProtectedCommand(confId, senderName);
+          } else {
+            reply = 'Confirmarea zonelor protejate nu este configurată în server.';
+          }
         } else if (normalizedCmd === '/stop') reply = await this.hooks.onStopCommand(senderName);
         else if (normalizedCmd === '/porneste' || normalizedCmd === '/pornește') reply = await this.hooks.onStartCommand(senderName);
         else if (normalizedCmd === '/status') reply = await this.hooks.onStatusCommand();

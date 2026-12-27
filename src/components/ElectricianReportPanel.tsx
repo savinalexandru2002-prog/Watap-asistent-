@@ -73,15 +73,21 @@ export function ElectricianReportPanel() {
     }
   };
 
+  const createKeyRef = React.useRef<string | null>(null);
+  const photoKeyMapRef = React.useRef<Record<string, string>>({});
+
   const handleCreate = async () => {
     setBusy(true);
     setNotice(null);
     setNoticeIsError(false);
+    const idempotencyKey =
+      createKeyRef.current || `rep-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    createKeyRef.current = idempotencyKey;
     try {
       const res = await authedFetch('/api/reports', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
+        body: JSON.stringify({ idempotencyKey }),
       });
       const d = await res.json().catch(() => ({}));
       if (!res.ok || !d.report) {
@@ -89,12 +95,17 @@ export function ElectricianReportPanel() {
         setNotice(d.error || 'Eroare la crearea raportului în baza de date.');
         return;
       }
+      createKeyRef.current = null;
       setActive(d.report);
       setWorkersText('');
       setWhatsappText(d.whatsappText || '');
       setShowList(false);
       await loadReports();
-      setNotice(`Raport #${d.report.number} creat (data automată azi).`);
+      setNotice(
+        d.deduplicated
+          ? `Raport #${d.report.number} recuperat fără duplicat.`
+          : `Raport #${d.report.number} creat (data automată azi).`
+      );
     } catch {
       setNoticeIsError(true);
       setNotice('Eroare rețea la crearea raportului.');
@@ -205,11 +216,15 @@ export function ElectricianReportPanel() {
         return;
       }
       setNoticeIsError(false);
+      const sig = `${active.id}:${file.name}:${file.size}:${file.lastModified}`;
+      const idempotencyKey =
+        photoKeyMapRef.current[sig] || `ph-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      photoKeyMapRef.current[sig] = idempotencyKey;
       try {
         const res = await authedFetch(`/api/reports/${encodeURIComponent(active.id)}/photos`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ caption: file.name, mimeType: file.type || 'image/jpeg', dataUrl }),
+          body: JSON.stringify({ caption: file.name, mimeType: file.type || 'image/jpeg', dataUrl, idempotencyKey }),
         });
         const d = await res.json().catch(() => ({}));
         if (!res.ok || !d.report) {
@@ -217,10 +232,17 @@ export function ElectricianReportPanel() {
           setNotice(d.error || 'Eroare la salvarea pozei în baza de date.');
           return;
         }
+        delete photoKeyMapRef.current[sig];
         setActive(d.report);
         if (typeof d.whatsappText === 'string') setWhatsappText(d.whatsappText);
         await loadReports();
-        setNotice(d.persistOk === false ? 'Poză atașată doar local (verifică baza de date).' : 'Poză atașată raportului.');
+        setNotice(
+          d.deduplicated
+            ? 'Poză deja atașată (evitat duplicat).'
+            : d.persistOk === false
+            ? 'Poză atașată doar local (verifică baza de date).'
+            : 'Poză atașată raportului.'
+        );
       } catch {
         setNoticeIsError(true);
         setNotice('Eroare rețea la atașarea pozei.');

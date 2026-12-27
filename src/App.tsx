@@ -44,6 +44,7 @@ import {
   Send,
 } from 'lucide-react';
 import { auth, googleAuthProvider } from './lib/firebase.ts';
+import { authedFetch } from './lib/authedFetch.ts';
 import { onAuthStateChanged, signInWithPopup, signOut, User as FirebaseUser } from 'firebase/auth';
 import { ScpMissionControl } from './components/ScpMissionControl.tsx';
 import { MilitaryAlphabetPanel } from './components/MilitaryAlphabetPanel.tsx';
@@ -1255,8 +1256,54 @@ export default function App() {
     return () => window.removeEventListener('gmp-quota-exceeded', handleQuotaExceeded);
   }, []);
 
+  const [accountRole, setAccountRole] = useState<'owner' | 'approved' | 'pending' | 'blocked' | null>(null);
+  const [userSpaceTheme, setUserSpaceTheme] = useState('default');
+  const [userSpaceNote, setUserSpaceNote] = useState('');
+  const [userSpaceReports, setUserSpaceReports] = useState<string[]>([]);
+  const [userSpaceMemory, setUserSpaceMemory] = useState<string[]>([]);
+  const [userSpaceQuota, setUserSpaceQuota] = useState<{ usedToday: number; limitPerDay: number }>({ usedToday: 0, limitPerDay: 20 });
+  const [userSpaceNotice, setUserSpaceNotice] = useState<string | null>(null);
+  const [ownerUsersList, setOwnerUsersList] = useState<Array<{ uid: string; email: string; displayName: string | null; status: string }>>([]);
+  const [showOwnerUsersModal, setShowOwnerUsersModal] = useState(false);
+
   useEffect(() => {
-    if (!user) return;
+    if (!user) {
+      setAccountRole(null);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await authedFetch('/api/auth/me');
+        const d = await res.json().catch(() => ({}));
+        if (cancelled) return;
+        if (res.ok && d.role) {
+          setAccountRole(d.role);
+          if (d.role === 'approved') {
+            const [tRes, rRes, mRes, qRes] = await Promise.all([
+              authedFetch('/api/user/space/background_theme').then((r) => r.json()).catch(() => ({})),
+              authedFetch('/api/user/space/reports').then((r) => r.json()).catch(() => ({})),
+              authedFetch('/api/user/space/memory').then((r) => r.json()).catch(() => ({})),
+              authedFetch('/api/user/space/quota').then((r) => r.json()).catch(() => ({})),
+            ]);
+            if (cancelled) return;
+            if (tRes?.data?.theme) setUserSpaceTheme(String(tRes.data.theme));
+            if (Array.isArray(rRes?.data)) setUserSpaceReports(rRes.data);
+            if (Array.isArray(mRes?.data)) setUserSpaceMemory(mRes.data);
+            if (qRes?.data && typeof qRes.data.limitPerDay === 'number') setUserSpaceQuota(qRes.data);
+          }
+        } else {
+          setAccountRole('pending');
+        }
+      } catch {
+        if (!cancelled) setAccountRole('pending');
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [user]);
+
+  useEffect(() => {
+    if (!user || accountRole !== 'owner') return;
     const runFastPoll = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       fetchStatus();
@@ -2242,6 +2289,162 @@ export default function App() {
     );
   }
 
+  if (accountRole && accountRole !== 'owner') {
+    const saveSection = async (section: string, data: unknown, okMsg: string) => {
+      setUserSpaceNotice(null);
+      try {
+        const res = await authedFetch(`/api/user/space/${section}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ data }),
+        });
+        const d = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setUserSpaceNotice(d.error || 'Nu s-a putut salva în spațiul tău personal.');
+          return false;
+        }
+        setUserSpaceNotice(okMsg);
+        return true;
+      } catch {
+        setUserSpaceNotice('Eroare de rețea.');
+        return false;
+      }
+    };
+
+    return (
+      <div className={`min-h-screen text-slate-100 p-6 sm:p-10 ${userSpaceTheme === 'slate' ? 'bg-slate-900' : userSpaceTheme === 'emerald' ? 'bg-[#041411]' : 'bg-[#05070B]'}`}>
+        <div className="max-w-3xl mx-auto space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-white/[0.08]">
+            <div>
+              <h1 className="font-display text-2xl font-semibold text-white">Alexia · Spațiul Tău Personal</h1>
+              <p className="text-xs text-slate-400 mt-1">
+                Autentificat ca {user.email || user.displayName || 'utilizator Google'} · Rol: {accountRole === 'approved' ? 'Aprobat' : accountRole === 'blocked' ? 'Blocat' : 'În așteptarea aprobării'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="h-9 px-3.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] border border-white/[0.1] text-xs font-medium cursor-pointer"
+            >
+              Deconectare
+            </button>
+          </div>
+
+          {accountRole !== 'approved' ? (
+            <div className="p-5 rounded-xl bg-amber-950/30 border border-amber-500/30 text-sm text-amber-200 space-y-2">
+              <div className="font-semibold">
+                {accountRole === 'blocked'
+                  ? 'Contul tău a fost blocat de administrator.'
+                  : 'Contul tău este în așteptarea aprobării proprietarului.'}
+              </div>
+              <p className="text-xs text-amber-100/80">
+                Spațiul personal (rapoarte, memorie, teme și setări) este izolat și se activează după aprobare. Nu ai acces la WhatsApp, Telegram, secrete, backup sau setări de server ale proprietarului.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {userSpaceNotice && (
+                <div className="p-3 rounded-lg bg-emerald-950/40 border border-emerald-500/30 text-xs text-emerald-200">
+                  {userSpaceNotice}
+                </div>
+              )}
+
+              <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2">
+                <div className="text-xs font-semibold text-white">Cota zilnică personală</div>
+                <div className="text-xs text-slate-300 font-mono">
+                  {userSpaceQuota.usedToday} / {userSpaceQuota.limitPerDay} acțiuni astăzi
+                </div>
+              </div>
+
+              <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2">
+                <div className="text-xs font-semibold text-white">Temă fundal personală</div>
+                <div className="flex flex-wrap gap-2">
+                  {['default', 'slate', 'emerald'].map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={async () => {
+                        setUserSpaceTheme(t);
+                        await saveSection('background_theme', { theme: t }, `Tema „${t}” a fost salvată.`);
+                      }}
+                      className={`h-8 px-3 rounded-lg text-xs border cursor-pointer ${
+                        userSpaceTheme === t
+                          ? 'bg-emerald-500 text-slate-950 border-emerald-400 font-semibold'
+                          : 'bg-white/[0.04] border-white/[0.1] text-slate-200'
+                      }`}
+                    >
+                      {t}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-3">
+                <div className="text-xs font-semibold text-white">Rapoarte &amp; Memorie personală (izolate per cont Google)</div>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    value={userSpaceNote}
+                    onChange={(e) => setUserSpaceNote(e.target.value)}
+                    placeholder="Scrie un raport sau o notă personală..."
+                    className="flex-1 min-w-[200px] h-9 px-3 rounded-lg bg-[#0B0E14] border border-white/[0.12] text-xs text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const clean = userSpaceNote.trim();
+                      if (!clean) return;
+                      const nextRep = [clean, ...userSpaceReports].slice(0, 50);
+                      if (await saveSection('reports', nextRep, 'Raport personal salvat izolat.')) {
+                        setUserSpaceReports(nextRep);
+                        setUserSpaceNote('');
+                      }
+                    }}
+                    className="h-9 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold cursor-pointer"
+                  >
+                    Salvează raport
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const clean = userSpaceNote.trim();
+                      if (!clean) return;
+                      const nextMem = [clean, ...userSpaceMemory].slice(0, 50);
+                      if (await saveSection('memory', nextMem, 'Memorie personală salvată izolat.')) {
+                        setUserSpaceMemory(nextMem);
+                        setUserSpaceNote('');
+                      }
+                    }}
+                    className="h-9 px-3 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.1] text-xs font-medium cursor-pointer"
+                  >
+                    Salvează în memorie
+                  </button>
+                </div>
+                <div className="grid sm:grid-cols-2 gap-3 text-xs">
+                  <div>
+                    <div className="text-[11px] text-slate-400 mb-1">Rapoartele mele ({userSpaceReports.length})</div>
+                    <ul className="space-y-1">
+                      {userSpaceReports.slice(0, 10).map((r, i) => (
+                        <li key={i} className="p-2 rounded bg-[#0B0E14] border border-white/[0.05] text-slate-200">{r}</li>
+                      ))}
+                    </ul>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-slate-400 mb-1">Memoria mea ({userSpaceMemory.length})</div>
+                    <ul className="space-y-1">
+                      {userSpaceMemory.slice(0, 10).map((m, i) => (
+                        <li key={i} className="p-2 rounded bg-[#0B0E14] border border-white/[0.05] text-slate-200">{m}</li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   const NAV_ITEMS: Array<{
     id: AppPageId;
     label: string;
@@ -2415,15 +2618,96 @@ export default function App() {
                 <div className="text-[10px] text-slate-500 truncate">{user.email || 'Admin autentificat'}</div>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="p-1.5 text-slate-500 hover:text-red-400 transition-colors cursor-pointer shrink-0"
-              title="Deconectare"
-            >
-              <LogOut className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={async () => {
+                  setShowOwnerUsersModal(true);
+                  const res = await authedFetch('/api/owner/users').catch(() => null);
+                  const d = res ? await res.json().catch(() => ({})) : {};
+                  if (Array.isArray(d.users)) setOwnerUsersList(d.users);
+                }}
+                className="p-1.5 text-slate-400 hover:text-emerald-400 transition-colors cursor-pointer text-[11px]"
+                title="Conturi Google (aprobare / blocare)"
+              >
+                👥
+              </button>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="p-1.5 text-slate-500 hover:text-red-400 transition-colors cursor-pointer shrink-0"
+                title="Deconectare"
+              >
+                <LogOut className="w-4 h-4" />
+              </button>
+            </div>
           </div>
+          {showOwnerUsersModal && (
+            <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+              <div className="w-full max-w-lg rounded-2xl bg-[#0B0E14] border border-white/[0.12] p-5 space-y-4">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-sm font-semibold text-white">Conturi Google înregistrate</h2>
+                  <button
+                    type="button"
+                    onClick={() => setShowOwnerUsersModal(false)}
+                    className="text-xs text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    Închide
+                  </button>
+                </div>
+                {ownerUsersList.length === 0 ? (
+                  <div className="text-xs text-slate-400">Niciun alt cont Google înregistrat încă.</div>
+                ) : (
+                  <div className="space-y-2 max-h-72 overflow-y-auto">
+                    {ownerUsersList.map((u) => (
+                      <div key={u.uid} className="p-3 rounded-lg bg-white/[0.03] border border-white/[0.08] flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0">
+                          <div className="font-medium text-white truncate">{u.displayName || u.email}</div>
+                          <div className="text-[11px] text-slate-400 truncate">{u.email} · {u.status}</div>
+                        </div>
+                        <div className="flex gap-1.5">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const r = await authedFetch(`/api/owner/users/${encodeURIComponent(u.uid)}/status`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ status: 'approved' }),
+                              });
+                              const d = await r.json().catch(() => ({}));
+                              if (r.ok && d.user) {
+                                setOwnerUsersList((prev) => prev.map((x) => (x.uid === u.uid ? d.user : x)));
+                              }
+                            }}
+                            className="h-7 px-2.5 rounded bg-emerald-500 text-slate-950 font-semibold cursor-pointer"
+                          >
+                            Aprobă
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const r = await authedFetch(`/api/owner/users/${encodeURIComponent(u.uid)}/status`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ status: 'blocked' }),
+                              });
+                              const d = await r.json().catch(() => ({}));
+                              if (r.ok && d.user) {
+                                setOwnerUsersList((prev) => prev.map((x) => (x.uid === u.uid ? d.user : x)));
+                              }
+                            }}
+                            className="h-7 px-2.5 rounded bg-red-900/70 text-red-200 border border-red-500/40 cursor-pointer"
+                          >
+                            Blochează
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       </aside>
 

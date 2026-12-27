@@ -444,26 +444,66 @@ export function AutonomousTeamDashboard() {
     }
   };
 
-  const handleApproveProposal = async () => {
+  const [pendingProtectedConfirm, setPendingProtectedConfirm] = useState<{
+    confirmationId: string;
+    reason: string;
+    cycleId?: string;
+  } | null>(null);
+
+  const handleApproveProposal = async (stagedConfirmationId?: string) => {
     setLoading(true);
     setActionNotice('⏳ Rulez backup + verificările reale (teste, tsc, vite build)...');
     try {
       const res = await authedFetch('/api/autonomous/approve-proposal', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cycleId: cycle?.id }),
+        body: JSON.stringify({
+          cycleId: cycle?.id,
+          ...(stagedConfirmationId ? { stagedConfirmationId } : {}),
+        }),
       });
       const data = await res.json();
       if (data.success && data.cycle) {
+        setPendingProtectedConfirm(null);
         setCycle(data.cycle);
         setActionNotice(data.message || '✅ Propunerea a fost aprobată și verificată real (cu backup salvat).');
         fetchAllTeamData();
+      } else if (data.requiresSeparateConfirmation && data.confirmationId) {
+        setPendingProtectedConfirm({
+          confirmationId: String(data.confirmationId),
+          reason: String(data.error || data.reason || 'Acțiunea atinge o zonă protejată și necesită confirmare separată.'),
+          cycleId: cycle?.id,
+        });
+        setActionNotice('🛡️ Zonă protejată detectată — confirmă separat mai jos dacă dorești aprobarea.');
       } else {
         setActionNotice(`❌ ${data.error || 'Nu s-a putut aproba propunerea.'}`);
         fetchAllTeamData();
       }
     } catch {
       setActionNotice('❌ Eroare la aprobare.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleConfirmProtected = async () => {
+    if (!pendingProtectedConfirm) return;
+    setLoading(true);
+    try {
+      const cRes = await authedFetch('/api/autonomous/confirm-protected', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirmationId: pendingProtectedConfirm.confirmationId }),
+      });
+      const cData = await cRes.json().catch(() => ({}));
+      if (!cRes.ok || !cData.success) {
+        setActionNotice(`❌ ${cData.error || 'Confirmarea separată a expirat sau a fost respinsă.'}`);
+        setPendingProtectedConfirm(null);
+        return;
+      }
+      await handleApproveProposal(pendingProtectedConfirm.confirmationId);
+    } catch {
+      setActionNotice('❌ Eroare la confirmarea zonei protejate.');
     } finally {
       setLoading(false);
     }
@@ -1672,13 +1712,25 @@ export function AutonomousTeamDashboard() {
                       <>
                         <button
                           type="button"
-                          onClick={handleApproveProposal}
+                          onClick={() => void handleApproveProposal()}
                           disabled={loading}
                           className="h-8 px-3.5 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold rounded-lg text-xs flex items-center gap-1.5 cursor-pointer"
                         >
                           <span>✅</span>
                           <span>Aprobă &amp; Verifică</span>
                         </button>
+                        {pendingProtectedConfirm && (
+                          <button
+                            type="button"
+                            onClick={() => void handleConfirmProtected()}
+                            disabled={loading}
+                            className="h-8 px-3 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-semibold rounded-lg text-xs flex items-center gap-1.5 cursor-pointer"
+                            title={pendingProtectedConfirm.reason}
+                          >
+                            <span>🛡️</span>
+                            <span>Confirmă zonă protejată</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={handleRejectProposal}

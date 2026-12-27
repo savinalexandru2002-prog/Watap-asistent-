@@ -52,6 +52,7 @@ interface ClassroomBoardPost {
   authorName: string;
   authorRole?: string;
   providerId?: string;
+  modelUsed?: string;
   plannedAuthorName?: string;
   kind: 'mesaj' | 'poezie' | 'cantec' | 'desen';
   content: string;
@@ -64,6 +65,8 @@ interface ExperimentState {
   roundBudgetLimit: number;
   maxMessagesPerRound: number;
   lastStopReason: string | null;
+  lastPersistOk?: boolean;
+  fiicaRepliesCount?: number;
   board: ClassroomBoardPost[];
   agents: ExperimentAgent[];
   fiicaCorpusCount: number;
@@ -924,8 +927,11 @@ export function ClassroomExperimentPanel() {
           {/* Shared Board + Fiica clasei local Markov chat */}
           <div className="space-y-3">
             <div>
-              <div className="text-xs font-semibold text-slate-300 mb-1.5">
-                Tabla Comună ({exp?.board.length ?? 0} postări · curățată de secrete)
+              <div className="text-xs font-semibold text-slate-300 mb-1.5 flex items-center justify-between gap-2">
+                <span>Tabla Comună ({exp?.board.length ?? 0} postări · curățată de secrete)</span>
+                {exp?.lastPersistOk === false && (
+                  <span className="text-[10px] text-amber-400">⚠️ Salvare DB indisponibilă (fallback local)</span>
+                )}
               </div>
               <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
                 {(exp?.board || []).length === 0 ? (
@@ -937,7 +943,7 @@ export function ClassroomExperimentPanel() {
                         <span className="font-semibold text-emerald-400">
                           {post.authorName} · {post.kind}
                           {post.authorRole ? ` (${post.authorRole})` : ''}
-                          {post.providerId ? ` [${post.providerId}]` : ''}
+                          {post.providerId ? ` [${post.providerId}${post.modelUsed ? ` · ${post.modelUsed}` : ''}]` : ''}
                         </span>
                         <span>{fmtTime(post.timestamp)}</span>
                       </div>
@@ -950,7 +956,7 @@ export function ClassroomExperimentPanel() {
 
             <div className="p-3 rounded-xl bg-[#0B0E14] border border-white/[0.06] space-y-2">
               <div className="text-xs font-bold text-white">
-                Fiica Clasei (Model Markov local · {exp?.fiicaCorpusCount ?? 0} poezii · {fiicaReplyCount} răspunsuri · 0 cotă AI)
+                Fiica Clasei (Model Markov local · {exp?.fiicaCorpusCount ?? 0} poezii · {Math.max(exp?.fiicaRepliesCount ?? 0, fiicaReplyCount)} răspunsuri · 0 cotă AI)
               </div>
               <p className="text-[10px] text-slate-400">
                 Model mic local antrenat doar din poeziile salvate în clasă — nu este un AI mare, nu este viu și nu folosește internet.

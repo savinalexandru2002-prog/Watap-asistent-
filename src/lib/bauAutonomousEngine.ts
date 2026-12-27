@@ -625,6 +625,8 @@ export interface BauCycleDeps {
   getRecentLogsBlob: () => string;
   getBudgetUsed: () => number;
   setBudgetUsed: (val: number) => void;
+  reserveBudgetAtomic?: (amount: number, maxCap?: number) => { ok: boolean; reserved: number; dateKey: string; usedAfter: number };
+  refundBudgetAtomic?: (unused: number, dateKey?: string) => number;
   getBudgetDate: () => string;
   setBudgetDate: (val: string) => void;
   getBudgetLimit: () => number;
@@ -903,6 +905,26 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
     const limit = deps.getBudgetLimit();
     const bauLimit = getBauDailyBudgetCap(limit);
 
+    const atomicReserve = (want: number, cap: number): { ok: boolean; reserved: number; dateKey: string; usedAfter: number } => {
+      if (deps.reserveBudgetAtomic) {
+        return deps.reserveBudgetAtomic(want, cap);
+      }
+      const cur = deps.getBudgetUsed();
+      const can = Math.max(0, Math.min(want, cap - cur));
+      if (can <= 0) return { ok: false, reserved: 0, dateKey: todayKey, usedAfter: cur };
+      const next = cur + can;
+      deps.setBudgetUsed(next);
+      return { ok: true, reserved: can, dateKey: todayKey, usedAfter: next };
+    };
+    const atomicRefund = (unused: number, dateKey?: string): void => {
+      if (unused <= 0) return;
+      if (deps.refundBudgetAtomic) {
+        deps.refundBudgetAtomic(unused, dateKey || todayKey);
+        return;
+      }
+      deps.setBudgetUsed(Math.max(0, deps.getBudgetUsed() - unused));
+    };
+
     if (!deps.forceAiProbe && recentHealthy) {
       aiProbeSkippedFresh = true;
       aiProbeResult = {
@@ -920,28 +942,42 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
         attemptedCalls: 0,
       };
     } else {
+      if (!bauState.enabled) return await abortedResult('testarea AI');
       const remainingForProbe = Math.max(0, bauLimit - currentUsed);
-      // Reserve 1 slot BEFORE invoking AI probe AND pass Bau's half-budget hard ceiling into router
-      deps.setBudgetUsed(Math.min(bauLimit, currentUsed + 1));
-      await persistBudgetNow();
-
-      aiProbeResult = await deps.probeAiWithFailover(remainingForProbe);
-      recordFactJournal('Bau', 'probeAiWithFailover', aiProbeResult.ok ? `OK (${aiProbeResult.modelUsed || 'router'})` : `EȘUAT (${aiProbeResult.errorCode || 'AI_INDISPONIBIL'})`);
-      const rawCounted = Math.max(0, Number(aiProbeResult.attemptedCalls || 0));
-      const finalAfterProbe = Math.min(bauLimit, currentUsed + rawCounted);
-      aiCallsAttemptedInCycle += Math.max(0, finalAfterProbe - currentUsed);
-      deps.setBudgetUsed(finalAfterProbe);
-      await persistBudgetNow();
-
-      if (aiProbeResult.ok) {
-        bauState.lastSuccessfulAiAt = new Date().toISOString();
+      const probeResv = atomicReserve(1, bauLimit);
+      if (!probeResv.ok) {
+        budgetExhausted = true;
+        bauState.lastBudgetPausedAiAt = nowIso;
+        aiProbeResult = {
+          ok: false,
+          errorCode: 'COTA_BAU_ATINSA',
+          error: `Cota Bau atinsă (${probeResv.usedAfter}/${bauLimit} din ${limit} zilnic).`,
+          attemptedCalls: 0,
+        };
       } else {
-        if (finalAfterProbe >= bauLimit) {
-          budgetExhausted = true;
-          bauState.lastBudgetPausedAiAt = nowIso;
+        await persistBudgetNow();
+        aiProbeResult = await deps.probeAiWithFailover(Math.min(remainingForProbe, probeResv.reserved));
+        recordFactJournal('Bau', 'probeAiWithFailover', aiProbeResult.ok ? `OK (${aiProbeResult.modelUsed || 'router'})` : `EȘUAT (${aiProbeResult.errorCode || 'AI_INDISPONIBIL'})`);
+        const rawCounted = Math.max(0, Number(aiProbeResult.attemptedCalls || 0));
+        const actualProbe = Math.min(probeResv.reserved, rawCounted);
+        const refundProbe = Math.max(0, probeResv.reserved - actualProbe);
+        if (refundProbe > 0) atomicRefund(refundProbe, probeResv.dateKey);
+        if (rawCounted > probeResv.reserved) {
+          atomicReserve(rawCounted - probeResv.reserved, bauLimit);
         }
-        const code = aiProbeResult.errorCode || extractErrorCodeFromMessage(aiProbeResult.error) || 'AI_INDISPONIBIL';
-        problemsFound.push(`Niciun AI configurat nu a răspuns (${code})`);
+        aiCallsAttemptedInCycle += rawCounted;
+        await persistBudgetNow();
+
+        if (aiProbeResult.ok) {
+          bauState.lastSuccessfulAiAt = new Date().toISOString();
+        } else {
+          if (deps.getBudgetUsed() >= bauLimit) {
+            budgetExhausted = true;
+            bauState.lastBudgetPausedAiAt = nowIso;
+          }
+          const code = aiProbeResult.errorCode || extractErrorCodeFromMessage(aiProbeResult.error) || 'AI_INDISPONIBIL';
+          problemsFound.push(`Niciun AI configurat nu a răspuns (${code})`);
+        }
       }
     }
 
@@ -1064,37 +1100,41 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
         const maxOpinionsBudget = Math.max(0, remainingBeforeOpinions - proposalReserveNeeded);
 
         if (!budgetExhausted && aiProbeResult.ok && deps.gatherAiOpinions && maxOpinionsBudget >= 1 && bauState.enabled) {
-          const usedBeforeOpinions = deps.getBudgetUsed();
           const estimatedOpinionCalls = Math.min(
             maxOpinionsBudget,
             Math.max(1, deps.getKnownConfiguredAiNames().length || 1)
           );
-          deps.setBudgetUsed(Math.min(bauLimit, usedBeforeOpinions + estimatedOpinionCalls));
-          await persistBudgetNow();
-          try {
-            const opRes = await deps.gatherAiOpinions(causeMsg, maxOpinionsBudget);
-            const opActualRaw = Math.max(0, Number(opRes.attemptedCalls || 0));
-            const finalAfterOp = Math.min(bauLimit, usedBeforeOpinions + Math.min(maxOpinionsBudget, opActualRaw));
-            aiCallsAttemptedInCycle += Math.max(0, finalAfterOp - usedBeforeOpinions);
-            deps.setBudgetUsed(finalAfterOp);
+          const opResv = atomicReserve(estimatedOpinionCalls, bauLimit);
+          if (opResv.ok && bauState.enabled) {
             await persistBudgetNow();
+            try {
+              const opRes = await deps.gatherAiOpinions(causeMsg, opResv.reserved);
+              const opActualRaw = Math.max(0, Number(opRes.attemptedCalls || 0));
+              const usedNow = Math.min(opResv.reserved, opActualRaw);
+              atomicRefund(Math.max(0, opResv.reserved - usedNow), opResv.dateKey);
+              aiCallsAttemptedInCycle += usedNow;
+              await persistBudgetNow();
 
-            for (const op of opRes.opinions || []) {
-              const cleanText = sanitizeTextForClassroom(op.text);
-              if (!cleanText) continue;
-              realOpinions.push({ ...op, text: cleanText });
-              addClassroomDiscussion({
-                sender: sanitizeTextForClassroom(op.sender),
-                senderRole: op.role || 'Bancă AI · Opinie Bau',
-                message: cleanText,
-                verdict: 'NEVERIFICAT',
-              });
+              for (const op of opRes.opinions || []) {
+                const cleanText = sanitizeTextForClassroom(op.text);
+                if (!cleanText) continue;
+                realOpinions.push({ ...op, text: cleanText });
+                addClassroomDiscussion({
+                  sender: sanitizeTextForClassroom(op.sender),
+                  senderRole: op.role || 'Bancă AI · Opinie Bau',
+                  message: cleanText,
+                  verdict: 'NEVERIFICAT',
+                });
+              }
+            } catch (opErr: any) {
+              const errCalls = Math.max(0, Number(opErr?.attemptedCalls ?? Math.min(1, opResv.reserved)));
+              const usedErr = Math.min(opResv.reserved, errCalls);
+              atomicRefund(Math.max(0, opResv.reserved - usedErr), opResv.dateKey);
+              aiCallsAttemptedInCycle += usedErr;
+              await persistBudgetNow();
             }
-          } catch (opErr: any) {
-            const errCalls = Math.max(0, Number(opErr?.attemptedCalls ?? Math.min(1, estimatedOpinionCalls)));
-            const finalAfterErr = Math.min(bauLimit, usedBeforeOpinions + Math.min(maxOpinionsBudget, errCalls));
-            deps.setBudgetUsed(finalAfterErr);
-            await persistBudgetNow();
+          } else if (opResv.reserved > 0) {
+            atomicRefund(opResv.reserved, opResv.dateKey);
           }
         }
 
@@ -1102,35 +1142,38 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
 
         if (deps.onProposalCreated) {
           let codeCandidate: BauCodeProposalCandidate | null = null;
-          const usedBeforeProp = deps.getBudgetUsed();
-          const remainingForProp = Math.max(0, bauLimit - usedBeforeProp);
+          const remainingForProp = Math.max(0, bauLimit - deps.getBudgetUsed());
           if (deps.proposeCodeOrDiagnostic && bauState.enabled && remainingForProp >= 1) {
-            // Reserve 1 slot BEFORE invoking proposeCodeOrDiagnostic AND pass Bau's remaining half-budget ceiling
-            deps.setBudgetUsed(Math.min(bauLimit, usedBeforeProp + 1));
-            await persistBudgetNow();
-            try {
-              codeCandidate = await deps.proposeCodeOrDiagnostic({
-                problemsFound,
-                diagnosisSummary: causeMsg,
-                logsBlob,
-                maxBudgetCalls: remainingForProp,
-              });
-              const propActualRaw =
-                typeof codeCandidate?.attemptedCalls === 'number'
-                  ? Math.max(0, codeCandidate.attemptedCalls)
-                  : Math.max(0, deps.getBudgetUsed() - usedBeforeProp);
-              const finalAfterProp = Math.min(bauLimit, usedBeforeProp + Math.min(remainingForProp, propActualRaw));
-              aiCallsAttemptedInCycle += Math.max(0, finalAfterProp - usedBeforeProp);
-              deps.setBudgetUsed(finalAfterProp);
+            const propResv = atomicReserve(1, bauLimit);
+            if (propResv.ok && bauState.enabled) {
               await persistBudgetNow();
-            } catch (propErr: any) {
-              const errCalls = Math.max(0, Number(propErr?.attemptedCalls ?? 0));
-              const finalAfterPropErr = Math.min(bauLimit, usedBeforeProp + Math.min(remainingForProp, errCalls));
-              deps.setBudgetUsed(finalAfterPropErr);
-              await persistBudgetNow();
-              codeCandidate = null;
+              try {
+                codeCandidate = await deps.proposeCodeOrDiagnostic({
+                  problemsFound,
+                  diagnosisSummary: causeMsg,
+                  logsBlob,
+                  maxBudgetCalls: propResv.reserved,
+                });
+                const propActualRaw =
+                  typeof codeCandidate?.attemptedCalls === 'number'
+                    ? Math.max(0, codeCandidate.attemptedCalls)
+                    : propResv.reserved;
+                const usedProp = Math.min(propResv.reserved, propActualRaw);
+                atomicRefund(Math.max(0, propResv.reserved - usedProp), propResv.dateKey);
+                aiCallsAttemptedInCycle += usedProp;
+                await persistBudgetNow();
+              } catch (propErr: any) {
+                const errCalls = Math.max(0, Number(propErr?.attemptedCalls ?? 0));
+                const usedPropErr = Math.min(propResv.reserved, errCalls);
+                atomicRefund(Math.max(0, propResv.reserved - usedPropErr), propResv.dateKey);
+                aiCallsAttemptedInCycle += usedPropErr;
+                await persistBudgetNow();
+                codeCandidate = null;
+              }
+            } else if (propResv.reserved > 0) {
+              atomicRefund(propResv.reserved, propResv.dateKey);
             }
-          } else if (usedBeforeProp >= bauLimit) {
+          } else if (deps.getBudgetUsed() >= bauLimit) {
             budgetExhausted = true;
             bauState.lastBudgetPausedAiAt = nowIso;
           }

@@ -267,6 +267,23 @@ export function evaluatePreAiMessageFilter(params: {
 
   const hasGlobalQuiet = params.quietFromHour !== params.quietUntilHour;
   const globalNight = hasGlobalQuiet && isQuietHour(params.currentHour, params.quietFromHour, params.quietUntilHour);
+
+  // Per-VIP quiet hours enforce REAL silence for that VIP (does not bypass daytime group @Alexandru rule)
+  const vip = params.matchedVip;
+  if (
+    vip &&
+    typeof vip.quietFromHour === 'number' &&
+    typeof vip.quietUntilHour === 'number' &&
+    vip.quietFromHour !== vip.quietUntilHour &&
+    isQuietHour(params.currentHour, vip.quietFromHour, vip.quietUntilHour)
+  ) {
+    return {
+      allow: false,
+      action: 'quiet_hours_ignored',
+      reason: `Ore de liniște per-VIP active (${vip.quietFromHour}:00 - ${vip.quietUntilHour}:00) — tăcere reală.`,
+    };
+  }
+
   if (globalNight) {
     if (!isVip) {
       return {
