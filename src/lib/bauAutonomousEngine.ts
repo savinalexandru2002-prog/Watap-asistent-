@@ -89,6 +89,7 @@ export interface BauSafetyValidationResult {
   blockedCategory?: BauBlockedCategory;
   requiresSeparateConfirmation?: boolean;
   summaryForConfirmation?: string;
+  confirmedProtected?: boolean;
 }
 
 export interface StagedProtectedConfirmationRecord {
@@ -613,7 +614,7 @@ export function validateBauActionSafety(input: BauSafetyValidationInput): BauSaf
       if (input.consumeStagedConfirmation !== false) {
         stagedProtectedConfirmations.delete(confId);
       }
-      return { allowed: true };
+      return { allowed: true, confirmedProtected: true };
     }
   }
 
@@ -623,6 +624,27 @@ export function validateBauActionSafety(input: BauSafetyValidationInput): BauSaf
     requiresSeparateConfirmation: true,
     reason: violation.reason,
   };
+}
+
+export async function initStagedProtectedConfirmations(
+  readFn?: (key: string) => Promise<string | null>
+): Promise<void> {
+  if (!readFn) return;
+  try {
+    const raw = await readFn('bau_protected_confirmations_v1');
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      const now = Date.now();
+      for (const item of parsed) {
+        if (item && item.id && typeof item.expiresAtMs === 'number' && item.expiresAtMs > now) {
+          if (!stagedProtectedConfirmations.has(item.id)) {
+            stagedProtectedConfirmations.set(item.id, item);
+          }
+        }
+      }
+    }
+  } catch {}
 }
 
 export interface BauSubsystemSnapshot {

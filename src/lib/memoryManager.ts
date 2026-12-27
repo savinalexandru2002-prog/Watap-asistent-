@@ -567,7 +567,11 @@ function isProtectedPathSegmentOrFilename(
       if (lower === '.env' || lower.startsWith('.env.')) {
         return `Fișier de mediu interzis: ${seg}`;
       }
-      if (CONFIRMABLE_PROTECTED_SEGMENTS.includes(lower) || BLOCKED_BACKUP_PATHS.includes(lower)) {
+      if (
+        CONFIRMABLE_PROTECTED_SEGMENTS.includes(lower) ||
+        BLOCKED_BACKUP_PATHS.includes(lower) ||
+        /\b(service[_-]?account|credentials|creds|secrets?|id_(?:rsa|ed25519|ecdsa|dsa))\b/i.test(lower)
+      ) {
         return `Cale protejată interzisă: ${seg}`;
       }
     }
@@ -580,10 +584,11 @@ function isProtectedPathSegmentOrFilename(
       return `Extensie de cheie/certificat interzisă: ${ext}`;
     }
     if (
-      /(?:^|[._-])(creds|credentials|service[_-]?account|firebase-adminsdk|firebase-applet-config|id_rsa|id_ed25519)(?:[._-]|$)/i.test(
+      /(?:^|[._-])(creds|credentials|service[_-]?account|firebase-adminsdk|firebase-applet-config|id_rsa|id_ed25519|id_ecdsa|id_dsa)(?:[._-]|$)/i.test(
         baseName
       ) ||
-      /(?:secrets?|tokens?)\.(?:json|txt|env|ya?ml|ini|conf|cfg)$/i.test(baseName)
+      /(?:secrets?|tokens?|private|keys?|certs?)\.(?:json|txt|env|ya?ml|ini|conf|cfg|pem|key|p12|pfx|jks|crt)$/i.test(baseName) ||
+      /\b(service[_-]?account|credentials|creds|id_(?:rsa|ed25519|ecdsa|dsa))\b/i.test(baseName)
     ) {
       return `Fișier de secrete/credențiale interzis: ${baseName}`;
     }
@@ -676,10 +681,11 @@ export interface TelegramCodeWriteSafetyResult {
 export function validateTelegramCodeWriteSafety(
   workspaceRoot: string,
   relPath: string,
-  content: string
+  content: string,
+  options?: { allowConfirmedProtected?: boolean }
 ): TelegramCodeWriteSafetyResult {
   const cleanRel = String(relPath || '').trim().replace(/^\/+/, '').replace(/\\/g, '/');
-  const confined = isConfinedSafeWorkspaceFile(workspaceRoot, cleanRel);
+  const confined = isConfinedSafeWorkspaceFile(workspaceRoot, cleanRel, options);
   if (!confined.ok || !confined.absPath) {
     return { ok: false, reason: confined.reason || 'Cale respinsă.' };
   }

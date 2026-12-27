@@ -4,9 +4,12 @@ export async function authedFetch(url: string, options?: RequestInit): Promise<R
   const headers = new Headers(options?.headers || {});
   try {
     const token = await auth.currentUser?.getIdToken();
-    if (token) headers.set('Authorization', `Bearer ${token}`);
+    if (token) {
+      headers.set('X-Firebase-Authorization', `Bearer ${token}`);
+      headers.set('Authorization', `Bearer ${token}`);
+    }
   } catch {}
-  if (!headers.has('Authorization')) {
+  if (!headers.has('X-Admin-Token')) {
     try {
       const adminToken = localStorage.getItem('alexia_admin_token');
       if (adminToken) headers.set('X-Admin-Token', adminToken);

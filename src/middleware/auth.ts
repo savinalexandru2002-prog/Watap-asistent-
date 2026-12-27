@@ -17,7 +17,7 @@ export const requireAuth = async (
   res: Response,
   next: NextFunction
 ) => {
-  const authHeader = req.headers.authorization;
+  const authHeader = (req.headers['x-firebase-authorization'] as string) || req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'Unauthorized: Missing token' });
   }
@@ -66,7 +66,7 @@ export async function verifyUserRequest(
     req.authUid = 'owner';
     return next();
   }
-  const authHeader = req.headers.authorization;
+  const authHeader = (req.headers['x-firebase-authorization'] as string) || req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'Unauthorized: Autentificare necesară.' });
   }
@@ -150,7 +150,7 @@ export async function verifyAdminRequest(
     req.authUid = 'owner';
     return next();
   }
-  const authHeader = req.headers.authorization;
+  const authHeader = (req.headers['x-firebase-authorization'] as string) || req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'Unauthorized: Admin authentication required' });
   }

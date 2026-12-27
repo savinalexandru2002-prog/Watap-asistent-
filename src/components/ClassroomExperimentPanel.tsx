@@ -171,6 +171,9 @@ export function ClassroomExperimentPanel() {
       if (eRes.ok) {
         const d = await eRes.json();
         setExp(d.state || null);
+        if (d.state && !d.state.enabled) {
+          void handleStart(false);
+        }
       }
       if (mRes.ok) {
         const d = await mRes.json();

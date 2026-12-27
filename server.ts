@@ -4322,7 +4322,7 @@ async function approveAutonomousProposalShared(
       error: safetyCheck.reason || 'Acțiunea atinge o zonă protejată fără aprobare separată.',
     };
   }
-  const allowConfirmedProtected = Boolean(stagedConfirmationId);
+  const allowConfirmedProtected = Boolean(safetyCheck.confirmedProtected);
   const backupRes = createConfinedFileBackup(__dirname, filesToBackup, { allowConfirmedProtected });
   if (!backupRes.ok) {
     return { ok: false, error: backupRes.error || 'Backup-ul fișierelor propuse a fost respins de regula de siguranță.' };

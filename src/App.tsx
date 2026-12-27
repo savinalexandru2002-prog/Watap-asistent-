@@ -2969,14 +2969,15 @@ export default function App() {
                                 const r = await authedFetch(`/api/owner/users/${encodeURIComponent(u.uid)}/space`);
                                 const d = await r.json().catch(() => ({}));
                                 if (r.ok && d.success) {
+                                  const sp = d.space || d;
                                   setInspectedUserSpace({
                                     uid: u.uid,
                                     email: u.email,
-                                    quota: d.quota,
-                                    settings: d.settings,
-                                    reportsCount: d.reportsCount,
-                                    memoryCount: d.memoryCount,
-                                    backgroundTheme: d.backgroundTheme,
+                                    quota: sp.quota,
+                                    settings: sp.settings,
+                                    reportsCount: sp.reportsCount,
+                                    memoryCount: sp.memoryCount,
+                                    backgroundTheme: sp.backgroundTheme,
                                   });
                                 } else {
                                   setInspectedUserSpace({ uid: u.uid, email: u.email, error: d.error || 'Eroare la citirea spațiului.' });
