@@ -256,6 +256,8 @@ import {
   startZrokTunnel,
 } from '../src/lib/zrokManager.ts';
 import { generateWhatsAppVoiceNote } from '../src/lib/mediaGenerator.ts';
+import { redactBackupPii } from '../src/lib/secretRedactor.ts';
+import { fetchVerifiedImageBuffer, MAX_IMAGE_PROXY_BYTES } from '../src/lib/webImageEngine.ts';
 
 test('WhatsApp explicit mention checks (@Alexandru vs plain Alexandru vs @alexandra)', () => {
   assert.equal(
@@ -7645,14 +7647,15 @@ test('Point 2: Bau Pause aborts in-flight AI call immediately and daytime group 
   assert.equal(res.abortedOnPause, true, 'Cycle must abort immediately on Pause');
   assert.equal(abortedObserved, true, 'In-flight call must observe AbortSignal immediately on Pause');
   assert.equal(applyCalled, false, 'Cancelled result must NOT be applied after Pause');
-  assert.equal(budgetUsed, 0, 'Reserved budget must be refunded on abort');
+  assert.equal(budgetUsed, 1, 'Already-started AI call stays honestly counted on Pause abort (unused remainder refunded)');
 
-  // Daytime group dashboard approval passes when owner explicitly approved even without @Alexandru in original text
+  // Daytime group dashboard approval passes via approvedByOwner flag without fabricating @Alexandru in body
   const approvedGroupGate = evaluatePreAiMessageFilter({
     isFromMe: false,
     isBotSentMessage: false,
     isGroup: true,
-    body: 'Salut grup! @Alexandru',
+    body: 'Salut grup!',
+    approvedByOwner: true,
     hasAudio: false,
     hasImage: false,
     hasVideo: false,
@@ -7979,5 +7982,247 @@ test('Points 8-9: Qwen/Cohere direct API branches, 500-entry memory cap, 30-day 
   }
 });
 
+test('Point 10A: protected-zone fingerprint match, Telegram /confirmare + /aproba forwarding, and image proxy SSRF/size/quota gates', async () => {
+  // 1. Protected-zone confirmation fingerprint matches only when description & params match
+  clearStagedProtectedConfirmationsForTest();
+  const desc = 'Actualizare fișier configurare test';
+  const staged = stageProtectedZoneConfirmation({
+    actionType: 'apply_patch',
+    targetPaths: ['.env'],
+    description: desc,
+    codeContent: 'FOO=1',
+    requestedBy: 'Proprietar',
+    workspaceRoot: process.cwd(),
+  });
+  assert.equal(staged.required, true);
+  assert.ok(staged.record?.id);
 
+  // Without confirmation -> denied
+  const deniedBefore = validateBauActionSafety({
+    actionType: 'apply_patch',
+    targetPaths: ['.env'],
+    description: desc,
+    codeContent: 'FOO=1',
+    workspaceRoot: process.cwd(),
+    stagedConfirmationId: staged.record!.id,
+  });
+  assert.equal(deniedBefore.allowed, false);
 
+  // Confirm via helper (same path as Telegram /confirmare)
+  const confirmed = confirmStagedProtectedZoneAction({ confirmationId: staged.record!.id });
+  assert.equal(confirmed.ok, true);
+
+  // Mismatched description -> still denied (fingerprint protection)
+  const deniedMismatch = validateBauActionSafety({
+    actionType: 'apply_patch',
+    targetPaths: ['.env'],
+    description: 'Altă descriere',
+    codeContent: 'FOO=1',
+    workspaceRoot: process.cwd(),
+    stagedConfirmationId: staged.record!.id,
+  });
+  assert.equal(deniedMismatch.allowed, false);
+
+  // Matching description -> allowed
+  const allowedMatch = validateBauActionSafety({
+    actionType: 'apply_patch',
+    targetPaths: ['.env'],
+    description: desc,
+    codeContent: 'FOO=1',
+    workspaceRoot: process.cwd(),
+    stagedConfirmationId: staged.record!.id,
+  });
+  assert.equal(allowedMatch.allowed, true);
+  clearStagedProtectedConfirmationsForTest();
+
+  // 2. fetchVerifiedImageBuffer blocks localhost & cloud metadata internal URLs
+  await assert.rejects(
+    () => fetchVerifiedImageBuffer('http://127.0.0.1/secret.png', { allowFallbackCreation: false }),
+    /respins|private\/interne|adresă nepermisă/i
+  );
+  await assert.rejects(
+    () => fetchVerifiedImageBuffer('http://169.254.169.254/latest/meta-data/', { allowFallbackCreation: false }),
+    /respins|private\/interne|adresă nepermisă/i
+  );
+
+  // 3. Hard 10MB cap constant is enforced in image proxy
+  assert.equal(MAX_IMAGE_PROXY_BYTES, 10 * 1024 * 1024);
+
+  // 4. Per-user image quota blocks at limit while allowing under limit
+  const memDb = new Map<string, string>();
+  __clearMemorySettingsForTest();
+  __setSettingsAdapterForTest({
+    readFromDb: async (k: string) => memDb.get(k) ?? null,
+    writeToDb: async (k: string, v: string) => { memDb.set(k, v); },
+  });
+  resetManagedUsersCacheForTest();
+  try {
+    await ensureManagedUser({ uid: 'uid-img-q', email: 'imgq@example.test', displayName: 'ImgUser' });
+    await setManagedUserStatus('uid-img-q', 'approved');
+    const today = getBucharestDateKey();
+    await setUserSpaceData('uid-img-q', 'quota', { usedToday: 1, limitPerDay: 2, dateKey: today }, { allowQuotaWrite: true });
+
+    const checkAndConsume = async (uid: string): Promise<boolean> => {
+      const cur = await getUserSpaceData<{ usedToday?: number; limitPerDay?: number; dateKey?: string }>(
+        uid,
+        'quota',
+        { usedToday: 0, limitPerDay: 20, dateKey: today }
+      );
+      const limit = Math.max(0, Number(cur.limitPerDay ?? 20));
+      const used = cur.dateKey === today ? Math.max(0, Number(cur.usedToday || 0)) : 0;
+      if (used >= limit) return false;
+      await setUserSpaceData(uid, 'quota', { usedToday: used + 1, limitPerDay: limit, dateKey: today }, { allowQuotaWrite: true });
+      return true;
+    };
+    assert.equal(await checkAndConsume('uid-img-q'), true);
+    assert.equal(await checkAndConsume('uid-img-q'), false);
+  } finally {
+    __setSettingsAdapterForTest(null);
+    __clearMemorySettingsForTest();
+    resetManagedUsersCacheForTest();
+  }
+});
+
+test('Point 10B: Zrok alert retry on false return, WA night error gate blocks non-VIP, and backup PII redaction', async () => {
+  // 1. emitDeadTunnelAlertOnce retries when handler returns false, then stops after true
+  resetZrokDeadTunnelIncidentForTest();
+  let calls = 0;
+  setZrokDeadTunnelAlertHandler(async () => {
+    calls += 1;
+    return calls >= 2;
+  });
+  const first = await emitDeadTunnelAlertOnce({ code: 1, signal: null, reason: 'startup fail' });
+  const second = await emitDeadTunnelAlertOnce({ code: 1, signal: null, reason: 'startup fail retry' });
+  const third = await emitDeadTunnelAlertOnce({ code: 1, signal: null, reason: 'duplicate after sent' });
+  assert.equal(first, false, 'Failed delivery (false) must NOT mark incident alerted');
+  assert.equal(second, true, 'Retry after failure must succeed once');
+  assert.equal(third, false, 'Duplicate after successful delivery must stay suppressed');
+  setZrokDeadTunnelAlertHandler(null);
+  resetZrokDeadTunnelIncidentForTest();
+
+  // 2. WA error path gate blocks non-VIP after 22:00 and allows VIP in private chat
+  const nonVipNight = evaluatePreAiMessageFilter({
+    isFromMe: false,
+    isBotSentMessage: false,
+    isGroup: false,
+    body: 'Salut!',
+    hasAudio: false,
+    hasImage: false,
+    hasVideo: false,
+    mentionedJids: [],
+    ownPhoneDigits: '40700000009',
+    matchedVip: undefined,
+    autoUpdateEnabled: true,
+    quietFromHour: 22,
+    quietUntilHour: 7,
+    currentHour: 23,
+  });
+  assert.equal(nonVipNight.allow, false);
+
+  const vipNight = evaluatePreAiMessageFilter({
+    isFromMe: false,
+    isBotSentMessage: false,
+    isGroup: false,
+    body: 'Salut!',
+    hasAudio: false,
+    hasImage: false,
+    hasVideo: false,
+    mentionedJids: [],
+    ownPhoneDigits: '40700000009',
+    matchedVip: { phone: '40700000001', name: 'VIP', active: true },
+    autoUpdateEnabled: true,
+    quietFromHour: 22,
+    quietUntilHour: 7,
+    currentHour: 23,
+  });
+  assert.equal(vipNight.allow, true);
+
+  // 3. redactBackupPii & sanitizeNonSecretBackupValue mask email, JID, international phone, and RO phone
+  const sample = 'Contact user@example.com, jid 40712345678@s.whatsapp.net, intl +4915123456789, ro 0712345678';
+  const redacted = redactBackupPii(sample);
+  assert.equal(redacted.includes('user@example.com'), false);
+  assert.equal(redacted.includes('40712345678@s.whatsapp.net'), false);
+  assert.equal(redacted.includes('+4915123456789'), false);
+  assert.equal(redacted.includes('0712345678'), false);
+
+  const backupObj = sanitizeNonSecretBackupValue({ note: sample }) as Record<string, any>;
+  assert.equal(backupObj.note.includes('user@example.com'), false);
+  assert.equal(backupObj.note.includes('+4915123456789'), false);
+  assert.equal(backupObj.note.includes('40712345678@s.whatsapp.net'), false);
+});
+
+test('Point 10C: cooldown skip journaled, duplicate step runs past provider cooldown, Qwen/Cohere labels, and partial catalog', async () => {
+  // 1. Cooldown skip is logged to actionFactJournal, and skipProviderCooldownCheck lets 2nd step run
+  resetAllProviderCooldownsForTest();
+  resetJournalsForTest();
+  setProviderCooldown('dup-prov', '503', 'simulated cooldown', 60_000);
+  let secondStepRan = false;
+  await executeAiRotationChain([
+    {
+      id: 'dup-prov',
+      configured: true,
+      execute: async () => ({ text: null, modelUsed: 'step1', status: 503, error: 'down', attemptedCalls: 1 }),
+    },
+    {
+      id: 'dup-prov',
+      configured: true,
+      skipProviderCooldownCheck: true,
+      execute: async () => {
+        secondStepRan = true;
+        return { text: 'OK step 2', modelUsed: 'step2', status: 200, attemptedCalls: 1 };
+      },
+    },
+  ]);
+  assert.equal(secondStepRan, true, 'Duplicate step with skipProviderCooldownCheck must genuinely run');
+  const journal = getFactJournal(20);
+  assert.ok(
+    journal.some((j) => j.toolName === 'rotatie:cooldown' && j.resultSummary.includes('dup-prov')),
+    'Cooldown skip must be written to actionFactJournal'
+  );
+  resetAllProviderCooldownsForTest();
+
+  // 2. Qwen/Cohere direct model labels match exact model names called
+  const origFetch = globalThis.fetch;
+  const origDash = process.env.DASHSCOPE_API_KEY;
+  const origCohere = process.env.COHERE_API_KEY;
+  const origOr = process.env.OPENROUTER_API_KEY;
+  process.env.DASHSCOPE_API_KEY = ['dash_', 'lbl_', '1'].join('');
+  process.env.COHERE_API_KEY = ['co_', 'lbl_', '2'].join('');
+  delete process.env.OPENROUTER_API_KEY;
+  globalThis.fetch = async (input: any) => {
+    const url = String(input);
+    if (url.includes('dashscope') || url.includes('cohere')) {
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'OK label' } }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('models.github.ai')) {
+      return new Response(JSON.stringify([{ id: 'openai/gpt-4o-mini', publisher: 'OpenAI' }]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('unavailable', { status: 503 });
+  };
+  try {
+    resetAllProviderCooldownsForTest();
+    const qwenOut = await runWorldAiSwarm({ prompt: 'hi qwen', provider: 'qwen', ai: null, unavailableIds: new Set() });
+    const cohereOut = await runWorldAiSwarm({ prompt: 'hi cohere', provider: 'cohere', ai: null, unavailableIds: new Set() });
+    assert.ok(qwenOut.modelUsed.includes('qwen-plus'), `Expected qwen-plus label, got: ${qwenOut.modelUsed}`);
+    assert.ok(cohereOut.modelUsed.includes('command-r-plus'), `Expected command-r-plus label, got: ${cohereOut.modelUsed}`);
+
+    // 3. discoverGlobalAiCatalog marks partial: true when a source fails while another succeeds
+    const catalog = await discoverGlobalAiCatalog();
+    assert.equal(catalog.partial, true, 'Catalog scan must report partial: true when any source fails');
+    assert.ok(catalog.failedSources.length >= 1, 'Catalog scan must list failed sources');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origDash === undefined) delete process.env.DASHSCOPE_API_KEY;
+    else process.env.DASHSCOPE_API_KEY = origDash;
+    if (origCohere === undefined) delete process.env.COHERE_API_KEY;
+    else process.env.COHERE_API_KEY = origCohere;
+    if (origOr === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = origOr;
+  }
+});

@@ -116,6 +116,8 @@ export async function discoverGlobalAiCatalog(): Promise<{
   newestDiscoveredModels: DiscoveredGlobalModel[];
   classicDiscoveredModels: DiscoveredGlobalModel[];
   sources: Array<{ title: string; uri: string }>;
+  partial: boolean;
+  failedSources: string[];
   liveSummaryText: string;
 }> {
   const sources: Array<{ title: string; uri: string }> = [
@@ -127,6 +129,10 @@ export async function discoverGlobalAiCatalog(): Promise<{
   const newestDiscoveredModels: DiscoveredGlobalModel[] = [];
   const classicDiscoveredModels: DiscoveredGlobalModel[] = [];
   const discoveredOrgs = new Set<string>();
+  const failedSources: string[] = [];
+  let ghSourceOk = false;
+  let orSourceOk = false;
+  let hfSourceOk = false;
 
   // 0. Live query to GitHub Models catalog API (primary source)
   try {
@@ -145,6 +151,7 @@ export async function discoverGlobalAiCatalog(): Promise<{
     if (ghRes.ok) {
       const ghRows: any = await ghRes.json().catch(() => null);
       if (Array.isArray(ghRows)) {
+        ghSourceOk = true;
         totalKnownModelsOnline += ghRows.length;
         for (const item of ghRows.slice(0, 12)) {
           const id = String(item?.id || item?.name || '').trim();
@@ -163,8 +170,12 @@ export async function discoverGlobalAiCatalog(): Promise<{
           }
         }
       }
+    } else {
+      failedSources.push(`github_models:HTTP_${ghRes.status}`);
     }
-  } catch {}
+  } catch {
+    failedSources.push('github_models:network');
+  }
 
   // 1. Live query to OpenRouter public global AI directory (no API key needed for model catalog)
   try {
@@ -173,6 +184,7 @@ export async function discoverGlobalAiCatalog(): Promise<{
       signal: AbortSignal.timeout(7000),
     });
     if (res.ok) {
+      orSourceOk = true;
       const json: any = await res.json();
       const rows: any[] = Array.isArray(json?.data) ? json.data : [];
       totalKnownModelsOnline += rows.length;
@@ -244,8 +256,12 @@ export async function discoverGlobalAiCatalog(): Promise<{
           }
         }
       }
+    } else {
+      failedSources.push(`openrouter:HTTP_${res.status}`);
     }
-  } catch {}
+  } catch {
+    failedSources.push('openrouter:network');
+  }
 
   // 2. Live Wikipedia search for global frontier LLM & AI ecosystem breakthroughs
   const wikiSnippets: string[] = [];
@@ -288,6 +304,7 @@ export async function discoverGlobalAiCatalog(): Promise<{
     if (hfRes.ok) {
       const hfRows: any[] = await hfRes.json();
       if (Array.isArray(hfRows) && hfRows.length > 0) {
+        hfSourceOk = true;
         sources.push({ title: 'HuggingFace Global Open Models Hub', uri: 'https://huggingface.co/models?pipeline_tag=text-generation' });
         for (const item of hfRows.slice(0, 4)) {
           const id = String(item?.id || item?.modelId || '');
@@ -302,11 +319,18 @@ export async function discoverGlobalAiCatalog(): Promise<{
             newestDiscoveredModels.push(hfModel);
           }
         }
+      } else {
+        failedSources.push('huggingface:empty');
       }
+    } else {
+      failedSources.push(`huggingface:HTTP_${hfRes.status}`);
     }
-  } catch {}
+  } catch {
+    failedSources.push('huggingface:network');
+  }
 
-  const liveScanOk = totalKnownModelsOnline > 0;
+  const liveScanOk = totalKnownModelsOnline > 0 || ghSourceOk || orSourceOk || hfSourceOk;
+  const partial = failedSources.length > 0;
   const usedFallbackFeatured = featured.length < 6;
   const finalFeatured = !usedFallbackFeatured ? featured.slice(0, 18) : CURATED_FALLBACK_MODELS;
   const finalNewest = newestDiscoveredModels.length > 0 ? newestDiscoveredModels.slice(0, 8) : CURATED_FALLBACK_MODELS.filter((m) => m.era === 'new');
@@ -314,7 +338,7 @@ export async function discoverGlobalAiCatalog(): Promise<{
   const finalTotal = totalKnownModelsOnline;
   const familiesCount = discoveredOrgs.size > 0 ? discoveredOrgs.size : 0;
 
-  const liveSummaryText = liveScanOk && !usedFallbackFeatured && sources.length >= 2
+  const liveSummaryText = liveScanOk && !partial && !usedFallbackFeatured && sources.length >= 2
     ? `Catalog global scanat live: ${finalTotal} modele AI active din ${familiesCount} organizații (Noi: ${finalNewest
         .slice(0, 5)
         .map((m) => m.name)
@@ -323,7 +347,7 @@ export async function discoverGlobalAiCatalog(): Promise<{
         .map((m) => m.name)
         .join(', ')}).${wikiSnippets.length ? ` Web Context: ${wikiSnippets.slice(0, 2).join(' | ')}` : ''}`
     : liveScanOk
-    ? `Scanare parțială (cu fallback local pentru sursele care nu au răspuns): ${finalTotal} modele raportate live, ${finalFeatured.length} afișate.${wikiSnippets.length ? ` Web Context: ${wikiSnippets.slice(0, 2).join(' | ')}` : ''}`
+    ? `Scanare parțială (surse indisponibile: ${failedSources.join(', ') || 'fallback local'}): ${finalTotal} modele raportate live, ${finalFeatured.length} afișate.${wikiSnippets.length ? ` Web Context: ${wikiSnippets.slice(0, 2).join(' | ')}` : ''}`
     : `Listă de rezervă locală (scanarea live a cataloagelor GitHub Models / OpenRouter nu a răspuns): ${finalFeatured.length} modele de referință.${wikiSnippets.length ? ` Web Context: ${wikiSnippets.slice(0, 2).join(' | ')}` : ''}`;
 
   return {
@@ -333,6 +357,8 @@ export async function discoverGlobalAiCatalog(): Promise<{
     newestDiscoveredModels: finalNewest,
     classicDiscoveredModels: finalClassic,
     sources: sources.slice(0, 8),
+    partial,
+    failedSources,
     liveSummaryText,
   };
 }

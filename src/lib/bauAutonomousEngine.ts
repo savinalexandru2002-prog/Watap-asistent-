@@ -994,7 +994,10 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
           cycleAbort.signal
         );
         if (racedProbe.aborted || !bauState.enabled) {
-          atomicRefund(probeResv.reserved, probeResv.dateKey);
+          const startedCost = Math.min(1, probeResv.reserved);
+          const unusedRefund = Math.max(0, probeResv.reserved - startedCost);
+          if (unusedRefund > 0) atomicRefund(unusedRefund, probeResv.dateKey);
+          aiCallsAttemptedInCycle += startedCost;
           await persistBudgetNow();
           return await abortedResult('testarea AI (apel anulat la Pauză)');
         }
@@ -1155,7 +1158,10 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
                 cycleAbort.signal
               );
               if (racedOp.aborted || !bauState.enabled) {
-                atomicRefund(opResv.reserved, opResv.dateKey);
+                const startedCost = Math.min(1, opResv.reserved);
+                const unusedRefund = Math.max(0, opResv.reserved - startedCost);
+                if (unusedRefund > 0) atomicRefund(unusedRefund, opResv.dateKey);
+                aiCallsAttemptedInCycle += startedCost;
                 await persistBudgetNow();
                 return await abortedResult('opiniile AI (apel anulat la Pauză)');
               }
@@ -1210,7 +1216,10 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
                   cycleAbort.signal
                 );
                 if (racedProp.aborted || !bauState.enabled) {
-                  atomicRefund(propResv.reserved, propResv.dateKey);
+                  const startedCost = Math.min(1, propResv.reserved);
+                  const unusedRefund = Math.max(0, propResv.reserved - startedCost);
+                  if (unusedRefund > 0) atomicRefund(unusedRefund, propResv.dateKey);
+                  aiCallsAttemptedInCycle += startedCost;
                   await persistBudgetNow();
                   return await abortedResult('propunerea AI (apel anulat la Pauză)');
                 }

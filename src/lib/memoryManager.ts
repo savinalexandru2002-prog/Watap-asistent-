@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { getBucharestParts } from './whatsappTrigger.ts';
-import { redactSecretsBeforeAi } from './secretRedactor.ts';
+import { redactSecretsBeforeAi, redactBackupPii } from './secretRedactor.ts';
 
 export interface ConversationTurn {
   role: 'user' | 'assistant';
@@ -849,11 +849,8 @@ export function sanitizeNonSecretBackupValue(value: unknown, depth: number = 0):
       .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{20,}\b/g, '[REDACTED_TOKEN]')
       .replace(/\bgithub_pat_[0-9A-Za-z_]{20,}\b/g, '[REDACTED_TOKEN]')
       .replace(/\bsk-(?:or-v1-)?[0-9A-Za-z\-_]{16,}\b/g, '[REDACTED_KEY]')
-      .replace(/\bBearer\s+[0-9A-Za-z\-._~+/]+=*/gi, 'Bearer [REDACTED]')
-      .replace(/\+\d{8,15}/g, '[REDACTED_PHONE]')
-      .replace(/\b(?:\+?40\s*7\d{2}|07\d{2})[\s.-]?\d{3}[\s.-]?\d{3}\b/g, '[REDACTED_PHONE]')
-      .replace(/\b407\d{8}\b/g, '[REDACTED_PHONE]');
-    return redactSecretsBeforeAi(preRedacted);
+      .replace(/\bBearer\s+[0-9A-Za-z\-._~+/]+=*/gi, 'Bearer [REDACTED]');
+    return redactBackupPii(redactSecretsBeforeAi(preRedacted));
   }
   if (typeof value === 'number' || typeof value === 'boolean') return value;
   if (Array.isArray(value)) {

@@ -7,6 +7,7 @@ import type { GoogleGenAI } from '@google/genai';
 import { createCustomFallbackImageJpeg } from './webImageEngine.ts';
 import { isKeyAvailable, recordKeyUsage, recordKeyCooldown, estimateTokensFromStrings } from './keyQuotaManager.ts';
 import { recordAnswerAudit } from './actionFactJournal.ts';
+import { redactSecretsBeforeAi } from './secretRedactor.ts';
 
 export interface GeneratedAudioResult {
   buffer: Buffer;
@@ -246,7 +247,7 @@ export async function generateWhatsAppVoiceNote(
         engine,
       };
     } catch (ffmpegErr: any) {
-      console.warn('[MEDIA_TTS] OGG/Opus transcode failed, falling back to audio/mpeg:', ffmpegErr?.message || ffmpegErr);
+      console.warn('[MEDIA_TTS] OGG/Opus transcode failed, falling back to audio/mpeg:', redactSecretsBeforeAi(String(ffmpegErr?.message || ffmpegErr)));
       const rawBuf = fs.readFileSync(rawAudioPath);
       const isWav = rawAudioPath.endsWith('.wav');
       return {

@@ -1811,7 +1811,7 @@ async function invokeSingleWorldProvider(
       );
       if (out.text) {
         markProviderTestResult('qwen', true);
-        return { text: out.text, modelUsed: 'Qwen Plus (DashScope Direct)', direct: true };
+        return { text: out.text, modelUsed: 'qwen-plus (DashScope Direct)', direct: true };
       }
       const code = out.status ? `HTTP ${out.status}` : sanitizeProviderError(out.error || 'Qwen eșuat');
       markProviderTestResult('qwen', false, code, code);
@@ -1829,7 +1829,7 @@ async function invokeSingleWorldProvider(
       );
       if (out.text) {
         markProviderTestResult('cohere', true);
-        return { text: out.text, modelUsed: 'Cohere Command R+ (Direct)', direct: true };
+        return { text: out.text, modelUsed: 'command-r-plus (Cohere Direct)', direct: true };
       }
       const code = out.status ? `HTTP ${out.status}` : sanitizeProviderError(out.error || 'Cohere eșuat');
       markProviderTestResult('cohere', false, code, code);
@@ -2208,6 +2208,7 @@ export interface RotationCandidate {
   id: string;
   configured: boolean;
   skipProviderCooldownOn404?: boolean;
+  skipProviderCooldownCheck?: boolean;
   execute: (remainingBudgetCalls?: number) => Promise<{ text: string | null; modelUsed: string; status?: number; error?: string; attemptedCalls?: number }>;
 }
 
@@ -2251,11 +2252,13 @@ export async function executeAiRotationChain(
       break;
     }
     if (!cand.configured) continue;
-    if (isProviderInCooldown(cand.id)) {
+    if (!cand.skipProviderCooldownCheck && isProviderInCooldown(cand.id)) {
       const info = getProviderCooldownInfo(cand.id);
+      const reason = `blocat temporar (${info?.code || 'cooldown'})`;
+      recordFactJournal('Router AI', 'rotatie:cooldown', `${cand.id}: ${reason}`.slice(0, 180));
       attemptsLog.push({
         providerId: cand.id,
-        error: `blocat temporar (${info?.code || 'cooldown'})`,
+        error: reason,
       });
       continue;
     }
@@ -2299,7 +2302,7 @@ export async function executeAiRotationChain(
         (codeNum === 404 && !cand.skipProviderCooldownOn404) ||
         (cand.id === 'opensource' && codeNum === 400) ||
         isTimeout;
-      if (isCooldownCode) {
+      if (isCooldownCode && !cand.skipProviderCooldownCheck) {
         const blockMs = codeNum === 401 || codeNum === 403 ? 5 * 60_000 : cooldownDurationMs;
         setProviderCooldown(cand.id, explicitCode || 'timeout', errText, blockMs);
       }
@@ -2358,10 +2361,15 @@ export async function runSingleAiReply(params: {
   const geminiModelsOrder =
     profile === 'destept' ? ['gemini-3.8-flash', 'gemini-3.5-flash-lite'] : [...GEMINI_TEXT_MODELS];
 
-  const makeGeminiCandidate = (overrideModels?: string[], skipProviderCooldownOn404?: boolean): RotationCandidate => ({
+  const makeGeminiCandidate = (
+    overrideModels?: string[],
+    skipProviderCooldownOn404?: boolean,
+    skipProviderCooldownCheck?: boolean
+  ): RotationCandidate => ({
     id: 'gemini',
     configured: getAllGeminiKeys().length > 0 || Boolean(ai),
     skipProviderCooldownOn404,
+    skipProviderCooldownCheck,
     execute: async (remainingBudget) => {
         if (typeof remainingBudget === 'number' && remainingBudget <= 0) {
           return { text: null, modelUsed: 'gemini', error: 'Buget epuizat', attemptedCalls: 0 };
@@ -2699,7 +2707,7 @@ export async function runSingleAiReply(params: {
     emittedIds.add(step.providerId);
     if (step.providerId === 'gemini') {
       const hasLaterGemini = (providerCounts.get('gemini') || 0) > 1;
-      orderedFromChain.push(makeGeminiCandidate([step.model], hasLaterGemini));
+      orderedFromChain.push(makeGeminiCandidate([step.model], hasLaterGemini, hasLaterGemini));
     } else {
       orderedFromChain.push(base);
     }

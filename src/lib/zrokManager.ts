@@ -95,12 +95,12 @@ let zrokRetryAfterMs = 0;
 let authPauseStateVersion = 0;
 let settingsPersistChain: Promise<void> = Promise.resolve();
 const ZROK_AUTH_PAUSE_MS = 6 * 60 * 60 * 1000;
-let deadTunnelAlertHandler: ((info: { code: number | null; signal: string | null; reason: string }) => void | Promise<void>) | null = null;
+let deadTunnelAlertHandler: ((info: { code: number | null; signal: string | null; reason: string }) => void | boolean | Promise<void | boolean>) | null = null;
 let deadTunnelAlertSentForIncident = false;
 let manualTunnelStop = false;
 
 export function setZrokDeadTunnelAlertHandler(
-  handler: ((info: { code: number | null; signal: string | null; reason: string }) => void | Promise<void>) | null
+  handler: ((info: { code: number | null; signal: string | null; reason: string }) => void | boolean | Promise<void | boolean>) | null
 ): void {
   deadTunnelAlertHandler = handler;
 }
@@ -111,17 +111,19 @@ export async function emitDeadTunnelAlertOnce(info: {
   reason: string;
 }): Promise<boolean> {
   if (deadTunnelAlertSentForIncident) return false;
+  if (!deadTunnelAlertHandler) return false;
   deadTunnelAlertSentForIncident = true;
-  if (deadTunnelAlertHandler) {
-    try {
-      await deadTunnelAlertHandler(info);
-      return true;
-    } catch {
+  try {
+    const res = await deadTunnelAlertHandler(info);
+    if ((res as any) === false) {
       deadTunnelAlertSentForIncident = false;
       return false;
     }
+    return true;
+  } catch {
+    deadTunnelAlertSentForIncident = false;
+    return false;
   }
-  return false;
 }
 
 export function resetZrokDeadTunnelIncidentForTest(): void {
@@ -1303,9 +1305,11 @@ async function startZrokTunnelInternal(
     args.push('-n', `public:${cleanCustomName}`);
   }
 
+  // SECURITY: never pass basic-auth password as a CLI argument (visible in process list / ps aux).
+  // Basic auth is kept encrypted in DB and verified via HTTP middleware / Authorization header.
   const colonIdx = cleanBasicAuth.indexOf(':');
   if (colonIdx > 0 && colonIdx < cleanBasicAuth.length - 1) {
-    args.push('--basic-auth', cleanBasicAuth);
+    pushZrokLog('Basic auth activat din configurația criptată (nu este transmis în argumentele procesului).');
   }
 
   let spawnAttempts = 0;
@@ -1540,6 +1544,13 @@ async function startZrokTunnelInternal(
         }
 
         if (wasStarting) {
+          if (!manualTunnelStop) {
+            void emitDeadTunnelAlertOnce({
+              code: code ?? null,
+              signal: signal ?? null,
+              reason: `Tunelul Zrok s-a oprit neașteptat la pornire (cod=${code ?? 'null'}, signal=${signal ?? 'none'}).`,
+            });
+          }
           finishError(
             attemptLogs[attemptLogs.length - 1] ||
               zrokLogs[zrokLogs.length - 1] ||
@@ -1586,7 +1597,7 @@ export async function autoStartZrokIfConfigured(port: number = 3000): Promise<vo
           try {
             const cfStatus = await handleZrokAuthFailureOrFallback(port);
             if (cfStatus.publicUrl) {
-              console.info(`[ZROK] Startup 401 — Cloudflare fallback LIVE: ${cfStatus.publicUrl}`);
+              console.info('[ZROK] Startup 401 — Cloudflare fallback LIVE.');
             }
             return;
           } catch (cfErr: any) {
@@ -1612,7 +1623,7 @@ export async function autoStartZrokIfConfigured(port: number = 3000): Promise<vo
       console.log('[ZROK] Auto-starting public Zrok tunnel for entire site...');
       const status = await startZrokTunnel(port, { fromWatchdog: true });
       if (status.publicUrl) {
-        console.log(`[ZROK] Entire site is LIVE on Zrok: ${status.publicUrl}`);
+        console.log('[ZROK] Entire site is LIVE on Zrok.');
       }
     } catch (err: any) {
       const msg = String(err?.message || err);
@@ -1621,7 +1632,7 @@ export async function autoStartZrokIfConfigured(port: number = 3000): Promise<vo
           try {
             const cfStatus = await handleZrokAuthFailureOrFallback(port);
             if (cfStatus.publicUrl) {
-              console.info(`[ZROK] Auto-start 401 — Cloudflare fallback LIVE: ${cfStatus.publicUrl}`);
+              console.info('[ZROK] Auto-start 401 — Cloudflare fallback LIVE.');
             }
             return;
           } catch (cfErr: any) {

@@ -211,7 +211,7 @@ import {
   WEAK_VOICE_CHECK_DISCLAIMER,
   wasLastVoicePersistOk,
 } from './src/lib/voiceMatcher.ts';
-import { redactSecretsBeforeAi } from './src/lib/secretRedactor.ts';
+import { redactSecretsBeforeAi, redactBackupPii } from './src/lib/secretRedactor.ts';
 import {
   initClassroomExperiment,
   getExperimentStatus,
@@ -1981,9 +1981,45 @@ async function initWhatsAppSocket() {
             const wantsImageGen = !wantsAudio && !hasImage && !hasVideo && detectImageRequestIntent(body);
             const wantsVideo = !wantsAudio && /\b(video|videoclip|clip\s+video|filmule[țt])\b/i.test(lowerBody);
 
+            const recheckWaSendGate = async (): Promise<boolean> => {
+              const sNow = await getAiSettings().catch(() => aiSettings);
+              const vNow = await getVipContacts().catch(() => vipList);
+              const mvNow =
+                matchVipContact(senderPhone, vNow) ||
+                (OWNER_PHONE && matchVipContact(senderPhone, [{ phone: OWNER_PHONE, name: 'Alexandru', active: true }])
+                  ? { phone: OWNER_PHONE, name: 'Alexandru', active: true }
+                  : undefined);
+              const gateNow = evaluatePreAiMessageFilter({
+                isFromMe: Boolean(m.key.fromMe),
+                isBotSentMessage: false,
+                isGroup,
+                body,
+                hasAudio,
+                hasImage,
+                hasVideo,
+                mentionedJids,
+                ownPhoneDigits,
+                ownLidDigits,
+                matchedVip: mvNow,
+                autoUpdateEnabled: sNow.autoUpdateEnabled !== false,
+                quietFromHour: isGroup
+                  ? Number(sNow.quietFromHour ?? 22)
+                  : Number(mvNow?.quietFromHour ?? sNow.quietFromHour ?? 22),
+                quietUntilHour: isGroup
+                  ? Number(sNow.quietUntilHour ?? 7)
+                  : Number(mvNow?.quietUntilHour ?? sNow.quietUntilHour ?? 7),
+                currentHour: getBucharestHour(),
+              });
+              return gateNow.allow;
+            };
+
             let sentRes: any = null;
             if (wantsAudio) {
               const voice = await generateWhatsAppVoiceNote(applyUltronVoiceToneIfNeeded(aiResponse.text), ai).catch(() => null);
+              if (!(await recheckWaSendGate())) {
+                addWaLog(`⏹️ Nota vocală anulată înainte de trimitere către ${senderName} (regulă orară/VIP/oprire activă).`);
+                continue;
+              }
               if (voice) {
                 sentRes = await sock.sendMessage(remoteJid, {
                   audio: voice.buffer,
@@ -2007,6 +2043,10 @@ async function initWhatsAppSocket() {
                 prompt: enhanced.enhancedPrompt,
                 ai,
               });
+              if (!(await recheckWaSendGate())) {
+                addWaLog(`⏹️ Imaginea generată anulată înainte de trimitere către ${senderName} (regulă orară/VIP/oprire activă).`);
+                continue;
+              }
               if (genImg.ok && genImg.buffer) {
                 sentRes = await sock.sendMessage(remoteJid, {
                   image: genImg.buffer,
@@ -2023,6 +2063,10 @@ async function initWhatsAppSocket() {
                 allowFallbackVisuals: false,
                 skipSwarm: true,
               }).catch((e) => ({ error: e?.message || String(e) } as any));
+              if (!(await recheckWaSendGate())) {
+                addWaLog(`⏹️ Videoclipul generat anulat înainte de trimitere către ${senderName} (regulă orară/VIP/oprire activă).`);
+                continue;
+              }
               if (video && 'buffer' in video && video.buffer) {
                 sentRes = await sock.sendMessage(remoteJid, {
                   video: video.buffer,
@@ -2093,7 +2137,37 @@ async function initWhatsAppSocket() {
               if (pendingWaReplies.length > 50) pendingWaReplies.pop();
             } else {
               const liveSettingsCatch = await getAiSettings().catch(() => aiSettings);
-              if (liveSettingsCatch.autoUpdateEnabled === false) {
+              const liveVipsCatch = await getVipContacts().catch(() => vipList);
+              const liveMatchedVipCatch =
+                matchVipContact(senderPhone, liveVipsCatch) ||
+                (OWNER_PHONE && matchVipContact(senderPhone, [{ phone: OWNER_PHONE, name: 'Alexandru', active: true }])
+                  ? { phone: OWNER_PHONE, name: 'Alexandru', active: true }
+                  : undefined);
+              const catchGateCheck = () =>
+                evaluatePreAiMessageFilter({
+                  isFromMe: Boolean(m.key.fromMe),
+                  isBotSentMessage: false,
+                  isGroup,
+                  body,
+                  hasAudio,
+                  hasImage,
+                  hasVideo,
+                  mentionedJids,
+                  ownPhoneDigits,
+                  ownLidDigits,
+                  matchedVip: liveMatchedVipCatch,
+                  autoUpdateEnabled: liveSettingsCatch.autoUpdateEnabled !== false,
+                  quietFromHour: isGroup
+                    ? Number(liveSettingsCatch.quietFromHour ?? 22)
+                    : Number(liveMatchedVipCatch?.quietFromHour ?? liveSettingsCatch.quietFromHour ?? 22),
+                  quietUntilHour: isGroup
+                    ? Number(liveSettingsCatch.quietUntilHour ?? 7)
+                    : Number(liveMatchedVipCatch?.quietUntilHour ?? liveSettingsCatch.quietUntilHour ?? 7),
+                  currentHour: getBucharestHour(),
+                });
+              const initialCatchGate = catchGateCheck();
+              if (!initialCatchGate.allow) {
+                addWaLog(`⏹️ Mesajul de eroare AI nu a fost trimis către ${senderName}: ${initialCatchGate.reason}`);
                 continue;
               }
               const catchWantsAudio = detectVoiceReplyIntent(body);
@@ -2106,6 +2180,10 @@ async function initWhatsAppSocket() {
                   allowFallbackVisuals: false,
                   skipSwarm: true,
                 }).catch((e) => ({ error: e?.message || String(e) } as any));
+                if (!catchGateCheck().allow) {
+                  addWaLog(`⏹️ Fallback video anulat înainte de trimitere către ${senderName} (orar liniște/VIP).`);
+                  continue;
+                }
                 if (video && 'buffer' in video && video.buffer) {
                   unavailableText = `Iată clipul cerut! (video compus: ${video.engine})`.slice(0, 950);
                   sentErrNotice = await sock.sendMessage(remoteJid, {
@@ -2126,6 +2204,10 @@ async function initWhatsAppSocket() {
                   unavailableIds: unavailableModelIds,
                 });
                 const genImg = await routeImageGeneration({ prompt: enhanced.enhancedPrompt, ai });
+                if (!catchGateCheck().allow) {
+                  addWaLog(`⏹️ Fallback poză anulat înainte de trimitere către ${senderName} (orar liniște/VIP).`);
+                  continue;
+                }
                 if (genImg.ok && genImg.buffer) {
                   unavailableText = `Iată poza cerută! (${genImg.modelUsed || 'AI Imagine'})`.slice(0, 950);
                   sentErrNotice = await sock.sendMessage(remoteJid, {
@@ -4036,9 +4118,11 @@ async function approveAutonomousProposalShared(
     ])
   );
   const patch = targetCycle.teamProposal.safePatch;
+  const proposalDescription = targetCycle.teamProposal.taskSummary || 'Modificare propusă Bau';
   const safetyCheck = validateBauActionSafety({
     actionType: 'apply_patch',
     targetPaths: filesToBackup,
+    description: proposalDescription,
     codeContent: patch?.replace || '',
     workspaceRoot: __dirname,
     stagedConfirmationId,
@@ -4047,7 +4131,7 @@ async function approveAutonomousProposalShared(
     const staged = stageProtectedZoneConfirmation({
       actionType: 'apply_patch',
       targetPaths: filesToBackup,
-      description: targetCycle.teamProposal.taskSummary || 'Modificare propusă Bau',
+      description: proposalDescription,
       codeContent: patch?.replace || '',
       requestedBy: 'Proprietar',
       workspaceRoot: __dirname,
@@ -6113,7 +6197,8 @@ async function startServer() {
         isFromMe: false,
         isBotSentMessage: false,
         isGroup: isGrp,
-        body: isGrp ? `${item.incomingText || ''} @Alexandru` : (item.incomingText || ''),
+        body: item.incomingText || '',
+        approvedByOwner: true,
         hasAudio: false,
         hasImage: false,
         hasVideo: false,
@@ -6168,6 +6253,8 @@ async function startServer() {
         rejected: true,
         item: {
           ...item,
+          senderPhone: redactBackupPii(item.senderPhone || ''),
+          remoteJid: redactBackupPii(item.remoteJid || ''),
           incomingText: redactSecretsBeforeAi(item.incomingText || ''),
           proposedReply: redactSecretsBeforeAi(item.proposedReply || ''),
         },
@@ -8234,8 +8321,36 @@ Text de tradus:
   });
 
   // ==================== 8. IMAGE CONVERSION, PROXY & LOCAL CREATOR FALLBACK ====================
-  app.get('/api/images/generated', requireApprovedUser, async (req, res) => {
+  const consumeUserImageQuota = async (req: AuthRequest, res: Response): Promise<boolean> => {
+    if (req.authRole === 'owner' || !req.authUid) return true;
+    const uid = req.authUid;
+    const todayKey = getBucharestDateKey();
+    const current = await getUserSpaceData<{ usedToday?: number; limitPerDay?: number; dateKey?: string }>(
+      uid,
+      'quota',
+      { usedToday: 0, limitPerDay: 20, dateKey: todayKey }
+    );
+    const limitPerDay = Math.max(0, Number(current.limitPerDay ?? 20));
+    const usedToday = current.dateKey === todayKey ? Math.max(0, Number(current.usedToday || 0)) : 0;
+    if (usedToday >= limitPerDay) {
+      res.status(429).json({
+        success: false,
+        error: `Cota zilnică de imagini a fost atinsă (${usedToday}/${limitPerDay}).`,
+      });
+      return false;
+    }
+    await setUserSpaceData(
+      uid,
+      'quota',
+      { usedToday: usedToday + 1, limitPerDay, dateKey: todayKey },
+      { allowQuotaWrite: true }
+    );
+    return true;
+  };
+
+  app.get('/api/images/generated', requireApprovedUser, async (req: AuthRequest, res) => {
     try {
+      if (!(await consumeUserImageQuota(req, res))) return;
       const theme = String(req.query.theme || 'peisaj natura').trim();
       const variant = Number(req.query.variant || 0);
       const buf = await createCustomFallbackImageJpeg({
@@ -8274,10 +8389,11 @@ Text de tradus:
     }
   });
 
-  app.get('/api/images/proxy', requireApprovedUser, async (req, res) => {
+  app.get('/api/images/proxy', requireApprovedUser, async (req: AuthRequest, res) => {
     try {
       const { url, theme } = req.query;
       if (!url) return res.status(400).send('Missing url');
+      if (!(await consumeUserImageQuota(req, res))) return;
       const verified = await fetchVerifiedImageBuffer(String(url), {
         fallbackTheme: String(theme || 'peisaj natura'),
         aiClient: ai,
@@ -8286,7 +8402,14 @@ Text de tradus:
       res.setHeader('Content-Type', 'image/jpeg');
       res.setHeader('Cache-Control', 'private, max-age=600');
       res.send(verified.buffer);
-    } catch {
+    } catch (e: any) {
+      const msg = String(e?.message || '');
+      if (/prea mare|10MB/i.test(msg)) {
+        return res.status(413).send('Imagine prea mare (limită 10MB).');
+      }
+      if (/respins|private\/interne|adresă nepermisă/i.test(msg)) {
+        return res.status(400).send('URL imagine respins: sunt permise doar adrese publice.');
+      }
       res.status(500).send('Proxy error');
     }
   });
@@ -9021,12 +9144,13 @@ Text de tradus:
   ]);
 
   setZrokDeadTunnelAlertHandler(async ({ reason }) => {
-    await telegramManager.sendOwnerAlert(
+    const sent = await telegramManager.sendOwnerAlert(
       'tunnel-dead',
       'zrok-exit',
       `🚨 Alertă tunel Zrok: ${redactSecretsBeforeAi(reason)} (o singură alertă per incident).`,
       0
-    ).catch(() => {});
+    ).catch(() => false);
+    return Boolean(sent);
   });
 
   const httpServer = app.listen(port, async () => {
@@ -9976,8 +10100,8 @@ Text de tradus:
             `• Ultimul verdict Remy: ${latestAutonomousCycle?.remyVerdict?.status || latestAutonomousCycle?.remyVerdict?.verdict || 'NEVERIFICAT'}`,
           ].join('\n');
         },
-        onApproveCycle: async (cycleId) => {
-          const res = await approveAutonomousProposalShared(cycleId);
+        onApproveCycle: async (cycleId, confirmationId) => {
+          const res = await approveAutonomousProposalShared(cycleId, confirmationId);
           return {
             ok: res.ok,
             message: res.ok ? res.message || 'Modificare aprobată.' : res.error || 'Nu s-a putut aproba.',
@@ -10368,13 +10492,21 @@ process.on('uncaughtException', (err: any) => {
 });
 
 startServer().catch(async (err) => {
-  console.error('Fatal server startup error:', redactSecretsBeforeAi(String(err?.message || err)));
+  const safeErr = redactSecretsBeforeAi(String(err?.message || err));
+  console.error('Fatal server startup error:', safeErr);
   try {
     await Promise.allSettled([
+      telegramManager.sendOwnerAlert(
+        'startup_fatal',
+        'startup_error',
+        `❌ Pornire server eșuată: ${safeErr.slice(0, 200)}`,
+        0
+      ),
       flushPendingSettingsToDb(),
       flushKeyQuotasToDb(),
       flushJournalsToDb(),
       flushSmartAlertsToDb(),
     ]);
   } catch {}
+  process.exit(1);
 });

@@ -75,16 +75,23 @@ export function ElectricianReportPanel() {
 
   const CREATE_KEY_STORAGE = 'alexia_report_pending_create_key_v1';
   const PHOTO_KEY_STORAGE = 'alexia_report_pending_photo_keys_v1';
+  const IDEMPOTENCY_KEY_TTL_MS = 24 * 60 * 60 * 1000;
   const createKeyRef = React.useRef<string | null>(null);
   const photoKeyMapRef = React.useRef<Record<string, string>>({});
 
   const readStoredCreateKey = (): string | null => {
     if (createKeyRef.current) return createKeyRef.current;
     try {
-      const saved = typeof window !== 'undefined' ? window.sessionStorage?.getItem(CREATE_KEY_STORAGE) : null;
-      if (saved) {
-        createKeyRef.current = saved;
-        return saved;
+      const raw = typeof window !== 'undefined' ? window.localStorage?.getItem(CREATE_KEY_STORAGE) : null;
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.key === 'string' && typeof parsed.expiresAt === 'number') {
+          if (parsed.expiresAt > Date.now()) {
+            createKeyRef.current = parsed.key;
+            return parsed.key;
+          }
+          window.localStorage?.removeItem(CREATE_KEY_STORAGE);
+        }
       }
     } catch {}
     return null;
@@ -92,20 +99,33 @@ export function ElectricianReportPanel() {
   const writeStoredCreateKey = (key: string | null) => {
     createKeyRef.current = key;
     try {
-      if (typeof window !== 'undefined' && window.sessionStorage) {
-        if (key) window.sessionStorage.setItem(CREATE_KEY_STORAGE, key);
-        else window.sessionStorage.removeItem(CREATE_KEY_STORAGE);
+      if (typeof window !== 'undefined' && window.localStorage) {
+        if (key) {
+          window.localStorage.setItem(
+            CREATE_KEY_STORAGE,
+            JSON.stringify({ key, expiresAt: Date.now() + IDEMPOTENCY_KEY_TTL_MS })
+          );
+        } else {
+          window.localStorage.removeItem(CREATE_KEY_STORAGE);
+        }
       }
     } catch {}
   };
   const readStoredPhotoKeys = (): Record<string, string> => {
     try {
-      if (typeof window !== 'undefined' && window.sessionStorage) {
-        const raw = window.sessionStorage.getItem(PHOTO_KEY_STORAGE);
+      if (typeof window !== 'undefined' && window.localStorage) {
+        const raw = window.localStorage.getItem(PHOTO_KEY_STORAGE);
         if (raw) {
           const parsed = JSON.parse(raw);
-          if (parsed && typeof parsed === 'object') {
-            photoKeyMapRef.current = { ...parsed, ...photoKeyMapRef.current };
+          const now = Date.now();
+          if (parsed && typeof parsed === 'object' && typeof parsed.expiresAt === 'number' && parsed.map && typeof parsed.map === 'object') {
+            if (parsed.expiresAt > now) {
+              photoKeyMapRef.current = { ...parsed.map, ...photoKeyMapRef.current };
+            } else {
+              window.localStorage.removeItem(PHOTO_KEY_STORAGE);
+            }
+          } else {
+            window.localStorage.removeItem(PHOTO_KEY_STORAGE);
           }
         }
       }
@@ -115,9 +135,15 @@ export function ElectricianReportPanel() {
   const writeStoredPhotoKeys = (map: Record<string, string>) => {
     photoKeyMapRef.current = map;
     try {
-      if (typeof window !== 'undefined' && window.sessionStorage) {
-        if (Object.keys(map).length > 0) window.sessionStorage.setItem(PHOTO_KEY_STORAGE, JSON.stringify(map));
-        else window.sessionStorage.removeItem(PHOTO_KEY_STORAGE);
+      if (typeof window !== 'undefined' && window.localStorage) {
+        if (Object.keys(map).length > 0) {
+          window.localStorage.setItem(
+            PHOTO_KEY_STORAGE,
+            JSON.stringify({ map, expiresAt: Date.now() + IDEMPOTENCY_KEY_TTL_MS })
+          );
+        } else {
+          window.localStorage.removeItem(PHOTO_KEY_STORAGE);
+        }
       }
     } catch {}
   };

@@ -133,7 +133,7 @@ export interface TelegramHooks {
     chatId: string;
   }) => Promise<{ ok: boolean; message: string }>;
   onRollbackCode?: (params: { senderName: string; chatId: string }) => Promise<{ ok: boolean; message: string }>;
-  onApproveCycle: (cycleId: string) => Promise<{ ok: boolean; message: string; rolledBack?: boolean }>;
+  onApproveCycle: (cycleId: string, confirmationId?: string) => Promise<{ ok: boolean; message: string; rolledBack?: boolean }>;
   onRejectCycle: (cycleId: string) => Promise<{ ok: boolean; message: string }>;
   onApproveGithubUpdate?: (params: { sha: string; senderName: string; chatId: string }) => Promise<{ ok: boolean; message: string; rolledBack?: boolean }>;
   onRejectGithubUpdate?: (params: { sha: string; senderName: string; chatId: string }) => Promise<{ ok: boolean; message: string }>;
@@ -1372,7 +1372,8 @@ class TelegramManager {
             reply = res.message;
             logAction = res.rolledBack ? 'rollback' : 'code_rewrite';
           } else {
-            const res = await this.hooks.onApproveCycle(target.id);
+            const explicitConfirmationId = (parts[2] || '').trim() || undefined;
+            const res = await this.hooks.onApproveCycle(target.id, explicitConfirmationId);
             if (!explicitId || this.lastPendingApproval?.id === target.id) {
               this.lastPendingApproval = null;
             }

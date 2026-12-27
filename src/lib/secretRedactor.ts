@@ -40,3 +40,19 @@ export function redactSecretsBeforeAi(rawText: string): string {
     // 9. OTP / PIN codes
     .replace(/\b(?:cod(?:ul)?(?:\s+de\s+\S+)?|code|pin|otp)\b\s*(?:[:#-]|\s+(?:e|este|is))?\s*\b\d{4,8}\b/gi, '[ASCUNS]');
 }
+
+/**
+ * Stronger PII + secret redaction used for backup exports and dashboard reject previews.
+ * Masks emails, Romanian & international phone numbers, and WhatsApp JIDs in addition to secrets.
+ */
+export function redactBackupPii(rawText: string): string {
+  const base = redactSecretsBeforeAi(rawText);
+  if (!base) return '';
+  return base
+    .replace(/\b\d{6,20}@(?:s\.whatsapp\.net|g\.us|lid|c\.us)\b/gi, '[REDACTED_JID]')
+    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED_EMAIL]')
+    .replace(/(?:\+|00)[1-9]\d{6,14}\b/g, '[REDACTED_PHONE]')
+    .replace(/\b(?:\+?40\s*7\d{2}|07\d{2})[\s.-]?\d{3}[\s.-]?\d{3}\b/g, '[REDACTED_PHONE]')
+    .replace(/\b407\d{8}\b/g, '[REDACTED_PHONE]');
+}
+

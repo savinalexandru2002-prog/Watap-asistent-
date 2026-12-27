@@ -234,6 +234,7 @@ export function evaluatePreAiMessageFilter(params: {
   quietFromHour: number;
   quietUntilHour: number;
   currentHour: number;
+  approvedByOwner?: boolean;
 }): PreAiFilterDecision {
   if (params.isBotSentMessage) {
     return { allow: false, action: 'ignored', reason: 'Mesaj trimis anterior de bot.' };
@@ -299,9 +300,10 @@ export function evaluatePreAiMessageFilter(params: {
     };
   }
 
-  // Daytime rules — per-VIP quiet hours never bypass group @Alexandru gate during daytime
+  // Daytime rules — per-VIP quiet hours never bypass group @Alexandru gate during daytime.
+  // Explicit owner dashboard approval bypasses the mention requirement without fabricating @Alexandru text.
   if (params.isGroup) {
-    if (!explicitMention) {
+    if (!explicitMention && !params.approvedByOwner) {
       return {
         allow: false,
         action: 'ignored',

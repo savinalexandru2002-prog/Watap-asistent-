@@ -3,6 +3,9 @@ import sharp from 'sharp';
 import type { GoogleGenAI } from '@google/genai';
 import { runWorldAiSwarm } from './worldAiOrchestrator.ts';
 import { isKeyAvailable, recordKeyUsage, recordKeyCooldown, estimateTokensFromStrings } from './keyQuotaManager.ts';
+import { validateSafePublicUrl } from './linkInspector.ts';
+
+export const MAX_IMAGE_PROXY_BYTES = 10 * 1024 * 1024; // 10MB hard cap
 
 export type WebImageSourceId =
   | 'pinterest'
@@ -2036,7 +2039,9 @@ export async function createCustomFallbackImageJpeg(options: {
   else if (/dragon|foc|lava|vulcan|phoenix/.test(lower)) motif = 'flame';
 
   if (options.aiClient && variant === 0) {
-    let activeGeminiKey = (process.env.GEMINI_API_KEY || '').trim();
+    const clientKey =
+      String((options.aiClient as any)?.apiKey || (options.aiClient as any)?.options?.apiKey || (options.aiClient as any)?._apiKey || '').trim();
+    let activeGeminiKey = clientKey || (process.env.GEMINI_API_KEY || '').trim();
     if (!activeGeminiKey) {
       for (let i = 1; i <= 10; i++) {
         const k = (process.env[`GEMINI_API_KEY_${i}`] || '').trim();
@@ -2198,35 +2203,71 @@ export async function fetchVerifiedImageBuffer(
   }
 
   if (cleanUrl && !cleanUrl.toLowerCase().includes('pollinations.ai') && /^https?:\/\//i.test(cleanUrl)) {
-    try {
-      const u = new URL(cleanUrl);
-      const res = await fetch(cleanUrl, {
-        headers: {
-          'User-Agent': BROWSER_UA,
-          Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-          Referer: `${u.protocol}//${u.host}/`,
-        },
-        signal: AbortSignal.timeout(8000),
-      });
+    const safeCheck = await validateSafePublicUrl(cleanUrl);
+    if (!safeCheck.ok) {
+      throw new Error(`URL imagine respins (protecție adrese private/interne): ${safeCheck.reason || 'adresă nepermisă'}`);
+    }
+    const maxBytes = MAX_IMAGE_PROXY_BYTES;
+    const u = new URL(cleanUrl);
+    const res = await fetch(cleanUrl, {
+      redirect: 'manual',
+      headers: {
+        'User-Agent': BROWSER_UA,
+        Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        Referer: `${u.protocol}//${u.host}/`,
+      },
+      signal: AbortSignal.timeout(8000),
+    });
 
-      if (res.ok) {
-        const ctype = String(res.headers.get('content-type') || '').toLowerCase();
-        if (!ctype.includes('text/html') && !ctype.includes('application/json')) {
-          const rawBuf = Buffer.from(await res.arrayBuffer());
-          if (rawBuf.length >= 4096) {
-            const meta = await sharp(rawBuf, { animated: false, limitInputPixels: false }).metadata();
-            if ((meta.width || 0) >= 180 && (meta.height || 0) >= 180) {
-              const jpegBuf = await sharp(rawBuf, { animated: false, limitInputPixels: false })
-                .rotate()
-                .flatten({ background: { r: 10, g: 15, b: 28 } })
-                .jpeg({ quality: 88 })
-                .toBuffer();
-              return { buffer: jpegBuf, mimetype: 'image/jpeg', wasFallbackCreated: false, sourceUrl: cleanUrl };
+    if (res.ok) {
+      const contentLen = Number(res.headers.get('content-length') || 0);
+      if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+        throw new Error(`Imagine prea mare (${Math.round(contentLen / (1024 * 1024))}MB > limită 10MB).`);
+      }
+      const ctype = String(res.headers.get('content-type') || '').toLowerCase();
+      if (!ctype.includes('text/html') && !ctype.includes('application/json')) {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        if (res.body && typeof (res.body as any).getReader === 'function') {
+          const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value) {
+                total += value.byteLength;
+                if (total > maxBytes) {
+                  await reader.cancel().catch(() => {});
+                  throw new Error('Imagine prea mare (depășește limita de 10MB).');
+                }
+                chunks.push(Buffer.from(value));
+              }
             }
+          } finally {
+            reader.releaseLock();
+          }
+        } else {
+          const arrBuf = Buffer.from(await res.arrayBuffer());
+          if (arrBuf.length > maxBytes) {
+            throw new Error('Imagine prea mare (depășește limita de 10MB).');
+          }
+          chunks.push(arrBuf);
+          total = arrBuf.length;
+        }
+        const rawBuf = Buffer.concat(chunks, total);
+        if (rawBuf.length >= 4096) {
+          const meta = await sharp(rawBuf, { animated: false, limitInputPixels: false }).metadata();
+          if ((meta.width || 0) >= 180 && (meta.height || 0) >= 180) {
+            const jpegBuf = await sharp(rawBuf, { animated: false, limitInputPixels: false })
+              .rotate()
+              .flatten({ background: { r: 10, g: 15, b: 28 } })
+              .jpeg({ quality: 88 })
+              .toBuffer();
+            return { buffer: jpegBuf, mimetype: 'image/jpeg', wasFallbackCreated: false, sourceUrl: cleanUrl };
           }
         }
       }
-    } catch {}
+    }
   }
 
   if (options?.allowFallbackCreation !== false) {
