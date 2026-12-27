@@ -220,6 +220,9 @@ interface DailyGlobalSyncData {
       updatedAt: string;
     }
   >;
+  partial?: boolean;
+  failedSources?: string[];
+  liveSummaryText?: string;
   history: Array<{
     dateKey: string;
     ranAt: string;
@@ -1360,6 +1363,19 @@ export default function App() {
   const [ownerUsersList, setOwnerUsersList] = useState<Array<{ uid: string; email: string; displayName: string | null; status: string }>>([]);
   const [ownerQuotaInputs, setOwnerQuotaInputs] = useState<Record<string, string>>({});
   const [showOwnerUsersModal, setShowOwnerUsersModal] = useState(false);
+  const [userSpaceBgPreviewUrl, setUserSpaceBgPreviewUrl] = useState<string | null>(null);
+  const [userSpaceBgLoading, setUserSpaceBgLoading] = useState(false);
+  const [inspectedUserSpace, setInspectedUserSpace] = useState<{
+    uid: string;
+    email?: string;
+    loading?: boolean;
+    error?: string;
+    quota?: { usedToday: number; limitPerDay: number };
+    settings?: { compact?: boolean; language?: string };
+    reportsCount?: number;
+    memoryCount?: number;
+    backgroundTheme?: { theme?: string } | null;
+  } | null>(null);
 
   useEffect(() => {
     if (!user) {
@@ -2390,6 +2406,7 @@ export default function App() {
   }
 
   if (accountRole && accountRole !== 'owner') {
+    const isEn = userSpaceLang === 'en';
     const saveSection = async (section: string, data: unknown, okMsg: string) => {
       setUserSpaceNotice(null);
       try {
@@ -2400,25 +2417,80 @@ export default function App() {
         });
         const d = await res.json().catch(() => ({}));
         if (!res.ok) {
-          setUserSpaceNotice(d.error || 'Nu s-a putut salva în spațiul tău personal.');
+          setUserSpaceNotice(d.error || (isEn ? 'Could not save to your personal space.' : 'Nu s-a putut salva în spațiul tău personal.'));
           return false;
         }
         setUserSpaceNotice(okMsg);
         return true;
       } catch {
-        setUserSpaceNotice('Eroare de rețea.');
+        setUserSpaceNotice(isEn ? 'Network error.' : 'Eroare de rețea.');
         return false;
       }
     };
 
+    const refreshUserSpaceQuota = async () => {
+      const qRes = await authedFetch('/api/user/space/quota').then((r) => r.json()).catch(() => ({}));
+      if (qRes?.data && typeof qRes.data.limitPerDay === 'number') {
+        setUserSpaceQuota(qRes.data);
+      }
+    };
+
+    const generateUserThemeBackground = async (themeKey: string) => {
+      setUserSpaceBgLoading(true);
+      setUserSpaceNotice(null);
+      try {
+        const res = await authedFetch(
+          `/api/images/generated?theme=${encodeURIComponent(`abstract minimalist ${themeKey} wallpaper`)}&variant=1&seed=${Date.now()}`,
+        );
+        if (!res.ok) {
+          const errText = await res.text().catch(() => '');
+          setUserSpaceNotice(errText || (isEn ? 'Daily quota reached or generation failed.' : 'Cota zilnică atinsă sau eroare la generare.'));
+          await refreshUserSpaceQuota();
+          return;
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        setUserSpaceBgPreviewUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return url;
+        });
+        await refreshUserSpaceQuota();
+        setUserSpaceNotice(isEn ? 'Personal background generated (1 quota unit used).' : 'Fundal personal generat (1 acțiune din cotă folosită).');
+      } catch {
+        setUserSpaceNotice(isEn ? 'Network error.' : 'Eroare de rețea.');
+      } finally {
+        setUserSpaceBgLoading(false);
+      }
+    };
+
     return (
-      <div className={`min-h-screen text-slate-100 p-6 sm:p-10 ${userSpaceTheme === 'slate' ? 'bg-slate-900' : userSpaceTheme === 'emerald' ? 'bg-[#041411]' : 'bg-[#05070B]'}`}>
-        <div className="max-w-3xl mx-auto space-y-6">
+      <div
+        className={`min-h-screen text-slate-100 ${userSpaceCompact ? 'p-3 sm:p-5' : 'p-6 sm:p-10'} ${
+          userSpaceTheme === 'slate' ? 'bg-slate-900' : userSpaceTheme === 'emerald' ? 'bg-[#041411]' : 'bg-[#05070B]'
+        }`}
+        style={
+          userSpaceBgPreviewUrl
+            ? {
+                backgroundImage: `linear-gradient(rgba(5, 7, 11, 0.82), rgba(5, 7, 11, 0.9)), url(${userSpaceBgPreviewUrl})`,
+                backgroundSize: 'cover',
+                backgroundPosition: 'center',
+              }
+            : undefined
+        }
+      >
+        <div className={`max-w-3xl mx-auto ${userSpaceCompact ? 'space-y-3' : 'space-y-6'}`}>
           <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-white/[0.08]">
             <div>
-              <h1 className="font-display text-2xl font-semibold text-white">Alexia · Spațiul Tău Personal</h1>
+              <h1 className="font-display text-2xl font-semibold text-white">
+                {isEn ? 'Alexia · Personal Space' : 'Alexia · Spațiul Tău Personal'}
+              </h1>
               <p className="text-xs text-slate-400 mt-1">
-                Autentificat ca {user.email || user.displayName || 'utilizator Google'} · Rol: {accountRole === 'approved' ? 'Aprobat' : accountRole === 'blocked' ? 'Blocat' : 'În așteptarea aprobării'}
+                {isEn ? 'Signed in as' : 'Autentificat ca'} {user.email || user.displayName || (isEn ? 'Google user' : 'utilizator Google')} · {isEn ? 'Role' : 'Rol'}:{' '}
+                {accountRole === 'approved'
+                  ? isEn ? 'Approved' : 'Aprobat'
+                  : accountRole === 'blocked'
+                    ? isEn ? 'Blocked' : 'Blocat'
+                    : isEn ? 'Pending approval' : 'În așteptarea aprobării'}
               </p>
             </div>
             <button
@@ -2426,7 +2498,7 @@ export default function App() {
               onClick={handleLogout}
               className="h-9 px-3.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] border border-white/[0.1] text-xs font-medium cursor-pointer"
             >
-              Deconectare
+              {isEn ? 'Sign out' : 'Deconectare'}
             </button>
           </div>
 
@@ -2434,38 +2506,53 @@ export default function App() {
             <div className="p-5 rounded-xl bg-amber-950/30 border border-amber-500/30 text-sm text-amber-200 space-y-2">
               <div className="font-semibold">
                 {accountRole === 'blocked'
-                  ? 'Contul tău a fost blocat de administrator.'
-                  : 'Contul tău este în așteptarea aprobării proprietarului.'}
+                  ? isEn ? 'Your account has been blocked by the administrator.' : 'Contul tău a fost blocat de administrator.'
+                  : isEn ? 'Your account is pending owner approval.' : 'Contul tău este în așteptarea aprobării proprietarului.'}
               </div>
               <p className="text-xs text-amber-100/80">
-                Spațiul personal (rapoarte, memorie, teme și setări) este izolat și se activează după aprobare. Nu ai acces la WhatsApp, Telegram, secrete, backup sau setări de server ale proprietarului.
+                {isEn
+                  ? 'Your personal space (reports, memory, theme, settings) is isolated and unlocks once approved. You do not have access to the owner WhatsApp, Telegram, secrets, backups, or server settings.'
+                  : 'Spațiul personal (rapoarte, memorie, teme și setări) este izolat și se activează după aprobare. Nu ai acces la WhatsApp, Telegram, secrete, backup sau setări de server ale proprietarului.'}
               </p>
             </div>
           ) : (
-            <div className="space-y-4">
+            <div className={userSpaceCompact ? 'space-y-2.5' : 'space-y-4'}>
               {userSpaceNotice && (
                 <div className="p-3 rounded-lg bg-emerald-950/40 border border-emerald-500/30 text-xs text-emerald-200">
                   {userSpaceNotice}
                 </div>
               )}
 
-              <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2">
-                <div className="text-xs font-semibold text-white">Cota zilnică personală</div>
-                <div className="text-xs text-slate-300 font-mono">
-                  {userSpaceQuota.usedToday} / {userSpaceQuota.limitPerDay} acțiuni astăzi
+              <div className={`${userSpaceCompact ? 'p-3' : 'p-4'} rounded-xl bg-white/[0.03] border border-white/[0.08] flex flex-wrap items-center justify-between gap-2`}>
+                <div>
+                  <div className="text-xs font-semibold text-white">{isEn ? 'Daily personal quota' : 'Cota zilnică personală'}</div>
+                  <div className="text-xs text-slate-300 font-mono">
+                    {userSpaceQuota.usedToday} / {userSpaceQuota.limitPerDay} {isEn ? 'actions today' : 'acțiuni astăzi'}
+                  </div>
                 </div>
+                <button
+                  type="button"
+                  onClick={refreshUserSpaceQuota}
+                  className="h-7 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-[11px] text-slate-200 cursor-pointer"
+                >
+                  {isEn ? 'Refresh' : 'Actualizează'}
+                </button>
               </div>
 
-              <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2">
-                <div className="text-xs font-semibold text-white">Temă fundal personală</div>
-                <div className="flex flex-wrap gap-2">
+              <div className={`${userSpaceCompact ? 'p-3' : 'p-4'} rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2`}>
+                <div className="text-xs font-semibold text-white">{isEn ? 'Personal background theme' : 'Temă fundal personală'}</div>
+                <div className="flex flex-wrap items-center gap-2">
                   {['default', 'slate', 'emerald'].map((t) => (
                     <button
                       key={t}
                       type="button"
                       onClick={async () => {
                         setUserSpaceTheme(t);
-                        await saveSection('background_theme', { theme: t }, `Tema „${t}” a fost salvată.`);
+                        await saveSection(
+                          'background_theme',
+                          { theme: t },
+                          isEn ? `Theme "${t}" saved.` : `Tema „${t}” a fost salvată.`,
+                        );
                       }}
                       className={`h-8 px-3 rounded-lg text-xs border cursor-pointer ${
                         userSpaceTheme === t
@@ -2476,11 +2563,21 @@ export default function App() {
                       {t}
                     </button>
                   ))}
+                  <button
+                    type="button"
+                    disabled={userSpaceBgLoading}
+                    onClick={() => generateUserThemeBackground(userSpaceTheme)}
+                    className="h-8 px-3 rounded-lg text-xs bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.12] text-emerald-300 cursor-pointer disabled:opacity-50"
+                  >
+                    {userSpaceBgLoading
+                      ? isEn ? 'Generating...' : 'Generez...'
+                      : isEn ? 'Generate AI theme wallpaper (1 quota)' : 'Generează fundal AI tematic (1 cotă)'}
+                  </button>
                 </div>
               </div>
 
-              <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2">
-                <div className="text-xs font-semibold text-white">Setări personale</div>
+              <div className={`${userSpaceCompact ? 'p-3' : 'p-4'} rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2`}>
+                <div className="text-xs font-semibold text-white">{isEn ? 'Personal settings' : 'Setări personale'}</div>
                 <div className="flex flex-wrap items-center gap-3 text-xs">
                   <label className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
                     <input
@@ -2489,17 +2586,25 @@ export default function App() {
                       onChange={async (e) => {
                         const next = e.target.checked;
                         setUserSpaceCompact(next);
-                        await saveSection('settings', { compact: next, language: userSpaceLang }, 'Setările personale au fost salvate.');
+                        await saveSection(
+                          'settings',
+                          { compact: next, language: userSpaceLang },
+                          isEn ? 'Personal settings saved.' : 'Setările personale au fost salvate.',
+                        );
                       }}
                     />
-                    Mod compact
+                    {isEn ? 'Compact layout' : 'Mod compact'}
                   </label>
                   <select
                     value={userSpaceLang}
                     onChange={async (e) => {
                       const next = e.target.value;
                       setUserSpaceLang(next);
-                      await saveSection('settings', { compact: userSpaceCompact, language: next }, 'Limba personală a fost salvată.');
+                      await saveSection(
+                        'settings',
+                        { compact: userSpaceCompact, language: next },
+                        next === 'en' ? 'Language saved.' : 'Limba personală a fost salvată.',
+                      );
                     }}
                     className="h-8 px-2.5 rounded-lg bg-[#0B0E14] border border-white/[0.12] text-xs text-white"
                   >
@@ -2509,13 +2614,15 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-3">
-                <div className="text-xs font-semibold text-white">Rapoarte &amp; Memorie personală (izolate per cont Google)</div>
+              <div className={`${userSpaceCompact ? 'p-3' : 'p-4'} rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-3`}>
+                <div className="text-xs font-semibold text-white">
+                  {isEn ? 'Reports & Personal Memory (isolated per Google account)' : 'Rapoarte & Memorie personală (izolate per cont Google)'}
+                </div>
                 <div className="flex flex-wrap gap-2">
                   <input
                     value={userSpaceNote}
                     onChange={(e) => setUserSpaceNote(e.target.value)}
-                    placeholder="Scrie un raport sau o notă personală..."
+                    placeholder={isEn ? 'Write a personal report or note...' : 'Scrie un raport sau o notă personală...'}
                     className="flex-1 min-w-[200px] h-9 px-3 rounded-lg bg-[#0B0E14] border border-white/[0.12] text-xs text-white"
                   />
                   <button
@@ -2524,14 +2631,14 @@ export default function App() {
                       const clean = userSpaceNote.trim();
                       if (!clean) return;
                       const nextRep = [clean, ...userSpaceReports].slice(0, 50);
-                      if (await saveSection('reports', nextRep, 'Raport personal salvat izolat.')) {
+                      if (await saveSection('reports', nextRep, isEn ? 'Personal report saved.' : 'Raport personal salvat izolat.')) {
                         setUserSpaceReports(nextRep);
                         setUserSpaceNote('');
                       }
                     }}
                     className="h-9 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold cursor-pointer"
                   >
-                    Salvează raport
+                    {isEn ? 'Save report' : 'Salvează raport'}
                   </button>
                   <button
                     type="button"
@@ -2539,30 +2646,64 @@ export default function App() {
                       const clean = userSpaceNote.trim();
                       if (!clean) return;
                       const nextMem = [clean, ...userSpaceMemory].slice(0, 50);
-                      if (await saveSection('memory', nextMem, 'Memorie personală salvată izolat.')) {
+                      if (await saveSection('memory', nextMem, isEn ? 'Personal memory saved.' : 'Memorie personală salvată izolat.')) {
                         setUserSpaceMemory(nextMem);
                         setUserSpaceNote('');
                       }
                     }}
                     className="h-9 px-3 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.1] text-xs font-medium cursor-pointer"
                   >
-                    Salvează în memorie
+                    {isEn ? 'Save memory' : 'Salvează în memorie'}
                   </button>
                 </div>
                 <div className="grid sm:grid-cols-2 gap-3 text-xs">
                   <div>
-                    <div className="text-[11px] text-slate-400 mb-1">Rapoartele mele ({userSpaceReports.length})</div>
+                    <div className="text-[11px] text-slate-400 mb-1">
+                      {isEn ? `My reports (${userSpaceReports.length})` : `Rapoartele mele (${userSpaceReports.length})`}
+                    </div>
                     <ul className="space-y-1">
                       {userSpaceReports.slice(0, 10).map((r, i) => (
-                        <li key={i} className="p-2 rounded bg-[#0B0E14] border border-white/[0.05] text-slate-200">{r}</li>
+                        <li key={i} className="p-2 rounded bg-[#0B0E14] border border-white/[0.05] text-slate-200 flex items-start justify-between gap-2">
+                          <span className="break-words">{r}</span>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const nextRep = userSpaceReports.filter((_, idx) => idx !== i);
+                              if (await saveSection('reports', nextRep, isEn ? 'Report removed.' : 'Raport șters.')) {
+                                setUserSpaceReports(nextRep);
+                              }
+                            }}
+                            className="text-[10px] text-slate-400 hover:text-red-300 cursor-pointer shrink-0"
+                            title={isEn ? 'Delete' : 'Șterge'}
+                          >
+                            ✕
+                          </button>
+                        </li>
                       ))}
                     </ul>
                   </div>
                   <div>
-                    <div className="text-[11px] text-slate-400 mb-1">Memoria mea ({userSpaceMemory.length})</div>
+                    <div className="text-[11px] text-slate-400 mb-1">
+                      {isEn ? `My memory (${userSpaceMemory.length})` : `Memoria mea (${userSpaceMemory.length})`}
+                    </div>
                     <ul className="space-y-1">
                       {userSpaceMemory.slice(0, 10).map((m, i) => (
-                        <li key={i} className="p-2 rounded bg-[#0B0E14] border border-white/[0.05] text-slate-200">{m}</li>
+                        <li key={i} className="p-2 rounded bg-[#0B0E14] border border-white/[0.05] text-slate-200 flex items-start justify-between gap-2">
+                          <span className="break-words">{m}</span>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const nextMem = userSpaceMemory.filter((_, idx) => idx !== i);
+                              if (await saveSection('memory', nextMem, isEn ? 'Memory removed.' : 'Notă ștearsă.')) {
+                                setUserSpaceMemory(nextMem);
+                              }
+                            }}
+                            className="text-[10px] text-slate-400 hover:text-red-300 cursor-pointer shrink-0"
+                            title={isEn ? 'Delete' : 'Șterge'}
+                          >
+                            ✕
+                          </button>
+                        </li>
                       ))}
                     </ul>
                   </div>
@@ -2823,6 +2964,34 @@ export default function App() {
                           <button
                             type="button"
                             onClick={async () => {
+                              setInspectedUserSpace({ uid: u.uid, email: u.email, loading: true });
+                              try {
+                                const r = await authedFetch(`/api/owner/users/${encodeURIComponent(u.uid)}/space`);
+                                const d = await r.json().catch(() => ({}));
+                                if (r.ok && d.success) {
+                                  setInspectedUserSpace({
+                                    uid: u.uid,
+                                    email: u.email,
+                                    quota: d.quota,
+                                    settings: d.settings,
+                                    reportsCount: d.reportsCount,
+                                    memoryCount: d.memoryCount,
+                                    backgroundTheme: d.backgroundTheme,
+                                  });
+                                } else {
+                                  setInspectedUserSpace({ uid: u.uid, email: u.email, error: d.error || 'Eroare la citirea spațiului.' });
+                                }
+                              } catch {
+                                setInspectedUserSpace({ uid: u.uid, email: u.email, error: 'Eroare de rețea.' });
+                              }
+                            }}
+                            className="h-7 px-2 rounded bg-sky-900/60 hover:bg-sky-800/70 text-sky-200 border border-sky-500/40 cursor-pointer"
+                          >
+                            Spațiu
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
                               const r = await authedFetch(`/api/owner/users/${encodeURIComponent(u.uid)}/status`, {
                                 method: 'POST',
                                 headers: { 'Content-Type': 'application/json' },
@@ -2857,6 +3026,36 @@ export default function App() {
                         </div>
                       </div>
                     ))}
+                  </div>
+                )}
+                {inspectedUserSpace && (
+                  <div className="p-3 rounded-xl bg-white/[0.03] border border-sky-500/30 text-xs space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-sky-300">
+                        Spațiu personal · {inspectedUserSpace.email || inspectedUserSpace.uid}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setInspectedUserSpace(null)}
+                        className="text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                    {inspectedUserSpace.loading ? (
+                      <div className="text-slate-400">Se încarcă...</div>
+                    ) : inspectedUserSpace.error ? (
+                      <div className="text-red-300">{inspectedUserSpace.error}</div>
+                    ) : (
+                      <div className="grid grid-cols-2 gap-1.5 text-[11px] text-slate-300 font-mono">
+                        <div>Cotă: {inspectedUserSpace.quota?.usedToday ?? 0}/{inspectedUserSpace.quota?.limitPerDay ?? 20}</div>
+                        <div>Temă: {inspectedUserSpace.backgroundTheme?.theme || 'default'}</div>
+                        <div>Rapoarte: {inspectedUserSpace.reportsCount ?? 0}</div>
+                        <div>Memorie: {inspectedUserSpace.memoryCount ?? 0}</div>
+                        <div>Limbă: {inspectedUserSpace.settings?.language || 'ro'}</div>
+                        <div>Compact: {inspectedUserSpace.settings?.compact ? 'Da' : 'Nu'}</div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -4953,9 +5152,21 @@ export default function App() {
                       </div>
 
                       <div className="space-y-3">
+                        {(dailySync.partial || (dailySync.failedSources && dailySync.failedSources.length > 0)) && (
+                          <div className="p-3 rounded-xl bg-amber-950/35 border border-amber-500/40 text-xs text-amber-200 space-y-1">
+                            <div className="font-semibold">
+                              Scanare parțială{dailySync.failedSources && dailySync.failedSources.length > 0 ? ` — surse indisponibile: ${dailySync.failedSources.join(', ')}` : ''}
+                            </div>
+                            {dailySync.liveSummaryText && (
+                              <div className="text-[11px] text-amber-100/85">{dailySync.liveSummaryText}</div>
+                            )}
+                          </div>
+                        )}
                         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                           <span className="font-semibold text-white tabular-nums">
-                            Catalog Global Modele Găsite Live pe Net ({dailySync.totalKnownModelsOnline} modele · {dailySync.familiesCount} organizații)
+                            {dailySync.partial
+                              ? `Catalog Global (Scanare parțială: ${dailySync.totalKnownModelsOnline} modele · ${dailySync.familiesCount} organizații)`
+                              : `Catalog Global Modele Găsite Live pe Net (${dailySync.totalKnownModelsOnline} modele · ${dailySync.familiesCount} organizații)`}
                           </span>
                           <span className="font-mono text-[11px] text-slate-400">
                             Motoare folosite: {dailySync.enginesUsed.join(' + ')}

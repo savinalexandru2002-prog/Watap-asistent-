@@ -355,7 +355,7 @@ export async function generateWhatsAppVideoClip(options: {
     for (const item of aiFrames) {
       if (framePaths.length >= 4) break;
       try {
-        const frameBuf = await sharp(item.buffer, { animated: false, limitInputPixels: false })
+        const frameBuf = await sharp(item.buffer, { animated: false, limitInputPixels: 25_000_000 })
           .rotate()
           .flatten({ background: { r: 15, g: 23, b: 42 } })
           .resize(720, 720, { fit: 'cover', position: 'centre' })
@@ -376,7 +376,7 @@ export async function generateWhatsAppVideoClip(options: {
       if (framePaths.length >= 4) break;
       try {
         const rawBuf = await fetchImageBuffer(url, false);
-        const frameBuf = await sharp(rawBuf, { animated: false, limitInputPixels: false })
+        const frameBuf = await sharp(rawBuf, { animated: false, limitInputPixels: 25_000_000 })
           .rotate()
           .flatten({ background: { r: 15, g: 23, b: 42 } })
           .resize(720, 720, { fit: 'cover', position: 'centre' })

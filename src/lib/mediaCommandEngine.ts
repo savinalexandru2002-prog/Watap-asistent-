@@ -348,11 +348,13 @@ export async function generateOwnerVideo(
   const framesCollected: Array<{ buffer: Buffer; engine: string }> = [];
   let frameError = '';
   let lastStatus = realVideoFailStatus ?? 503;
-  let lastProvider = realVideoFailProvider ?? 'poze';
+  let lastProvider = 'poze';
   let frameAlreadyAudited = false;
 
   if (sourcePhotoBuffer && sourcePhotoBuffer.length > 256) {
     framesCollected.push({ buffer: sourcePhotoBuffer, engine: 'Poză trimisă de proprietar' });
+    lastProvider = 'Poză proprietar';
+    lastStatus = 200;
   } else {
     const img1 = await genFn({ prompt: effectiveDesc, width: 1024, height: 1024, ai: deps.ai || null });
     frameAlreadyAudited = usedDefaultRouter && Boolean(img1.attemptsLog?.length || img1.ok);

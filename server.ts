@@ -64,6 +64,10 @@ import {
   autoStartZrokIfConfigured,
   sanitizeTunnelError,
   setZrokDeadTunnelAlertHandler,
+  flushPendingDeadTunnelAlert,
+  hasConfiguredZrokBasicAuth,
+  isTunnelProxiedRequest,
+  verifyZrokBasicAuthHeader,
 } from './src/lib/zrokManager.ts';
 import { generateWhatsAppVoiceNote, generateWhatsAppVideoClip } from './src/lib/mediaGenerator.ts';
 import {
@@ -161,6 +165,7 @@ import {
   stageProtectedZoneConfirmation,
   confirmStagedProtectedZoneAction,
   runBauCommitVerification,
+  createLinkedBauAbortController,
   BauCycleDeps,
 } from './src/lib/bauAutonomousEngine.ts';
 import {
@@ -599,6 +604,150 @@ export interface PendingWaReply {
 }
 
 const pendingWaReplies: PendingWaReply[] = [];
+const pendingWaDeliveryTargets = new Map<string, { remoteJid: string; senderPhone: string; rawReply: string }>();
+
+export function maskPendingWaReply(item: PendingWaReply): PendingWaReply {
+  return {
+    ...item,
+    remoteJid: redactBackupPii(item.remoteJid || ''),
+    senderPhone: redactBackupPii(item.senderPhone || ''),
+    incomingText: redactBackupPii(redactSecretsBeforeAi(item.incomingText || '')),
+    proposedReply: redactBackupPii(redactSecretsBeforeAi(item.proposedReply || '')),
+  };
+}
+
+function enqueuePendingWaReply(raw: PendingWaReply): PendingWaReply {
+  const maskedItem = maskPendingWaReply(raw);
+  pendingWaDeliveryTargets.set(maskedItem.id, {
+    remoteJid: raw.remoteJid,
+    senderPhone: raw.senderPhone,
+    rawReply: raw.proposedReply,
+  });
+  pendingWaReplies.unshift(maskedItem);
+  while (pendingWaReplies.length > 50) {
+    const evicted = pendingWaReplies.pop();
+    if (evicted) pendingWaDeliveryTargets.delete(evicted.id);
+  }
+  while (pendingWaDeliveryTargets.size > 100) {
+    const oldest = pendingWaDeliveryTargets.keys().next().value;
+    if (oldest) pendingWaDeliveryTargets.delete(oldest);
+  }
+  return maskedItem;
+}
+
+export function zrokBasicAuthMiddleware(req: Request, res: Response, next: () => void): void {
+  if (req.path === '/api/health') {
+    next();
+    return;
+  }
+  if (!hasConfiguredZrokBasicAuth() || !isTunnelProxiedRequest(req.headers as Record<string, string | string[] | undefined>)) {
+    next();
+    return;
+  }
+  if (verifyZrokBasicAuthHeader(req.headers.authorization).authorized) {
+    next();
+    return;
+  }
+  res.setHeader('WWW-Authenticate', 'Basic realm="Alexia"');
+  res.status(401).send('Autentificare Zrok Basic Auth necesară.');
+}
+
+const userImageQuotaLocks = new Map<string, Promise<void>>();
+
+export async function consumeUserImageQuotaAtomic(
+  uid: string,
+  dateKey: string = getBucharestDateKey()
+): Promise<{ allowed: boolean; usedToday: number; limitPerDay: number }> {
+  const prevLock = userImageQuotaLocks.get(uid) || Promise.resolve();
+  let releaseLock!: () => void;
+  const nextLock = new Promise<void>((resolve) => {
+    releaseLock = resolve;
+  });
+  const queued = prevLock.then(() => nextLock);
+  userImageQuotaLocks.set(uid, queued);
+
+  await prevLock;
+  try {
+    const current = await getUserSpaceData<{ usedToday?: number; limitPerDay?: number; dateKey?: string }>(
+      uid,
+      'quota',
+      { usedToday: 0, limitPerDay: 20, dateKey }
+    );
+    const limitPerDay = Math.max(0, Number(current.limitPerDay ?? 20));
+    const usedToday = current.dateKey === dateKey ? Math.max(0, Number(current.usedToday || 0)) : 0;
+    if (usedToday >= limitPerDay) {
+      return { allowed: false, usedToday, limitPerDay };
+    }
+    const nextUsed = usedToday + 1;
+    await setUserSpaceData(
+      uid,
+      'quota',
+      { usedToday: nextUsed, limitPerDay, dateKey },
+      { allowQuotaWrite: true }
+    );
+    return { allowed: true, usedToday: nextUsed, limitPerDay };
+  } finally {
+    releaseLock();
+    if (userImageQuotaLocks.get(uid) === queued) {
+      userImageQuotaLocks.delete(uid);
+    }
+  }
+}
+
+export async function evaluateWaErrorSendGate(params: {
+  getSettings: () => Promise<AiSettings>;
+  getVips: () => Promise<StoredVipContact[]>;
+  isFromMe: boolean;
+  isGroup: boolean;
+  body: string;
+  hasAudio: boolean;
+  hasImage: boolean;
+  hasVideo: boolean;
+  mentionedJids: string[];
+  ownPhoneDigits: string;
+  ownLidDigits?: string;
+  senderPhone: string;
+  ownerPhone?: string;
+  currentHour?: number;
+}) {
+  const liveSettingsCatch = await params.getSettings();
+  const liveVipsCatch = await params.getVips();
+  const liveMatchedVipCatch =
+    matchVipContact(params.senderPhone, liveVipsCatch) ||
+    (params.ownerPhone &&
+    matchVipContact(params.senderPhone, [{ phone: params.ownerPhone, name: 'Alexandru', active: true }])
+      ? { phone: params.ownerPhone, name: 'Alexandru', active: true }
+      : undefined);
+  const gate = evaluatePreAiMessageFilter({
+    isFromMe: params.isFromMe,
+    isBotSentMessage: false,
+    isGroup: params.isGroup,
+    body: params.body,
+    hasAudio: params.hasAudio,
+    hasImage: params.hasImage,
+    hasVideo: params.hasVideo,
+    mentionedJids: params.mentionedJids,
+    ownPhoneDigits: params.ownPhoneDigits,
+    ownLidDigits: params.ownLidDigits,
+    matchedVip: liveMatchedVipCatch,
+    autoUpdateEnabled: liveSettingsCatch.autoUpdateEnabled !== false,
+    quietFromHour: params.isGroup
+      ? Number(liveSettingsCatch.quietFromHour ?? 22)
+      : Number(liveMatchedVipCatch?.quietFromHour ?? liveSettingsCatch.quietFromHour ?? 22),
+    quietUntilHour: params.isGroup
+      ? Number(liveSettingsCatch.quietUntilHour ?? 7)
+      : Number(liveMatchedVipCatch?.quietUntilHour ?? liveSettingsCatch.quietUntilHour ?? 7),
+    currentHour: params.currentHour ?? getBucharestHour(),
+  });
+  return {
+    allow: gate.allow,
+    action: gate.allow ? undefined : gate.action,
+    reason: gate.reason,
+    liveSettings: liveSettingsCatch,
+    liveMatchedVip: liveMatchedVipCatch,
+    isVip: Boolean(liveMatchedVipCatch),
+  };
+}
 
 // Scheduled messages
 export interface ScheduledMessage {
@@ -1904,7 +2053,7 @@ async function initWhatsAppSocket() {
 
             // Aprobare cu un tap pentru non-VIP (dacă e activată în setări)
             if (!isVip && aiSettings.requireNonVipApproval) {
-              const pendingItem: PendingWaReply = {
+              enqueuePendingWaReply({
                 id: `pending-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
                 remoteJid,
                 senderPhone,
@@ -1914,9 +2063,7 @@ async function initWhatsAppSocket() {
                 modelUsed: aiResponse.modelUsed,
                 createdAt: new Date().toISOString(),
                 status: 'pending',
-              };
-              pendingWaReplies.unshift(pendingItem);
-              if (pendingWaReplies.length > 50) pendingWaReplies.pop();
+              });
               addWaLog(`⏳ Răspuns către non-VIP (${senderName}) salvat pentru aprobare manuală în dashboard.`);
               addDetailedWaLog({
                 timestamp: new Date().toISOString(),
@@ -2121,8 +2268,50 @@ async function initWhatsAppSocket() {
           const resetLabel = getEarliestAiResetLabel();
           let unavailableText = `Motorul AI este indisponibil momentan (${aiErrCode})${resetLabel ? ` · reset estimat: ${resetLabel}` : ''}.`;
           try {
-            if (!isVip && aiSettings.requireNonVipApproval) {
-              const pendingItem: PendingWaReply = {
+            const catchEval = await evaluateWaErrorSendGate({
+              getSettings: () => getAiSettings().catch(() => aiSettings),
+              getVips: () => getVipContacts().catch(() => vipList),
+              isFromMe: Boolean(m.key.fromMe),
+              isGroup,
+              body,
+              hasAudio,
+              hasImage,
+              hasVideo,
+              mentionedJids,
+              ownPhoneDigits,
+              ownLidDigits,
+              senderPhone,
+              ownerPhone: OWNER_PHONE,
+            });
+            if (!catchEval.allow) {
+              addWaLog(`⏹️ Mesajul de eroare AI anulat către ${senderName}: ${catchEval.reason}`);
+              continue;
+            }
+            const catchGateCheck = () =>
+              evaluatePreAiMessageFilter({
+                isFromMe: Boolean(m.key.fromMe),
+                isBotSentMessage: false,
+                isGroup,
+                body,
+                hasAudio,
+                hasImage,
+                hasVideo,
+                mentionedJids,
+                ownPhoneDigits,
+                ownLidDigits,
+                matchedVip: catchEval.liveMatchedVip,
+                autoUpdateEnabled: catchEval.liveSettings.autoUpdateEnabled !== false,
+                quietFromHour: isGroup
+                  ? Number(catchEval.liveSettings.quietFromHour ?? 22)
+                  : Number(catchEval.liveMatchedVip?.quietFromHour ?? catchEval.liveSettings.quietFromHour ?? 22),
+                quietUntilHour: isGroup
+                  ? Number(catchEval.liveSettings.quietUntilHour ?? 7)
+                  : Number(catchEval.liveMatchedVip?.quietUntilHour ?? catchEval.liveSettings.quietUntilHour ?? 7),
+                currentHour: getBucharestHour(),
+              });
+
+            if (!catchEval.isVip && catchEval.liveSettings.requireNonVipApproval) {
+              enqueuePendingWaReply({
                 id: `pending-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
                 remoteJid,
                 senderPhone,
@@ -2132,44 +2321,8 @@ async function initWhatsAppSocket() {
                 modelUsed: 'Eroare AI (Toate motoarele indisponibile)',
                 createdAt: new Date().toISOString(),
                 status: 'pending',
-              };
-              pendingWaReplies.unshift(pendingItem);
-              if (pendingWaReplies.length > 50) pendingWaReplies.pop();
+              });
             } else {
-              const liveSettingsCatch = await getAiSettings().catch(() => aiSettings);
-              const liveVipsCatch = await getVipContacts().catch(() => vipList);
-              const liveMatchedVipCatch =
-                matchVipContact(senderPhone, liveVipsCatch) ||
-                (OWNER_PHONE && matchVipContact(senderPhone, [{ phone: OWNER_PHONE, name: 'Alexandru', active: true }])
-                  ? { phone: OWNER_PHONE, name: 'Alexandru', active: true }
-                  : undefined);
-              const catchGateCheck = () =>
-                evaluatePreAiMessageFilter({
-                  isFromMe: Boolean(m.key.fromMe),
-                  isBotSentMessage: false,
-                  isGroup,
-                  body,
-                  hasAudio,
-                  hasImage,
-                  hasVideo,
-                  mentionedJids,
-                  ownPhoneDigits,
-                  ownLidDigits,
-                  matchedVip: liveMatchedVipCatch,
-                  autoUpdateEnabled: liveSettingsCatch.autoUpdateEnabled !== false,
-                  quietFromHour: isGroup
-                    ? Number(liveSettingsCatch.quietFromHour ?? 22)
-                    : Number(liveMatchedVipCatch?.quietFromHour ?? liveSettingsCatch.quietFromHour ?? 22),
-                  quietUntilHour: isGroup
-                    ? Number(liveSettingsCatch.quietUntilHour ?? 7)
-                    : Number(liveMatchedVipCatch?.quietUntilHour ?? liveSettingsCatch.quietUntilHour ?? 7),
-                  currentHour: getBucharestHour(),
-                });
-              const initialCatchGate = catchGateCheck();
-              if (!initialCatchGate.allow) {
-                addWaLog(`⏹️ Mesajul de eroare AI nu a fost trimis către ${senderName}: ${initialCatchGate.reason}`);
-                continue;
-              }
               const catchWantsAudio = detectVoiceReplyIntent(body);
               const catchWantsImage = !catchWantsAudio && !hasImage && !hasVideo && detectImageRequestIntent(body);
               const catchWantsVideo = !catchWantsAudio && /\b(video|videoclip|clip\s+video|filmule[țt])\b/i.test(lowerBody);
@@ -2392,7 +2545,7 @@ async function runAutonomousWatchdog() {
           trigger: 'watchdog',
           participatingAis: [],
           diagnosis: okAfter
-            ? `Tunelul public a fost repornit automat (${afterZrok?.publicUrl}, încercarea ${attempt}/3).`
+            ? `Tunelul public (${afterZrok?.tunnelProvider || 'tunel'}) a fost repornit automat (încercarea ${attempt}/3).`
             : `Tunelul public nu a pornit la încercarea ${attempt}/3.`,
           actions: ['Repornire tunel configurat autoStart', 'Verificare stare tunel post-reparare'],
           attempts: attempt,
@@ -3538,22 +3691,25 @@ export async function runRealCodeVerificationChecks(
 }
 
 export async function runAutonomousDailyCycle(isManual: boolean = false): Promise<AutonomousDailyCycle> {
-  if (!isManual && !getBauStatusSnapshot().enabled) {
+  if (!getBauStatusSnapshot().enabled) {
     throw new Error('Bau este pe Pauză — ciclul zilnic autonom nu pornește până nu apeși Start Bau.');
   }
   const maxForCycle = 4;
   const reservation = reserveBauBudgetAtomic(maxForCycle);
   const bauBudgetCap = reservation.cap;
   const reservedForCycle = reservation.reserved;
-  lastAutonomousRunDate = reservation.todayKey;
   if (reservedForCycle < 1) {
     throw new Error(
       `Bugetul zilnic Bau a fost atins (${autonomousBudgetUsedToday}/${bauBudgetCap} din ${autonomousDailyBudgetLimit} apeluri AI azi; restul rămâne pentru răspunsurile către oameni).`
     );
   }
+  const prevRunDate = lastAutonomousRunDate;
+  lastAutonomousRunDate = reservation.todayKey;
 
+  const pauseAbort = createLinkedBauAbortController();
   const runAtIso = new Date().toISOString();
 
+  try {
   // 1. Honest Health Verification
   let health = await getHonestSystemHealth();
 
@@ -3649,6 +3805,7 @@ export async function runAutonomousDailyCycle(isManual: boolean = false): Promis
     ai,
     unavailableIds: unavailableModelIds,
     maxBudgetCalls: reservedForCycle,
+    signal: pauseAbort.signal,
   });
 
   const proposerDuration = Date.now() - tPropose0;
@@ -3658,6 +3815,16 @@ export async function runAutonomousDailyCycle(isManual: boolean = false): Promis
   // Restituim apelurile nefolosite din rezervarea atomică (fără a suprascrie rezervări concurente)
   const aiCallsThisCycle = Math.min(reservedForCycle, Math.max(0, Number(council.totalAiCallsAttempted || 0)));
   refundBauBudgetAtomic(reservedForCycle - aiCallsThisCycle, reservation.todayKey);
+  if (council.aborted || pauseAbort.signal.aborted || !getBauStatusSnapshot().enabled) {
+    lastAutonomousRunDate = prevRunDate;
+    await persistSettingWithLocalFallback(
+      'autonomous_daily_budget',
+      JSON.stringify({ dateKey: reservation.todayKey, used: autonomousBudgetUsedToday }),
+      { dateKey: reservation.todayKey, used: autonomousBudgetUsedToday },
+      'autonomous_daily_budget'
+    );
+    throw new Error('Bau a fost pus pe Pauză în timpul rulării — ciclul a fost oprit și propunerea nu a fost salvată.');
+  }
   const budgetOk = autonomousBudgetUsedToday <= bauBudgetCap;
 
   // Real Pre-Approval Automated Checks (npm test, tsc, vite build, bun install --frozen-lockfile — fără valori inventate!)
@@ -3809,9 +3976,14 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
             unavailableIds: unavailableModelIds,
             profile: 'destept',
             maxBudgetCalls: remyResv.reserved,
+            signal: pauseAbort.signal,
           });
           const actualRemy = Math.min(remyResv.reserved, Math.max(0, Number(remyRes.attemptedCalls ?? 1)));
           refundBauBudgetAtomic(remyResv.reserved - actualRemy, remyResv.todayKey);
+          if (pauseAbort.signal.aborted || !getBauStatusSnapshot().enabled) {
+            lastAutonomousRunDate = prevRunDate;
+            throw new Error('Bau a fost pus pe Pauză în timpul evaluării Remy — propunerea nu a fost salvată.');
+          }
           remyEngineUsed = `${remyRes.modelUsed} (Remy intern Alexia)`;
           remyExplanation = remyRes.text;
           const upper = remyRes.text.toUpperCase();
@@ -3833,6 +4005,10 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
         } catch (remyErr: any) {
           const actualErr = Math.min(remyResv.reserved, Math.max(0, Number(remyErr?.attemptedCalls ?? 1)));
           refundBauBudgetAtomic(remyResv.reserved - actualErr, remyResv.todayKey);
+          if (remyErr?.aborted || pauseAbort.signal.aborted || !getBauStatusSnapshot().enabled) {
+            lastAutonomousRunDate = prevRunDate;
+            throw new Error('Bau a fost pus pe Pauză în timpul evaluării Remy — propunerea nu a fost salvată.');
+          }
           remyVerdictType = 'NEVERIFICAT';
           remyStatus = 'NEVERIFICAT';
           remyErrorCode = 'REMY_AI_EȘUAT';
@@ -4061,6 +4237,9 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
     .catch(() => {});
 
   return cycle;
+  } finally {
+    pauseAbort.cleanup();
+  }
 }
 
 async function approveAutonomousProposalShared(
@@ -4143,13 +4322,20 @@ async function approveAutonomousProposalShared(
       error: safetyCheck.reason || 'Acțiunea atinge o zonă protejată fără aprobare separată.',
     };
   }
-  const backupRes = createConfinedFileBackup(__dirname, filesToBackup);
+  const allowConfirmedProtected = Boolean(stagedConfirmationId);
+  const backupRes = createConfinedFileBackup(__dirname, filesToBackup, { allowConfirmedProtected });
   if (!backupRes.ok) {
     return { ok: false, error: backupRes.error || 'Backup-ul fișierelor propuse a fost respins de regula de siguranță.' };
   }
   const fileBackups = backupRes.backups;
   if (fileBackups.length > 0) {
     autonomousCycleFileBackups[targetCycle.id] = fileBackups;
+    const bakKeys = Object.keys(autonomousCycleFileBackups);
+    if (bakKeys.length > 25) {
+      for (const oldKey of bakKeys.slice(0, bakKeys.length - 25)) {
+        delete autonomousCycleFileBackups[oldKey];
+      }
+    }
     await persistSettingWithLocalFallback(
       'autonomous_cycle_backups_map',
       JSON.stringify(autonomousCycleFileBackups),
@@ -4162,7 +4348,7 @@ async function approveAutonomousProposalShared(
   let patchActuallyApplied = false;
   if (patch && patch.file && patch.find !== undefined) {
     try {
-      const pathCheck = isConfinedSafeWorkspaceFile(__dirname, patch.file);
+      const pathCheck = isConfinedSafeWorkspaceFile(__dirname, patch.file, { allowConfirmedProtected });
       if (!pathCheck.ok || !pathCheck.absPath) {
         throw new Error(pathCheck.reason || 'Cale nesigură.');
       }
@@ -4173,7 +4359,7 @@ async function approveAutonomousProposalShared(
       await fs.promises.writeFile(pathCheck.absPath, currentContent.replace(patch.find, patch.replace), 'utf8');
       patchActuallyApplied = true;
     } catch (patchErr: any) {
-      restoreConfinedFileBackup(__dirname, fileBackups);
+      restoreConfinedFileBackup(__dirname, fileBackups, { allowConfirmedProtected });
       const rb = await rollbackAutonomousProposalShared(
         `Aplicarea modificării a eșuat: ${patchErr?.message || patchErr}. Backup restaurat.`,
         targetCycle.id
@@ -4192,7 +4378,7 @@ async function approveAutonomousProposalShared(
 
   if (!verification.allPassed) {
     if (patchActuallyApplied) {
-      restoreConfinedFileBackup(__dirname, fileBackups);
+      restoreConfinedFileBackup(__dirname, fileBackups, { allowConfirmedProtected });
     }
     const failedNames = verification.results.filter((r) => r.passed !== true).map((r) => `${r.check}(${r.status})`).join(', ');
     const rb = await rollbackAutonomousProposalShared(
@@ -4841,6 +5027,7 @@ async function runMorningBriefingIfDue() {
 }
 
 // Scheduled daily runs: 07:00 briefing & 08:00 backup + daily proposal (Europe/Bucharest)
+if (process.env.ALEXIA_NO_AUTO_START !== '1') {
 backgroundTimers.push(setInterval(async () => {
   if (isShuttingDownServer) return;
   try {
@@ -4983,6 +5170,7 @@ backgroundTimers.push(setInterval(async () => {
     isScheduledMsgTickInFlight = false;
   }
 }, 10_000));
+}
 
 // Persisted autonomous state loads once DB pool is warmed inside startServer()
 async function startServer() {
@@ -4997,6 +5185,8 @@ async function startServer() {
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
   });
+
+  app.use(zrokBasicAuthMiddleware);
 
   // Full system health snapshot: owner-only
   app.get('/api/system/health', requireAdmin, async (_req, res) => {
@@ -5055,7 +5245,7 @@ async function startServer() {
           },
           tunnel: {
             ok: Boolean(zrokSnap?.isRunning),
-            status: zrokSnap?.isRunning ? `Pornit (${zrokSnap.publicUrl || zrokSnap.tunnelProvider || 'tunel'})` : (zrokSnap?.error ? sanitizeTunnelError(zrokSnap.error) : 'Oprit'),
+            status: zrokSnap?.isRunning ? `Pornit (${zrokSnap.tunnelProvider || 'tunel'})` : (zrokSnap?.error ? sanitizeTunnelError(zrokSnap.error) : 'Oprit'),
             autoStart: Boolean(zrokSnap?.autoStart),
             error: zrokSnap?.error ? sanitizeTunnelError(zrokSnap.error) : null,
           },
@@ -5087,7 +5277,7 @@ async function startServer() {
         return { ok: Boolean(snap?.isRunning), detail: snap?.isRunning ? 'Tunel repornit.' : 'Tunelul nu a pornit.' };
       },
       clearExpiredAiCooldowns: () => clearExpiredProviderCooldowns(),
-      probeAiWithFailover: async (maxBudgetCalls?: number) => {
+      probeAiWithFailover: async (maxBudgetCalls?: number, signal?: AbortSignal) => {
         try {
           const res = await runSingleAiReply({
             prompt: 'Verificare sănătate router AI: răspunde scurt cu OK.',
@@ -5096,6 +5286,7 @@ async function startServer() {
             unavailableIds: unavailableModelIds,
             maxBudgetCalls,
             profile: 'destept',
+            signal,
           });
           return {
             ok: Boolean(res.text),
@@ -5107,9 +5298,10 @@ async function startServer() {
           const msg = sanitizeProviderError(err?.message || 'Niciun AI configurat nu a răspuns.');
           return {
             ok: false,
+            aborted: Boolean(err?.aborted || signal?.aborted),
             errorCode: extractErrorCodeFromMessage(msg) || 'TOȚI_AI_EȘUAT',
             error: msg,
-            attemptedCalls: Math.max(0, Number(err?.attemptedCalls ?? 1)),
+            attemptedCalls: Math.max(0, Number(err?.attemptedCalls ?? (signal?.aborted ? 0 : 1))),
           };
         }
       },
@@ -5126,13 +5318,14 @@ async function startServer() {
           ? { modelUsed: fresh.model || fresh.name, testedAt: fresh.lastVerifiedAt }
           : null;
       },
-      gatherAiOpinions: async (problemContext: string, maxBudgetCalls?: number) => {
+      gatherAiOpinions: async (problemContext: string, maxBudgetCalls?: number, signal?: AbortSignal) => {
         const swarm = await runWorldAiSwarm({
           prompt: `Bau a detectat următoarea problemă reală:\n${problemContext}\nScrie cauza și soluția propusă (fără secrete).`,
           systemInstruction: 'Ești membru în Clasa AI a Alexiei. Analizează strict problema reală.',
           ai,
           unavailableIds: unavailableModelIds,
           maxBudgetCalls,
+          signal,
         });
         return {
           opinions: (swarm.opinions || [])
@@ -5143,9 +5336,10 @@ async function startServer() {
               text: o.text,
             })),
           attemptedCalls: Math.max(0, Number(swarm.attemptedCalls || 0)),
+          aborted: Boolean(swarm.aborted || signal?.aborted),
         };
       },
-      proposeCodeOrDiagnostic: async ({ problemsFound, diagnosisSummary, maxBudgetCalls }) => {
+      proposeCodeOrDiagnostic: async ({ problemsFound, diagnosisSummary, maxBudgetCalls, signal }) => {
         if ((typeof maxBudgetCalls === 'number' && maxBudgetCalls <= 0) || autonomousBudgetUsedToday > autonomousDailyBudgetLimit) {
           return {
             summary: `Propunere fără modificare aplicată (buget AI epuizat): ${problemsFound.join('; ')}`,
@@ -5166,6 +5360,7 @@ async function startServer() {
             unavailableIds: unavailableModelIds,
             maxBudgetCalls,
             profile: 'destept',
+            signal,
           });
           const usedCalls = Math.max(0, Number(res.attemptedCalls ?? 1));
 
@@ -5543,13 +5738,15 @@ async function startServer() {
   app.post('/api/autonomous/inject-instruction', requireAdmin, async (req, res) => {
     const providers = getWorldAiProvidersStatus();
     await handleInjectInstructionEndpoint(req, res, {
-      runSwarm: async ({ prompt, systemInstruction, maxBudgetCalls }) => {
+      runSwarm: async ({ prompt, systemInstruction, maxBudgetCalls, signal, attemptTracker }) => {
         return await runWorldAiSwarm({
           prompt,
           systemInstruction,
           ai,
           unavailableIds: unavailableModelIds,
           maxBudgetCalls,
+          signal,
+          attemptTracker,
         });
       },
       runCodeChecks: async () => {
@@ -5582,6 +5779,7 @@ async function startServer() {
       },
       getBudgetLimit: () => getBauDailyBudgetCap(autonomousDailyBudgetLimit),
       isBauEnabled: () => getBauStatusSnapshot().enabled,
+      registerPauseAbort: createLinkedBauAbortController,
       getLevel: () => autonomousCurrentLevel,
       getTodayKey: () => getBucharestDateKey(),
       getActiveEnginesCount: () => providers.filter((p) => p.trafficState === 'green').length,
@@ -6161,11 +6359,7 @@ async function startServer() {
     try {
       const pending = pendingWaReplies
         .filter((p) => p.status === 'pending')
-        .map((p) => ({
-          ...p,
-          incomingText: redactSecretsBeforeAi(p.incomingText || ''),
-          proposedReply: redactSecretsBeforeAi(p.proposedReply || ''),
-        }));
+        .map((p) => maskPendingWaReply(p));
       res.json({ success: true, pending });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message });
@@ -6189,10 +6383,19 @@ async function startServer() {
         });
       }
 
+      const target = pendingWaDeliveryTargets.get(id);
+      const sendJid = target?.remoteJid || item.remoteJid;
+      const sendPhone = target?.senderPhone || item.senderPhone;
+      const sendReply = target?.rawReply || item.proposedReply;
+
       const liveS = await getAiSettings().catch(() => DEFAULT_AI_SETTINGS);
       const liveV = await getVipContacts().catch(() => []);
-      const isGrp = item.remoteJid.endsWith('@g.us');
-      const liveMV = matchVipContact(item.senderPhone, liveV) || (OWNER_PHONE && matchVipContact(item.senderPhone, [{ phone: OWNER_PHONE, name: 'Alexandru', active: true }]) ? { phone: OWNER_PHONE, name: 'Alexandru', active: true } : undefined);
+      const isGrp = sendJid.endsWith('@g.us');
+      const liveMV =
+        matchVipContact(sendPhone, liveV) ||
+        (OWNER_PHONE && matchVipContact(sendPhone, [{ phone: OWNER_PHONE, name: 'Alexandru', active: true }])
+          ? { phone: OWNER_PHONE, name: 'Alexandru', active: true }
+          : undefined);
       const approveGate = evaluatePreAiMessageFilter({
         isFromMe: false,
         isBotSentMessage: false,
@@ -6217,25 +6420,26 @@ async function startServer() {
         });
       }
 
-      await waState.sock.sendMessage(item.remoteJid, { text: item.proposedReply });
+      await waState.sock.sendMessage(sendJid, { text: sendReply });
       item.status = 'approved';
-      addWaLog(`👍 Răspuns aprobat de Alexandru și expediat către ${item.senderName}: "${redactSecretsBeforeAi(item.proposedReply).slice(0, 30)}..."`);
+      pendingWaDeliveryTargets.delete(id);
+      addWaLog(`👍 Răspuns aprobat de Alexandru și expediat către ${item.senderName}: "${redactSecretsBeforeAi(sendReply).slice(0, 30)}..."`);
       addDetailedWaLog({
         timestamp: new Date().toISOString(),
-        senderPhone: item.senderPhone,
+        senderPhone: redactBackupPii(sendPhone),
         senderName: item.senderName,
-        isGroup: item.remoteJid.endsWith('@g.us'),
+        isGroup: isGrp,
         incomingText: redactSecretsBeforeAi(item.incomingText),
         action: 'replied',
-        replyText: redactSecretsBeforeAi(item.proposedReply),
+        replyText: redactSecretsBeforeAi(sendReply),
         modelUsed: `${item.modelUsed} (Aprobat Alexandru)`,
         durationMs: 0,
         reason: 'Aprobat manual cu un tap.',
         mediaType: 'text',
       });
-      res.json({ success: true, approved: true, item: { ...item, proposedReply: redactSecretsBeforeAi(item.proposedReply) } });
+      res.json({ success: true, approved: true, item: maskPendingWaReply(item) });
     } catch (e: any) {
-      res.status(500).json({ success: false, error: e?.message });
+      res.status(500).json({ success: false, error: sanitizeProviderError(e?.message || 'Eroare aprobare') });
     }
   });
 
@@ -6247,17 +6451,12 @@ async function startServer() {
         return res.status(404).json({ success: false, error: 'Mesajul nu a fost găsit.' });
       }
       item.status = 'rejected';
+      pendingWaDeliveryTargets.delete(id);
       addWaLog(`❌ Răspuns propus pentru ${item.senderName} a fost respins de Alexandru.`);
       res.json({
         success: true,
         rejected: true,
-        item: {
-          ...item,
-          senderPhone: redactBackupPii(item.senderPhone || ''),
-          remoteJid: redactBackupPii(item.remoteJid || ''),
-          incomingText: redactSecretsBeforeAi(item.incomingText || ''),
-          proposedReply: redactSecretsBeforeAi(item.proposedReply || ''),
-        },
+        item: maskPendingWaReply(item),
       });
     } catch (e: any) {
       res.status(500).json({ success: false, error: sanitizeProviderError(e?.message || 'Eroare respingere') });
@@ -6631,12 +6830,12 @@ Text de tradus:
         if (!zrokSnap?.isRunning) {
           const started = await startZrokTunnel(Number(port), {}).catch(() => null);
           actionsExecuted.push(
-            started?.publicUrl
-              ? `🌐 TEST & REPARAȚIE TUNEL: Tunel public pornit și verificat pe ${started.publicUrl} (${started.tunnelProvider || 'auto'}).`
+            started?.isRunning
+              ? `🌐 TEST & REPARAȚIE TUNEL: Tunel public pornit și verificat (${started.tunnelProvider || 'auto'}).`
               : '🌐 TEST & REPARAȚIE TUNEL: Verificat Zrok / Cloudflare fallback și pregătit pentru pornire.'
           );
         } else {
-          actionsExecuted.push(`🌐 TEST LIVE TUNEL: Activ la ${zrokSnap.publicUrl}.`);
+          actionsExecuted.push(`🌐 TEST LIVE TUNEL: Activ (${zrokSnap.tunnelProvider || 'tunel'}).`);
         }
       }
 
@@ -8323,28 +8522,14 @@ Text de tradus:
   // ==================== 8. IMAGE CONVERSION, PROXY & LOCAL CREATOR FALLBACK ====================
   const consumeUserImageQuota = async (req: AuthRequest, res: Response): Promise<boolean> => {
     if (req.authRole === 'owner' || !req.authUid) return true;
-    const uid = req.authUid;
-    const todayKey = getBucharestDateKey();
-    const current = await getUserSpaceData<{ usedToday?: number; limitPerDay?: number; dateKey?: string }>(
-      uid,
-      'quota',
-      { usedToday: 0, limitPerDay: 20, dateKey: todayKey }
-    );
-    const limitPerDay = Math.max(0, Number(current.limitPerDay ?? 20));
-    const usedToday = current.dateKey === todayKey ? Math.max(0, Number(current.usedToday || 0)) : 0;
-    if (usedToday >= limitPerDay) {
+    const out = await consumeUserImageQuotaAtomic(req.authUid);
+    if (!out.allowed) {
       res.status(429).json({
         success: false,
-        error: `Cota zilnică de imagini a fost atinsă (${usedToday}/${limitPerDay}).`,
+        error: `Cota zilnică de imagini a fost atinsă (${out.usedToday}/${out.limitPerDay}).`,
       });
       return false;
     }
-    await setUserSpaceData(
-      uid,
-      'quota',
-      { usedToday: usedToday + 1, limitPerDay, dateKey: todayKey },
-      { allowQuotaWrite: true }
-    );
     return true;
   };
 
@@ -8404,8 +8589,8 @@ Text de tradus:
       res.send(verified.buffer);
     } catch (e: any) {
       const msg = String(e?.message || '');
-      if (/prea mare|10MB/i.test(msg)) {
-        return res.status(413).send('Imagine prea mare (limită 10MB).');
+      if (/prea mare|10MB|pixel limit|exceeds pixel limit/i.test(msg)) {
+        return res.status(413).send('Imagine prea mare sau rezoluție peste limita de siguranță (25 MP / 10 MB).');
       }
       if (/respins|private\/interne|adresă nepermisă/i.test(msg)) {
         return res.status(400).send('URL imagine respins: sunt permise doar adrese publice.');
@@ -8949,6 +9134,32 @@ Text de tradus:
     res.json({ success: true, users });
   });
 
+  app.get('/api/owner/users/:uid/space', requireAdmin, async (req, res) => {
+    try {
+      const targetUid = String(req.params.uid || '').trim();
+      const [quota, settings, reports, memory, backgroundTheme] = await Promise.all([
+        getUserSpaceData<{ usedToday?: number; limitPerDay?: number; dateKey?: string }>(targetUid, 'quota', { usedToday: 0, limitPerDay: 20 }),
+        getUserSpaceData<Record<string, any>>(targetUid, 'settings', {}),
+        getUserSpaceData<any[]>(targetUid, 'reports', []),
+        getUserSpaceData<any[]>(targetUid, 'memory', []),
+        getUserSpaceData<{ theme?: string }>(targetUid, 'background_theme', { theme: 'default' }),
+      ]);
+      res.json({
+        success: true,
+        uid: targetUid,
+        space: {
+          quota,
+          settings,
+          reportsCount: Array.isArray(reports) ? reports.length : 0,
+          memoryCount: Array.isArray(memory) ? memory.length : 0,
+          backgroundTheme,
+        },
+      });
+    } catch (e: any) {
+      res.status(400).json({ success: false, error: e?.message || 'Eroare la citirea spațiului utilizatorului.' });
+    }
+  });
+
   app.post('/api/owner/users/:uid/status', requireAdmin, async (req, res) => {
     const status = String(req.body?.status || '').trim() as 'pending' | 'approved' | 'blocked';
     const out = await setManagedUserStatus(req.params.uid, status);
@@ -9169,6 +9380,9 @@ Text de tradus:
 
     telegramManager
       .init({
+        onTelegramRecovery: async () => {
+          await flushPendingDeadTunnelAlert().catch(() => false);
+        },
         onChatReply: async ({ text, senderName, chatId }) => {
           const t0 = Date.now();
           const aiSettings = await getAiSettings().catch(() => DEFAULT_AI_SETTINGS);
@@ -9619,236 +9833,289 @@ Text de tradus:
           let swarmModelUsed = 'Roi AI';
           let swarmEnginesUsed: string[] = [];
           const opinionsLines: string[] = [];
+          const tgPauseAbort = createLinkedBauAbortController();
+          const tgAttemptTracker = { count: 0 };
           try {
-            const swarmRes = await runWorldAiSwarm({
-              prompt: `Instrucțiune primită de Bau pe Telegram de la proprietar:\n${cleanInstruction}\n\nScrie cauza/analiza și soluția propusă (scurt, concret, fără secrete).`,
-              systemInstruction: 'Ești membru în Clasa AI a Alexiei. Analizează cerința tehnic, fără secrete.',
-              ai,
-              unavailableIds: unavailableModelIds,
-              maxBudgetCalls: remainingBudget,
-            });
-            usedCalls += Math.min(remainingBudget, Math.max(0, Number(swarmRes.attemptedCalls || 0)));
-            swarmSummary = sanitizeTextForClassroom(swarmRes.text || '');
-            swarmModelUsed = swarmRes.modelUsed || 'Roi AI';
-            swarmEnginesUsed = Array.isArray(swarmRes.enginesUsed) ? swarmRes.enginesUsed : [];
-
-            if (swarmRes.opinions && swarmRes.opinions.length > 0) {
-              for (const op of swarmRes.opinions) {
-                const txt = sanitizeTextForClassroom(op.text || '');
-                if (!txt) continue;
-                const who = op.providerName || op.modelUsed || 'AI Clasa';
-                addClassroomDiscussion({
-                  sender: who,
-                  senderRole: op.role || 'Bancă AI · Opinie Bau Telegram',
-                  message: txt,
-                  verdict: 'NEVERIFICAT',
-                });
-                opinionsLines.push(`• ${who}: ${txt.slice(0, 180)}`);
-              }
-            } else if (swarmSummary) {
-              addClassroomDiscussion({
-                sender: swarmRes.enginesUsed?.[0] || swarmModelUsed,
-                senderRole: 'Bancă AI · Opinie Bau Telegram',
-                message: swarmSummary,
-                verdict: 'NEVERIFICAT',
-              });
-              opinionsLines.push(`• ${swarmRes.enginesUsed?.[0] || swarmModelUsed}: ${swarmSummary.slice(0, 180)}`);
-            }
-          } catch (err: any) {
-            const errCalls = Math.max(0, Number(err?.attemptedCalls ?? 1));
-            usedCalls += Math.min(remainingBudget, errCalls);
-            const cleanErr = sanitizeProviderError(err?.message || 'niciun motor AI nu a răspuns');
-            refundBauBudgetAtomic(remainingBudget - usedCalls, tgReservation.todayKey);
-            await persistSettingWithLocalFallback(
-              'autonomous_daily_budget',
-              JSON.stringify({ dateKey: tgReservation.todayKey, used: autonomousBudgetUsedToday }),
-              { dateKey: tgReservation.todayKey, used: autonomousBudgetUsedToday },
-              'autonomous_daily_budget'
-            );
-            await persistSettingWithLocalFallback(
-              'autonomous_classroom_discussions',
-              JSON.stringify(getClassroomDiscussions()),
-              getClassroomDiscussions(),
-              'autonomous_classroom_discussions'
-            );
-            return {
-              ok: false,
-              needsApproval: false,
-              message: `❌ Bau nu a putut obține opinii AI (${extractErrorCodeFromMessage(cleanErr) || 'TOȚI_AI_EȘUAT'}): ${cleanErr.slice(0, 240)}`,
-            };
-          }
-
-          let validPatch: { file: string; find: string; replace: string } | null = null;
-          let proposalSummary = cleanInstruction.slice(0, 160);
-          let proposalWhatChanges = swarmSummary.slice(0, 300) || 'Analiză finalizată fără modificare pe disc.';
-          let proposalWhy = 'Solicitare directă Bau prin Telegram.';
-
-          const remAfterSwarm = Math.max(0, remainingBudget - usedCalls);
-          if (remAfterSwarm > 0) {
             try {
-              const propRes = await runSingleAiReply({
-                prompt: `Instrucțiune proprietar:\n${cleanInstruction}\n\nOpiniile clasei AI:\n${opinionsLines.join('\n') || swarmSummary}\n\nReturnează JSON strict: {"summary":"...","whatChanges":"...","why":"...","safePatch":{"file":"src/...","find":"...","replace":"..."} sau null}. Fără .env, baileys_auth, chei sau ștergeri.`,
-                systemInstruction: 'Ești inginerul Bau. Propune modificare sigură doar în fișiere din proiect sau safePatch: null.',
+              const swarmRes = await runWorldAiSwarm({
+                prompt: `Instrucțiune primită de Bau pe Telegram de la proprietar:\n${cleanInstruction}\n\nScrie cauza/analiza și soluția propusă (scurt, concret, fără secrete).`,
+                systemInstruction: 'Ești membru în Clasa AI a Alexiei. Analizează cerința tehnic, fără secrete.',
                 ai,
                 unavailableIds: unavailableModelIds,
-                maxBudgetCalls: remAfterSwarm,
-                profile: 'destept',
+                maxBudgetCalls: remainingBudget,
+                signal: tgPauseAbort.signal,
+                attemptTracker: tgAttemptTracker,
               });
-              usedCalls += Math.min(remAfterSwarm, Math.max(0, Number(propRes.attemptedCalls ?? 1)));
-              const jsonMatch = propRes.text?.match(/\{[\s\S]*\}/);
-              if (jsonMatch) {
-                const parsed = JSON.parse(jsonMatch[0]);
-                if (parsed?.summary) proposalSummary = sanitizeTextForClassroom(String(parsed.summary)).slice(0, 180);
-                if (parsed?.whatChanges) proposalWhatChanges = sanitizeTextForClassroom(String(parsed.whatChanges)).slice(0, 300);
-                if (parsed?.why) proposalWhy = sanitizeTextForClassroom(String(parsed.why)).slice(0, 260);
-                if (
-                  parsed?.safePatch &&
-                  typeof parsed.safePatch.file === 'string' &&
-                  typeof parsed.safePatch.find === 'string' &&
-                  typeof parsed.safePatch.replace === 'string' &&
-                  parsed.safePatch.find.length > 0
-                ) {
-                  const pCheck = isConfinedSafeWorkspaceFile(__dirname, parsed.safePatch.file);
-                  const sCheck = validateBauActionSafety({
-                    actionType: 'apply_patch',
-                    targetPaths: [parsed.safePatch.file],
-                    codeContent: parsed.safePatch.replace,
-                    workspaceRoot: __dirname,
+              usedCalls += Math.min(remainingBudget, Math.max(tgAttemptTracker.count, Number(swarmRes.attemptedCalls || 0)));
+              if (swarmRes.aborted || tgPauseAbort.signal.aborted || !getBauStatusSnapshot().enabled) {
+                refundBauBudgetAtomic(remainingBudget - usedCalls, tgReservation.todayKey);
+                await persistSettingWithLocalFallback(
+                  'autonomous_daily_budget',
+                  JSON.stringify({ dateKey: tgReservation.todayKey, used: autonomousBudgetUsedToday }),
+                  { dateKey: tgReservation.todayKey, used: autonomousBudgetUsedToday },
+                  'autonomous_daily_budget'
+                );
+                return {
+                  ok: false,
+                  needsApproval: false,
+                  message: '⏸️ Bau a fost pus pe Pauză — comanda /bau a fost oprită imediat și propunerea nu a fost salvată.',
+                };
+              }
+              swarmSummary = sanitizeTextForClassroom(swarmRes.text || '');
+              swarmModelUsed = swarmRes.modelUsed || 'Roi AI';
+              swarmEnginesUsed = Array.isArray(swarmRes.enginesUsed) ? swarmRes.enginesUsed : [];
+
+              if (swarmRes.opinions && swarmRes.opinions.length > 0) {
+                for (const op of swarmRes.opinions) {
+                  const txt = sanitizeTextForClassroom(op.text || '');
+                  if (!txt) continue;
+                  const who = op.providerName || op.modelUsed || 'AI Clasa';
+                  addClassroomDiscussion({
+                    sender: who,
+                    senderRole: op.role || 'Bancă AI · Opinie Bau Telegram',
+                    message: txt,
+                    verdict: 'NEVERIFICAT',
                   });
-                  if (pCheck.ok && pCheck.absPath && sCheck.allowed && fs.existsSync(pCheck.absPath)) {
-                    const disk = fs.readFileSync(pCheck.absPath, 'utf8');
-                    if (disk.includes(parsed.safePatch.find)) {
-                      validPatch = {
-                        file: parsed.safePatch.file,
-                        find: parsed.safePatch.find,
-                        replace: parsed.safePatch.replace,
-                      };
+                  opinionsLines.push(`• ${who}: ${txt.slice(0, 180)}`);
+                }
+              } else if (swarmSummary) {
+                addClassroomDiscussion({
+                  sender: swarmRes.enginesUsed?.[0] || swarmModelUsed,
+                  senderRole: 'Bancă AI · Opinie Bau Telegram',
+                  message: swarmSummary,
+                  verdict: 'NEVERIFICAT',
+                });
+                opinionsLines.push(`• ${swarmRes.enginesUsed?.[0] || swarmModelUsed}: ${swarmSummary.slice(0, 180)}`);
+              }
+            } catch (err: any) {
+              const errCalls = Math.max(tgAttemptTracker.count, Number(err?.attemptedCalls ?? 0));
+              usedCalls += Math.min(remainingBudget, errCalls);
+              refundBauBudgetAtomic(remainingBudget - usedCalls, tgReservation.todayKey);
+              await persistSettingWithLocalFallback(
+                'autonomous_daily_budget',
+                JSON.stringify({ dateKey: tgReservation.todayKey, used: autonomousBudgetUsedToday }),
+                { dateKey: tgReservation.todayKey, used: autonomousBudgetUsedToday },
+                'autonomous_daily_budget'
+              );
+              if (err?.aborted || tgPauseAbort.signal.aborted || !getBauStatusSnapshot().enabled) {
+                return {
+                  ok: false,
+                  needsApproval: false,
+                  message: '⏸️ Bau a fost pus pe Pauză — comanda /bau a fost oprită imediat și propunerea nu a fost salvată.',
+                };
+              }
+              const cleanErr = sanitizeProviderError(err?.message || 'niciun motor AI nu a răspuns');
+              await persistSettingWithLocalFallback(
+                'autonomous_classroom_discussions',
+                JSON.stringify(getClassroomDiscussions()),
+                getClassroomDiscussions(),
+                'autonomous_classroom_discussions'
+              );
+              return {
+                ok: false,
+                needsApproval: false,
+                message: `❌ Bau nu a putut obține opinii AI (${extractErrorCodeFromMessage(cleanErr) || 'TOȚI_AI_EȘUAT'}): ${cleanErr.slice(0, 240)}`,
+              };
+            }
+
+            let validPatch: { file: string; find: string; replace: string } | null = null;
+            let proposalSummary = cleanInstruction.slice(0, 160);
+            let proposalWhatChanges = swarmSummary.slice(0, 300) || 'Analiză finalizată fără modificare pe disc.';
+            let proposalWhy = 'Solicitare directă Bau prin Telegram.';
+
+            const remAfterSwarm = Math.max(0, remainingBudget - usedCalls);
+            if (remAfterSwarm > 0 && !tgPauseAbort.signal.aborted && getBauStatusSnapshot().enabled) {
+              try {
+                const propRes = await runSingleAiReply({
+                  prompt: `Instrucțiune proprietar:\n${cleanInstruction}\n\nOpiniile clasei AI:\n${opinionsLines.join('\n') || swarmSummary}\n\nReturnează JSON strict: {"summary":"...","whatChanges":"...","why":"...","safePatch":{"file":"src/...","find":"...","replace":"..."} sau null}. Fără .env, baileys_auth, chei sau ștergeri.`,
+                  systemInstruction: 'Ești inginerul Bau. Propune modificare sigură doar în fișiere din proiect sau safePatch: null.',
+                  ai,
+                  unavailableIds: unavailableModelIds,
+                  maxBudgetCalls: remAfterSwarm,
+                  profile: 'destept',
+                  signal: tgPauseAbort.signal,
+                });
+                usedCalls += Math.min(remAfterSwarm, Math.max(0, Number(propRes.attemptedCalls ?? 1)));
+                if (tgPauseAbort.signal.aborted || !getBauStatusSnapshot().enabled) {
+                  refundBauBudgetAtomic(remainingBudget - usedCalls, tgReservation.todayKey);
+                  return {
+                    ok: false,
+                    needsApproval: false,
+                    message: '⏸️ Bau a fost pus pe Pauză — comanda /bau a fost oprită imediat și propunerea nu a fost salvată.',
+                  };
+                }
+                const jsonMatch = propRes.text?.match(/\{[\s\S]*\}/);
+                if (jsonMatch) {
+                  const parsed = JSON.parse(jsonMatch[0]);
+                  if (parsed?.summary) proposalSummary = sanitizeTextForClassroom(String(parsed.summary)).slice(0, 180);
+                  if (parsed?.whatChanges) proposalWhatChanges = sanitizeTextForClassroom(String(parsed.whatChanges)).slice(0, 300);
+                  if (parsed?.why) proposalWhy = sanitizeTextForClassroom(String(parsed.why)).slice(0, 260);
+                  if (
+                    parsed?.safePatch &&
+                    typeof parsed.safePatch.file === 'string' &&
+                    typeof parsed.safePatch.find === 'string' &&
+                    typeof parsed.safePatch.replace === 'string' &&
+                    parsed.safePatch.find.length > 0
+                  ) {
+                    const pCheck = isConfinedSafeWorkspaceFile(__dirname, parsed.safePatch.file);
+                    const sCheck = validateBauActionSafety({
+                      actionType: 'apply_patch',
+                      targetPaths: [parsed.safePatch.file],
+                      codeContent: parsed.safePatch.replace,
+                      workspaceRoot: __dirname,
+                    });
+                    if (pCheck.ok && pCheck.absPath && sCheck.allowed && fs.existsSync(pCheck.absPath)) {
+                      const disk = fs.readFileSync(pCheck.absPath, 'utf8');
+                      if (disk.includes(parsed.safePatch.find)) {
+                        validPatch = {
+                          file: parsed.safePatch.file,
+                          find: parsed.safePatch.find,
+                          replace: parsed.safePatch.replace,
+                        };
+                      }
                     }
                   }
                 }
+              } catch (propErr: any) {
+                const pCalls = Math.max(0, Number(propErr?.attemptedCalls ?? 0));
+                usedCalls += Math.min(remAfterSwarm, pCalls);
+                if (propErr?.aborted || tgPauseAbort.signal.aborted || !getBauStatusSnapshot().enabled) {
+                  refundBauBudgetAtomic(remainingBudget - usedCalls, tgReservation.todayKey);
+                  return {
+                    ok: false,
+                    needsApproval: false,
+                    message: '⏸️ Bau a fost pus pe Pauză — comanda /bau a fost oprită imediat și propunerea nu a fost salvată.',
+                  };
+                }
               }
-            } catch (propErr: any) {
-              const pCalls = Math.max(0, Number(propErr?.attemptedCalls ?? 1));
-              usedCalls += Math.min(remAfterSwarm, pCalls);
             }
+
+            refundBauBudgetAtomic(remainingBudget - usedCalls, tgReservation.todayKey);
+            if (tgPauseAbort.signal.aborted || !getBauStatusSnapshot().enabled) {
+              return {
+                ok: false,
+                needsApproval: false,
+                message: '⏸️ Bau a fost pus pe Pauză — comanda /bau a fost oprită imediat și propunerea nu a fost salvată.',
+              };
+            }
+            const diffSnippet = validPatch
+              ? `Fișier: ${validPatch.file}\n- ${validPatch.find.slice(0, 180)}\n+ ${validPatch.replace.slice(0, 180)}`
+              : 'Propunere fără modificare aplicată pe disc (fără safePatch exact validat).';
+            const honestTgChecks = calculateHonestInjectionChecks({
+              realChecks: { hasFailed: false, hasUnverified: true, results: [] },
+              enginesUsed: swarmEnginesUsed.length > 0 ? swarmEnginesUsed : [swarmModelUsed],
+              knownConfiguredAis: getWorldAiProvidersStatus()
+                .filter((p) => p.isDirectKeyConfigured || p.id === 'opensource')
+                .map((p) => p.name),
+              respondedEngines: swarmEnginesUsed,
+              emittedOutputs: [cleanInstruction, proposalSummary, proposalWhatChanges, diffSnippet],
+              budgetUsedToday: autonomousBudgetUsedToday,
+              budgetLimit: autonomousDailyBudgetLimit,
+              workspaceDir: __dirname,
+            });
+            const cycleId = `bau-tg-${Date.now().toString(36)}`;
+            const newCycle: AutonomousDailyCycle = {
+              id: cycleId,
+              runAt: new Date().toISOString(),
+              level: autonomousCurrentLevel,
+              budgetLimit: autonomousDailyBudgetLimit,
+              budgetUsed: autonomousBudgetUsedToday,
+              verification: await getHonestSystemHealth(),
+              repairs: [],
+              teamProposal: {
+                proposer: {
+                  engine: sanitizeTextForClassroom(swarmModelUsed),
+                  role: 'Bau Telegram',
+                  output: proposalWhatChanges,
+                  durationMs: 0,
+                },
+                reviewer: {
+                  engine: 'Remy Verificator (Intern)',
+                  role: 'Verificator',
+                  output: 'În așteptarea aprobării proprietarului pe Telegram.',
+                  durationMs: 0,
+                },
+                safetyChecker: {
+                  engine: 'Confinement',
+                  role: 'Securitate',
+                  output: validPatch ? 'Cale confinată verificată' : 'Fără patch pe disc',
+                  durationMs: 0,
+                },
+                langChecker: {
+                  engine: 'TypeScript',
+                  role: 'Sintaxă',
+                  output: 'Se verifică după aprobare (npm test + tsc + vite build + bun install)',
+                  durationMs: 0,
+                },
+                taskSummary: `Bau Telegram (${instruction.length} bytes): ${proposalSummary}`,
+                whatChanges: proposalWhatChanges,
+                why: proposalWhy,
+                filesTouched: validPatch ? [validPatch.file] : [],
+                riskLevel: validPatch ? 'medium' : 'low',
+                targetFile: validPatch ? validPatch.file : 'Propunere fără modificare aplicată',
+                diffSnippet,
+                safePatch: validPatch,
+                totalAiCallsAttempted: usedCalls,
+              },
+              remyVerdict: {
+                engine: 'Remy Verificator (Subșef Autonom)',
+                verdict: 'NEVERIFICAT',
+                status: 'NEVERIFICAT',
+                proof: {
+                  testsRun: [],
+                  errorCode: null,
+                  verifiedAt: new Date().toISOString(),
+                },
+                explanation: 'Așteaptă aprobarea ta explicită pe Telegram înainte de a aplica orice modificare și de a rula testele.',
+                checks: honestTgChecks,
+                durationMs: 0,
+              },
+              testsPassed: false,
+              approvalStatus: 'pending_user_approval',
+              applied: false,
+              rolledBack: false,
+            };
+
+            latestAutonomousCycle = newCycle;
+            autonomousCyclesHistory.unshift(newCycle);
+            if (autonomousCyclesHistory.length > 50) autonomousCyclesHistory.pop();
+
+            await Promise.all([
+              persistSettingWithLocalFallback(
+                'autonomous_daily_budget',
+                JSON.stringify({ dateKey: todayKey, used: autonomousBudgetUsedToday }),
+                { dateKey: todayKey, used: autonomousBudgetUsedToday },
+                'autonomous_daily_budget'
+              ),
+              persistSettingWithLocalFallback(
+                'autonomous_classroom_discussions',
+                JSON.stringify(getClassroomDiscussions()),
+                getClassroomDiscussions(),
+                'autonomous_classroom_discussions'
+              ),
+              persistSettingWithLocalFallback('autonomous_daily_cycle', JSON.stringify(newCycle), newCycle, 'autonomous_daily_cycle'),
+              persistSettingWithLocalFallback('autonomous_cycles_history', JSON.stringify(autonomousCyclesHistory), autonomousCyclesHistory, 'autonomous_cycles_history'),
+            ]);
+
+            const replyLines = [
+              `🤖 Propunere Bau (${cycleId}) — NEaplicată încă`,
+              `📌 Rezumat: ${proposalSummary}`,
+              `🔧 Ce schimbă: ${proposalWhatChanges}`,
+              opinionsLines.length > 0 ? `💬 Opinii Clasa AI:\n${opinionsLines.slice(0, 3).join('\n')}` : '',
+              `📄 Diff scurt:\n${diffSnippet.slice(0, 500)}`,
+              `📊 Buget azi: ${autonomousBudgetUsedToday}/${autonomousDailyBudgetLimit}`,
+              `\nRăspunde cu /aproba sau /respinge (sau apasă butoanele de mai jos).`,
+            ].filter(Boolean);
+
+            return {
+              ok: true,
+              cycleId,
+              needsApproval: true,
+              message: replyLines.join('\n'),
+            };
+          } finally {
+            tgPauseAbort.cleanup();
           }
-
-          refundBauBudgetAtomic(remainingBudget - usedCalls, tgReservation.todayKey);
-          const diffSnippet = validPatch
-            ? `Fișier: ${validPatch.file}\n- ${validPatch.find.slice(0, 180)}\n+ ${validPatch.replace.slice(0, 180)}`
-            : 'Propunere fără modificare aplicată pe disc (fără safePatch exact validat).';
-          const honestTgChecks = calculateHonestInjectionChecks({
-            realChecks: { hasFailed: false, hasUnverified: true, results: [] },
-            enginesUsed: swarmEnginesUsed.length > 0 ? swarmEnginesUsed : [swarmModelUsed],
-            knownConfiguredAis: getWorldAiProvidersStatus()
-              .filter((p) => p.isDirectKeyConfigured || p.id === 'opensource')
-              .map((p) => p.name),
-            respondedEngines: swarmEnginesUsed,
-            emittedOutputs: [cleanInstruction, proposalSummary, proposalWhatChanges, diffSnippet],
-            budgetUsedToday: autonomousBudgetUsedToday,
-            budgetLimit: autonomousDailyBudgetLimit,
-            workspaceDir: __dirname,
-          });
-          const cycleId = `bau-tg-${Date.now().toString(36)}`;
-          const newCycle: AutonomousDailyCycle = {
-            id: cycleId,
-            runAt: new Date().toISOString(),
-            level: autonomousCurrentLevel,
-            budgetLimit: autonomousDailyBudgetLimit,
-            budgetUsed: autonomousBudgetUsedToday,
-            verification: await getHonestSystemHealth(),
-            repairs: [],
-            teamProposal: {
-              proposer: {
-                engine: sanitizeTextForClassroom(swarmModelUsed),
-                role: 'Bau Telegram',
-                output: proposalWhatChanges,
-                durationMs: 0,
-              },
-              reviewer: {
-                engine: 'Remy Verificator (Intern)',
-                role: 'Verificator',
-                output: 'În așteptarea aprobării proprietarului pe Telegram.',
-                durationMs: 0,
-              },
-              safetyChecker: {
-                engine: 'Confinement',
-                role: 'Securitate',
-                output: validPatch ? 'Cale confinată verificată' : 'Fără patch pe disc',
-                durationMs: 0,
-              },
-              langChecker: {
-                engine: 'TypeScript',
-                role: 'Sintaxă',
-                output: 'Se verifică după aprobare (npm test + tsc + vite build + bun install)',
-                durationMs: 0,
-              },
-              taskSummary: `Bau Telegram (${instruction.length} bytes): ${proposalSummary}`,
-              whatChanges: proposalWhatChanges,
-              why: proposalWhy,
-              filesTouched: validPatch ? [validPatch.file] : [],
-              riskLevel: validPatch ? 'medium' : 'low',
-              targetFile: validPatch ? validPatch.file : 'Propunere fără modificare aplicată',
-              diffSnippet,
-              safePatch: validPatch,
-              totalAiCallsAttempted: usedCalls,
-            },
-            remyVerdict: {
-              engine: 'Remy Verificator (Subșef Autonom)',
-              verdict: 'NEVERIFICAT',
-              status: 'NEVERIFICAT',
-              proof: {
-                testsRun: [],
-                errorCode: null,
-                verifiedAt: new Date().toISOString(),
-              },
-              explanation: 'Așteaptă aprobarea ta explicită pe Telegram înainte de a aplica orice modificare și de a rula testele.',
-              checks: honestTgChecks,
-              durationMs: 0,
-            },
-            testsPassed: false,
-            approvalStatus: 'pending_user_approval',
-            applied: false,
-            rolledBack: false,
-          };
-
-          latestAutonomousCycle = newCycle;
-          autonomousCyclesHistory.unshift(newCycle);
-          if (autonomousCyclesHistory.length > 50) autonomousCyclesHistory.pop();
-
-          await Promise.all([
-            persistSettingWithLocalFallback(
-              'autonomous_daily_budget',
-              JSON.stringify({ dateKey: todayKey, used: autonomousBudgetUsedToday }),
-              { dateKey: todayKey, used: autonomousBudgetUsedToday },
-              'autonomous_daily_budget'
-            ),
-            persistSettingWithLocalFallback(
-              'autonomous_classroom_discussions',
-              JSON.stringify(getClassroomDiscussions()),
-              getClassroomDiscussions(),
-              'autonomous_classroom_discussions'
-            ),
-            persistSettingWithLocalFallback('autonomous_daily_cycle', JSON.stringify(newCycle), newCycle, 'autonomous_daily_cycle'),
-            persistSettingWithLocalFallback('autonomous_cycles_history', JSON.stringify(autonomousCyclesHistory), autonomousCyclesHistory, 'autonomous_cycles_history'),
-          ]);
-
-          const replyLines = [
-            `🤖 Propunere Bau (${cycleId}) — NEaplicată încă`,
-            `📌 Rezumat: ${proposalSummary}`,
-            `🔧 Ce schimbă: ${proposalWhatChanges}`,
-            opinionsLines.length > 0 ? `💬 Opinii Clasa AI:\n${opinionsLines.slice(0, 3).join('\n')}` : '',
-            `📄 Diff scurt:\n${diffSnippet.slice(0, 500)}`,
-            `📊 Buget azi: ${autonomousBudgetUsedToday}/${autonomousDailyBudgetLimit}`,
-            `\nRăspunde cu /aproba sau /respinge (sau apasă butoanele de mai jos).`,
-          ].filter(Boolean);
-
-          return {
-            ok: true,
-            cycleId,
-            needsApproval: true,
-            message: replyLines.join('\n'),
-          };
         },
         onStageRewriteCode: async ({ filePath, codeContent }) => {
           const safety = validateTelegramCodeWriteSafety(__dirname, filePath, codeContent);
@@ -10106,6 +10373,8 @@ Text de tradus:
             ok: res.ok,
             message: res.ok ? res.message || 'Modificare aprobată.' : res.error || 'Nu s-a putut aproba.',
             rolledBack: res.rolledBack,
+            requiresSeparateConfirmation: res.requiresSeparateConfirmation,
+            confirmationId: res.confirmationId,
           };
         },
         onRejectCycle: async (cycleId) => {
@@ -10470,6 +10739,7 @@ Text de tradus:
 
 let activeGracefulShutdown: ((signal: string, exitCode?: number) => Promise<void>) | null = null;
 
+if (process.env.ALEXIA_NO_AUTO_START !== '1') {
 process.on('unhandledRejection', (reason: any) => {
   const safeMsg = redactSecretsBeforeAi(String(reason?.stack || reason?.message || reason || 'unknown'));
   console.error('[UNHANDLED_REJECTION_SHIELD]:', safeMsg.slice(0, 600));
@@ -10510,3 +10780,4 @@ startServer().catch(async (err) => {
   } catch {}
   process.exit(1);
 });
+}

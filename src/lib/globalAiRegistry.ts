@@ -56,6 +56,9 @@ export interface DailyGlobalSyncState {
   providersSnapshot: WorldProviderDescriptor[];
   rosterSummary: RosterSummary;
   webSources: Array<{ title: string; uri: string }>;
+  partial?: boolean;
+  failedSources?: string[];
+  liveSummaryText?: string;
   enginesUsed: string[];
   globalHeadline: string;
   recommendedAvatarQuery: string;
@@ -575,7 +578,7 @@ export async function buildDailyGlobalSyncState(params: {
       pageId: 'connect',
       title: 'Conectare WhatsApp 24/7',
       summary: params.systemHealth.whatsappConnected
-        ? `Canal WhatsApp activ (+${params.systemHealth.userPhone || 'înregistrat'}) cu protecție multi-device în Cloud SQL și ${params.systemHealth.persistedMessages} mesaje persistate.`
+        ? `Canal WhatsApp activ cu protecție multi-device în Cloud SQL și ${params.systemHealth.persistedMessages} mesaje persistate.`
         : 'Canalul multi-device este pregătit pentru asociere instant prin Cod QR sau Cod de 8 caractere cu backup automat în Cloud SQL.',
       recommendation: 'Păstrează reconectarea automată activă și monitorizează jurnalele în Cloud SQL.',
       actionLabel: 'Reîmprospătează Conexiunea',
@@ -620,7 +623,7 @@ export async function buildDailyGlobalSyncState(params: {
       pageId: 'zrok',
       title: 'Tunel Zrok & QR',
       summary: params.systemHealth.zrokRunning && params.systemHealth.zrokUrl
-        ? `Tunel public LIVE (${params.systemHealth.zrokUrl}) verificat pentru acces instant atât de pe PC cât și de pe telefon.`
+        ? 'Tunel public LIVE verificat pentru acces instant atât de pe PC cât și de pe telefon (URL afișat doar în sesiunea autentificată).'
         : 'Tunelul public Zrok / Cloudflare este pregătit pentru expunerea securizată a aplicației pe telefon și PC.',
       recommendation: 'Rulează un test complet de sănătate pentru a verifica proxy-ul public.',
       actionLabel: 'Testează Tunelul',
@@ -635,12 +638,12 @@ Astăzi este ${dateKey}. Tocmai am scanat internetul live (${catalog.totalKnownM
 Rezumat web live: ${catalog.liveSummaryText}
 
 Starea aplicației acum:
-- WhatsApp: ${params.systemHealth.whatsappConnected ? `Conectat (+${params.systemHealth.userPhone})` : 'În așteptare'}
+- WhatsApp: ${params.systemHealth.whatsappConnected ? 'Conectat' : 'În așteptare'}
 - Contacte VIP: ${params.systemHealth.vipCount}
 - Mesaje în Cloud SQL: ${params.systemHealth.persistedMessages}
 - Cloud SQL: ${params.systemHealth.cloudSqlOk ? 'Online' : 'Sync'}
 - Misiuni S.C.P.: ${params.systemHealth.scpMissionsCount}
-- Tunel Zrok: ${params.systemHealth.zrokRunning ? `Live (${params.systemHealth.zrokUrl})` : 'Oprit'}
+- Tunel Zrok: ${params.systemHealth.zrokRunning ? 'Live (activ)' : 'Oprit'}
 
 Generează EXACT un JSON valid cu actualizarea zilnică în limba română pentru fiecare dintre cele 6 pagini ale aplicației:
 {
@@ -727,6 +730,9 @@ Generează EXACT un JSON valid cu actualizarea zilnică în limba română pentr
     providersSnapshot: mergedRoster,
     rosterSummary,
     webSources: catalog.sources,
+    partial: catalog.partial,
+    failedSources: catalog.failedSources,
+    liveSummaryText: catalog.liveSummaryText,
     enginesUsed,
     globalHeadline,
     recommendedAvatarQuery,

@@ -92,6 +92,7 @@ const DEFAULT_STATE = (): ClassroomExperimentState => ({
 
 let state: ClassroomExperimentState = DEFAULT_STATE();
 let roundInFlight = false;
+let experimentDirty = false;
 let markovTransitions = new Map<string, string[]>();
 let markovStarts: string[] = [];
 
@@ -300,7 +301,7 @@ export async function initClassroomExperiment(configuredAis: Array<{ id: string;
     }
   }
   try {
-    if (raw) {
+    if (raw && !experimentDirty) {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
         state = {
@@ -328,6 +329,7 @@ export async function initClassroomExperiment(configuredAis: Array<{ id: string;
 export function resetClassroomExperimentForTest(): void {
   state = DEFAULT_STATE();
   roundInFlight = false;
+  experimentDirty = false;
   markovTransitions = new Map();
   markovStarts = [];
 }
@@ -337,6 +339,7 @@ export function getExperimentStatus(): ClassroomExperimentState {
 }
 
 export async function startExperiment(configuredAis?: Array<{ id: string; name: string }>): Promise<ClassroomExperimentState> {
+  experimentDirty = true;
   if (configuredAis && configuredAis.length > 0) {
     syncExperimentAgentsWithConfiguredAis(configuredAis);
   }
@@ -348,6 +351,7 @@ export async function startExperiment(configuredAis?: Array<{ id: string; name: 
 }
 
 export async function pauseExperiment(reason?: string): Promise<ClassroomExperimentState> {
+  experimentDirty = true;
   state.enabled = false;
   state.lastStopReason = cleanClassroomText(reason || 'Pauză manuală de la proprietar (WA/TG rămân active).', 180);
   await persistState();
@@ -356,6 +360,7 @@ export async function pauseExperiment(reason?: string): Promise<ClassroomExperim
 }
 
 export async function createOwnerInvitation(message?: string, ttlHours: number = 24): Promise<OwnerInvitation> {
+  experimentDirty = true;
   const cleanMsg = cleanClassroomText(
     message || 'Alexandru, ești invitat la „Nunta clasei” — doar proprietarul are acces la această invitație.',
     220
@@ -387,6 +392,7 @@ export async function confirmOwnerInvitation(invitationId?: string): Promise<Own
   if (target.expiresAt && Date.parse(target.expiresAt) <= nowMs) {
     return null;
   }
+  experimentDirty = true;
   target.acknowledged = true;
   target.acknowledgedAt = new Date(nowMs).toISOString();
   await persistState();
@@ -395,6 +401,7 @@ export async function confirmOwnerInvitation(invitationId?: string): Promise<Own
 }
 
 export async function moveOwnerOnMap(dx: number, dy: number): Promise<ExperimentAgent> {
+  experimentDirty = true;
   let owner = state.agents.find((a) => a.id === 'owner');
   if (!owner) {
     owner = { id: 'owner', name: 'Alexandru', role: 'Proprietar (Catedră)', kind: 'owner', x: 5, y: 1, homeX: 5, homeY: 1, journal: [] };
@@ -545,6 +552,7 @@ export async function runExperimentRound(deps: ExperimentRoundDeps): Promise<Exp
   }
 
   roundInFlight = true;
+  experimentDirty = true;
   const startedAt = Date.now();
   const roundBudgetLimit = Math.max(0, deps.budgetLimitOverride ?? state.roundBudgetLimit);
   const maxMessages = Math.max(1, deps.maxMessagesOverride ?? state.maxMessagesPerRound);

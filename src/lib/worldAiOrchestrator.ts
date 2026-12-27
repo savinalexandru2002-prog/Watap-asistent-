@@ -331,6 +331,7 @@ export interface WorldAiResult {
   enginesUsed: string[];
   opinions?: CouncilOpinion[];
   attemptedCalls?: number;
+  aborted?: boolean;
   durationMs: number;
 }
 
@@ -543,9 +544,9 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
     },
     {
       id: 'qwen',
-      name: 'Alibaba Qwen 2.5 Max',
+      name: 'Alibaba Qwen (qwen-plus / 2.5-72B)',
       organization: 'Alibaba Cloud',
-      model: 'qwen-max / qwen-2.5-72b',
+      model: hasQwen ? 'qwen-plus' : hasOpenRouter ? 'qwen/qwen-2.5-72b-instruct' : 'qwen-plus / qwen/qwen-2.5-72b-instruct',
       specialty: 'Multilingv global, cod complex și sinteză matematică avansată',
       capabilities: ['text'],
       secretEnvVar: 'DASHSCOPE_API_KEY',
@@ -555,9 +556,9 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
     },
     {
       id: 'cohere',
-      name: 'Cohere Command A / R+',
+      name: 'Cohere Command R+',
       organization: 'Cohere',
-      model: 'command-a-03-2025 / command-r-plus',
+      model: hasCohere ? 'command-r-plus' : hasOpenRouter ? 'cohere/command-r-plus' : 'command-r-plus / cohere/command-r-plus',
       specialty: 'RAG enterprise, căutare pe documente și rezumate verificate',
       capabilities: ['text'],
       secretEnvVar: 'COHERE_API_KEY',
@@ -625,6 +626,88 @@ interface OpenAICallOutcome {
   status?: number;
   error?: string;
   attemptedCalls?: number;
+  aborted?: boolean;
+}
+
+function combineAbortSignals(timeoutMs: number, externalSignal?: AbortSignal): { signal: AbortSignal; cleanup: () => void } {
+  const ac = new AbortController();
+  const timer = setTimeout(() => {
+    try {
+      const err: any = new Error('timeout');
+      err.name = 'TimeoutError';
+      ac.abort(err);
+    } catch {
+      ac.abort();
+    }
+  }, timeoutMs);
+  if (typeof (timer as any)?.unref === 'function') (timer as any).unref();
+
+  const onExtAbort = () => {
+    try {
+      const err: any = new Error('Anulat la Pauză');
+      err.name = 'AbortError';
+      ac.abort(err);
+    } catch {
+      ac.abort();
+    }
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      onExtAbort();
+    } else {
+      externalSignal.addEventListener('abort', onExtAbort, { once: true });
+    }
+  }
+  return {
+    signal: ac.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener('abort', onExtAbort);
+    },
+  };
+}
+
+async function callGeminiWithAbort(
+  client: GoogleGenAI,
+  modelId: string,
+  contents: string,
+  sysInstruction?: string,
+  signal?: AbortSignal
+) {
+  if (signal?.aborted) {
+    const err: any = new Error('Anulat la Pauză');
+    err.name = 'AbortError';
+    err.aborted = true;
+    throw err;
+  }
+  const configObj: any = {};
+  if (sysInstruction) configObj.systemInstruction = sysInstruction;
+  if (signal) configObj.abortSignal = signal;
+  const reqPromise = client.models.generateContent({
+    model: modelId,
+    contents,
+    config: Object.keys(configObj).length > 0 ? configObj : undefined,
+  });
+  if (!signal) return await reqPromise;
+  return await new Promise<Awaited<typeof reqPromise>>((resolve, reject) => {
+    const onAbort = () => {
+      const err: any = new Error('Anulat la Pauză');
+      err.name = 'AbortError';
+      err.aborted = true;
+      reject(err);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    reqPromise.then(
+      (res) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(res);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
 }
 
 function inferProviderFromEndpoint(endpoint: string, explicitProvider?: string): string {
@@ -658,8 +741,12 @@ async function callOpenAICompatibleDetailed(
   prompt: string,
   systemInstruction?: string,
   extraHeaders?: Record<string, string>,
-  providerOverride?: string
+  providerOverride?: string,
+  externalSignal?: AbortSignal
 ): Promise<OpenAICallOutcome> {
+  if (externalSignal?.aborted) {
+    return { text: null, error: 'Anulat la Pauză', attemptedCalls: 0, aborted: true };
+  }
   const providerId = inferProviderFromEndpoint(endpoint, providerOverride);
   const keyVal = apiKey || 'no-key';
   if (!isKeyAvailable(providerId, model, keyVal)) {
@@ -682,6 +769,7 @@ async function callOpenAICompatibleDetailed(
   }
   messages.push({ role: 'user', content: safePrompt });
 
+  const sig = combineAbortSignals(9000, externalSignal);
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
@@ -691,7 +779,7 @@ async function callOpenAICompatibleDetailed(
         messages,
         temperature: 0.65,
       }),
-      signal: AbortSignal.timeout(9000),
+      signal: sig.signal,
     });
     const learned = learnRateLimitFromHeaders(providerId, model, keyVal, res.headers, res.status);
     if (!res.ok) {
@@ -718,8 +806,13 @@ async function callOpenAICompatibleDetailed(
     return { text: null, status: res.status, error: 'Răspuns gol', attemptedCalls: 1 };
   } catch (err: any) {
     recordKeyUsage(providerId, model, keyVal, estimateTokensFromStrings(safePrompt, ''));
+    if (externalSignal?.aborted || err?.name === 'AbortError') {
+      return { text: null, error: 'Anulat la Pauză', attemptedCalls: 1, aborted: true };
+    }
     const msg = String(err?.name === 'TimeoutError' ? 'timeout' : err?.message || 'Eroare rețea');
     return { text: null, error: sanitizeProviderError(msg), attemptedCalls: 1 };
+  } finally {
+    sig.cleanup();
   }
 }
 
@@ -730,23 +823,29 @@ async function callOpenAICompatible(
   prompt: string,
   systemInstruction?: string,
   extraHeaders?: Record<string, string>,
-  providerOverride?: string
+  providerOverride?: string,
+  externalSignal?: AbortSignal
 ): Promise<string | null> {
-  const out = await callOpenAICompatibleDetailed(endpoint, apiKey, model, prompt, systemInstruction, extraHeaders, providerOverride);
+  const out = await callOpenAICompatibleDetailed(endpoint, apiKey, model, prompt, systemInstruction, extraHeaders, providerOverride, externalSignal);
   return out.text;
 }
 
 async function callAnthropicDirectDetailed(
   apiKey: string,
   prompt: string,
-  systemInstruction?: string
+  systemInstruction?: string,
+  externalSignal?: AbortSignal
 ): Promise<OpenAICallOutcome> {
+  if (externalSignal?.aborted) {
+    return { text: null, error: 'Anulat la Pauză', attemptedCalls: 0, aborted: true };
+  }
   const model = 'claude-3-7-sonnet-latest';
   if (!isKeyAvailable('claude', model, apiKey)) {
     return { text: null, status: 429, error: `Cheie claude/${model} în pauză sau limită atinsă`, attemptedCalls: 0 };
   }
   const safePrompt = redactSecretsBeforeAi(prompt);
   const safeSys = systemInstruction ? redactSecretsBeforeAi(systemInstruction) : undefined;
+  const sig = combineAbortSignals(9000, externalSignal);
   try {
     const res = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
@@ -761,7 +860,7 @@ async function callAnthropicDirectDetailed(
         ...(safeSys ? { system: safeSys } : {}),
         messages: [{ role: 'user', content: safePrompt }],
       }),
-      signal: AbortSignal.timeout(9000),
+      signal: sig.signal,
     });
     const learned = learnRateLimitFromHeaders('claude', model, apiKey, res.headers, res.status);
     if (!res.ok) {
@@ -791,16 +890,25 @@ async function callAnthropicDirectDetailed(
     }
     return { text: null, status: res.status, error: 'Răspuns gol', attemptedCalls: 1 };
   } catch (err: any) {
+    if (externalSignal?.aborted || err?.name === 'AbortError') {
+      return { text: null, error: 'Anulat la Pauză', attemptedCalls: 1, aborted: true };
+    }
     const msg = String(err?.name === 'TimeoutError' ? 'timeout' : err?.message || 'Eroare rețea');
     return { text: null, error: sanitizeProviderError(msg), attemptedCalls: 1 };
+  } finally {
+    sig.cleanup();
   }
 }
 
 export async function callOllamaApiDetailed(
   prompt: string,
   systemInstruction?: string,
-  model?: string
+  model?: string,
+  externalSignal?: AbortSignal
 ): Promise<OpenAICallOutcome> {
+  if (externalSignal?.aborted) {
+    return { text: null, error: 'Anulat la Pauză', attemptedCalls: 0, aborted: true };
+  }
   const host = process.env.OLLAMA_HOST;
   if (!host) return { text: null, error: 'OLLAMA_HOST neconfigurat', attemptedCalls: 0 };
   const targetModel = model || process.env.OLLAMA_MODEL || 'llama3';
@@ -809,6 +917,7 @@ export async function callOllamaApiDetailed(
   }
   const safePrompt = redactSecretsBeforeAi(prompt);
   const safeSys = systemInstruction ? redactSecretsBeforeAi(systemInstruction) : undefined;
+  const sig = combineAbortSignals(10000, externalSignal);
   try {
     const res = await fetch(`${host.replace(/\/$/, '')}/api/generate`, {
       method: 'POST',
@@ -818,7 +927,7 @@ export async function callOllamaApiDetailed(
         prompt: safeSys ? `${safeSys}\n\n${safePrompt}` : safePrompt,
         stream: false,
       }),
-      signal: AbortSignal.timeout(10000),
+      signal: sig.signal,
     });
     recordKeyUsage('ollama', targetModel, host, estimateTokensFromStrings(safePrompt, ''));
     if (!res.ok) {
@@ -833,28 +942,36 @@ export async function callOllamaApiDetailed(
     }
     return { text: null, status: res.status, error: 'Răspuns gol', attemptedCalls: 1 };
   } catch (err: any) {
+    if (externalSignal?.aborted || err?.name === 'AbortError') {
+      return { text: null, error: 'Anulat la Pauză', attemptedCalls: 1, aborted: true };
+    }
     const msg = String(err?.name === 'TimeoutError' ? 'timeout' : err?.message || 'Eroare rețea');
     return { text: null, error: sanitizeProviderError(msg), attemptedCalls: 1 };
+  } finally {
+    sig.cleanup();
   }
 }
 
 export async function callOllamaApi(
   prompt: string,
   systemInstruction?: string,
-  model?: string
+  model?: string,
+  externalSignal?: AbortSignal
 ): Promise<string | null> {
-  const out = await callOllamaApiDetailed(prompt, systemInstruction, model);
+  const out = await callOllamaApiDetailed(prompt, systemInstruction, model, externalSignal);
   return out.text;
 }
 
-async function discoverValidPollinationsModels(): Promise<{ models: string[]; callsMade: number }> {
+async function discoverValidPollinationsModels(externalSignal?: AbortSignal): Promise<{ models: string[]; callsMade: number }> {
+  if (externalSignal?.aborted) return { models: [], callsMade: 0 };
   let callsMade = 0;
+  const sig = combineAbortSignals(4000, externalSignal);
   try {
     callsMade += 1;
     recordKeyUsage('opensource', 'models-catalog', 'no-key', 1);
     const res = await fetch('https://text.pollinations.ai/models', {
       method: 'GET',
-      signal: AbortSignal.timeout(4000),
+      signal: sig.signal,
     });
     if (!res.ok) return { models: [], callsMade };
     const data: any = await res.json().catch(() => null);
@@ -873,6 +990,8 @@ async function discoverValidPollinationsModels(): Promise<{ models: string[]; ca
     return { models: out, callsMade };
   } catch {
     return { models: [], callsMade };
+  } finally {
+    sig.cleanup();
   }
 }
 
@@ -915,8 +1034,13 @@ export async function callPollinationsDirectDetailed(
     budget?: BudgetAttemptTracker;
     maxBudgetCalls?: number;
     bypassNegativeCache?: boolean;
+    signal?: AbortSignal;
   }
 ): Promise<OpenAICallOutcome> {
+  const externalSignal = options?.signal;
+  if (externalSignal?.aborted) {
+    return { text: null, error: 'Anulat la Pauză', attemptedCalls: 0, aborted: true };
+  }
   if (!options?.bypassNegativeCache) {
     const neg = getFreshPollinationsNegativeCache();
     if (neg) {
@@ -953,6 +1077,9 @@ export async function callPollinationsDirectDetailed(
   let totalAttempts = 0;
 
   const tryOpenAiPost = async (modelName: string, timeoutMs: number = 5000): Promise<OpenAICallOutcome> => {
+    if (externalSignal?.aborted) {
+      return { text: null, error: 'Anulat la Pauză', attemptedCalls: totalAttempts, aborted: true };
+    }
     if (!isKeyAvailable('opensource', modelName, 'no-key')) {
       const cooldownInfo = getKeyDiagnosticsList().find(
         (d) => d.provider === 'opensource' && d.model === modelName
@@ -977,12 +1104,13 @@ export async function callPollinationsDirectDetailed(
       };
     }
     totalAttempts += 1;
+    const sig = combineAbortSignals(timeoutMs, externalSignal);
     try {
       const res = await fetch('https://text.pollinations.ai/openai', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model: modelName, messages: [{ role: 'user', content: fullPrompt }] }),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: sig.signal,
       });
       const learned = learnRateLimitFromHeaders('opensource', modelName, 'no-key', res.headers, res.status);
       if (res.ok) {
@@ -1006,18 +1134,26 @@ export async function callPollinationsDirectDetailed(
         attemptedCalls: totalAttempts,
       };
     } catch (err: any) {
+      if (externalSignal?.aborted || err?.name === 'AbortError') {
+        return { text: null, error: 'Anulat la Pauză', attemptedCalls: totalAttempts, aborted: true };
+      }
       const msg = String(err?.message || err);
-      const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError' || msg.toLowerCase().includes('timeout');
+      const isTimeout = err?.name === 'TimeoutError' || msg.toLowerCase().includes('timeout');
       return {
         text: null,
         error: isTimeout ? 'timeout' : sanitizeProviderError(msg),
         attemptedCalls: totalAttempts,
       };
+    } finally {
+      sig.cleanup();
     }
   };
 
   // 1. Primary OpenAI-compatible POST candidate
   const primaryOut = await tryOpenAiPost('openai', 5000);
+  if (primaryOut.aborted || externalSignal?.aborted) {
+    return { ...primaryOut, aborted: true, attemptedCalls: totalAttempts };
+  }
   if (primaryOut.text) {
     return { ...primaryOut, attemptedCalls: totalAttempts };
   }
@@ -1028,18 +1164,25 @@ export async function callPollinationsDirectDetailed(
   let catalogModels: string[] = [];
   let catalogChecked = false;
   if (
+    !externalSignal?.aborted &&
     canSpendBudget(localTracker, 1) &&
     (primaryOut.status === 400 || primaryOut.status === 402 || primaryOut.error?.includes('timeout') || !primaryOut.text)
   ) {
     if (tryReserveBudgetCall(localTracker, 1)) {
-      const cat = await discoverValidPollinationsModels();
+      const cat = await discoverValidPollinationsModels(externalSignal);
       catalogModels = cat.models;
       catalogChecked = true;
       totalAttempts += cat.callsMade;
+      if (externalSignal?.aborted) {
+        return { text: null, error: 'Anulat la Pauză', attemptedCalls: totalAttempts, aborted: true };
+      }
       const postCandidates = primaryOut.error?.includes('timeout') ? catalogModels.slice(0, 1) : catalogModels;
       for (const altModel of postCandidates) {
-        if (!canSpendBudget(localTracker, 1)) break;
+        if (externalSignal?.aborted || !canSpendBudget(localTracker, 1)) break;
         const altOut = await tryOpenAiPost(altModel, 4000);
+        if (altOut.aborted || externalSignal?.aborted) {
+          return { ...altOut, aborted: true, attemptedCalls: totalAttempts };
+        }
         if (altOut.text) {
           return { ...altOut, attemptedCalls: totalAttempts };
         }
@@ -1053,10 +1196,14 @@ export async function callPollinationsDirectDetailed(
     }
   }
 
+  if (externalSignal?.aborted) {
+    return { text: null, error: 'Anulat la Pauză', attemptedCalls: totalAttempts, aborted: true };
+  }
+
   // 2. Last reserve GET endpoint — use catalog model(s), NEVER hardcoded 'openai'
   let getModelsToTry = catalogModels;
   if (!catalogChecked && canSpendBudget(localTracker, 1) && tryReserveBudgetCall(localTracker, 1)) {
-    const cat = await discoverValidPollinationsModels().catch(() => ({ models: [], callsMade: 0 }));
+    const cat = await discoverValidPollinationsModels(externalSignal).catch(() => ({ models: [], callsMade: 0 }));
     getModelsToTry = cat.models;
     totalAttempts += cat.callsMade;
   }
@@ -1065,15 +1212,19 @@ export async function callPollinationsDirectDetailed(
   const encoded = encodeURIComponent(fullPrompt);
 
   for (const getModel of effectiveGetModels) {
+    if (externalSignal?.aborted) {
+      return { text: null, error: 'Anulat la Pauză', attemptedCalls: totalAttempts, aborted: true };
+    }
     if (!isKeyAvailable('opensource', getModel, 'no-key')) continue;
     if (!tryReserveBudgetCall(localTracker, 1)) break;
     totalAttempts += 1;
+    const getSig = combineAbortSignals(4000, externalSignal);
     try {
       const getRes = await fetch(
         `https://text.pollinations.ai/${encoded}?model=${encodeURIComponent(getModel)}`,
         {
           method: 'GET',
-          signal: AbortSignal.timeout(4000),
+          signal: getSig.signal,
         }
       );
       if (getRes.ok) {
@@ -1104,11 +1255,16 @@ export async function callPollinationsDirectDetailed(
       }
     } catch (err: any) {
       recordKeyUsage('opensource', getModel, 'no-key', estimateTokensFromStrings(fullPrompt, ''));
+      if (externalSignal?.aborted || err?.name === 'AbortError') {
+        return { text: null, error: 'Anulat la Pauză', attemptedCalls: totalAttempts, aborted: true };
+      }
       if (!lastError) {
         const msg = String(err?.message || err);
-        const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError' || msg.toLowerCase().includes('timeout');
+        const isTimeout = err?.name === 'TimeoutError' || msg.toLowerCase().includes('timeout');
         lastError = isTimeout ? 'timeout' : sanitizeProviderError(msg);
       }
+    } finally {
+      getSig.cleanup();
     }
   }
 
@@ -1171,13 +1327,17 @@ export async function ensurePollinationsProbed(force: boolean = false): Promise<
 export async function callOpenSourcePollinationsDetailed(
   prompt: string,
   systemInstruction?: string,
-  options?: { budget?: BudgetAttemptTracker; maxBudgetCalls?: number }
+  options?: { budget?: BudgetAttemptTracker; maxBudgetCalls?: number; signal?: AbortSignal }
 ): Promise<OpenAICallOutcome> {
+  if (options?.signal?.aborted) {
+    return { text: null, error: 'Anulat la Pauză', attemptedCalls: 0, aborted: true };
+  }
   if (process.env.OLLAMA_HOST?.trim()) {
     if (canSpendBudget(options?.budget, 1) && (options?.maxBudgetCalls === undefined || options.maxBudgetCalls >= 1)) {
       if (tryReserveBudgetCall(options?.budget, 1)) {
-        const ollama = await callOllamaApi(prompt, systemInstruction);
+        const ollama = await callOllamaApi(prompt, systemInstruction, undefined, options?.signal);
         if (ollama) return { text: ollama, status: 200, attemptedCalls: 1 };
+        if (options?.signal?.aborted) return { text: null, error: 'Anulat la Pauză', attemptedCalls: 1, aborted: true };
       }
     } else {
       return { text: null, error: 'Buget AI atins (Ollama/Pollinations oprit)', attemptedCalls: 0 };
@@ -1185,6 +1345,9 @@ export async function callOpenSourcePollinationsDetailed(
   }
 
   const poll = await callPollinationsDirectDetailed(prompt, systemInstruction, options);
+  if (poll.aborted || options?.signal?.aborted) {
+    return poll;
+  }
   if (poll.text) {
     markProviderTestResult('opensource', true, undefined, `HTTP ${poll.status || 200}`);
   } else if ((poll.attemptedCalls || 0) > 0) {
@@ -1197,7 +1360,7 @@ export async function callOpenSourcePollinationsDetailed(
 async function callOpenSourcePollinations(
   prompt: string,
   systemInstruction?: string,
-  options?: { budget?: BudgetAttemptTracker; maxBudgetCalls?: number }
+  options?: { budget?: BudgetAttemptTracker; maxBudgetCalls?: number; signal?: AbortSignal }
 ): Promise<string | null> {
   const out = await callOpenSourcePollinationsDetailed(prompt, systemInstruction, options);
   return out.text;
@@ -1254,14 +1417,18 @@ export async function callGitHubModelsDirectOnly(
   prompt: string,
   systemInstruction?: string,
   preferredModel: string = 'openai/gpt-4o-mini',
-  options?: { budget?: BudgetAttemptTracker; maxBudgetCalls?: number }
+  options?: { budget?: BudgetAttemptTracker; maxBudgetCalls?: number; signal?: AbortSignal }
 ): Promise<{
   text: string | null;
   modelUsed?: string;
   errorCode?: string;
   diagnostics?: GithubModelDiagnosticEntry[];
   attemptedCalls?: number;
+  aborted?: boolean;
 }> {
+  if (options?.signal?.aborted) {
+    return { text: null, errorCode: 'ANULAT', diagnostics: [], attemptedCalls: 0, aborted: true };
+  }
   const tokens = getAllGitHubTokens();
   if (tokens.length === 0) {
     lastGithubDiagnostics = [];
@@ -1313,15 +1480,24 @@ export async function callGitHubModelsDirectOnly(
   const diagnostics: GithubModelDiagnosticEntry[] = [];
   let lastCode = 'error';
   let budgetHit = false;
+  let wasAborted = false;
 
-  for (let tokenIdx = 0; tokenIdx < tokens.length && !budgetHit; tokenIdx++) {
+  for (let tokenIdx = 0; tokenIdx < tokens.length && !budgetHit && !wasAborted; tokenIdx++) {
+    if (options?.signal?.aborted) {
+      wasAborted = true;
+      break;
+    }
     const token = tokens[tokenIdx];
     const tokenLabel = `Token #${tokenIdx + 1}`;
     let tokenDead = false;
 
     for (const cfg of endpointConfigs) {
-      if (tokenDead || budgetHit) break;
+      if (tokenDead || budgetHit || wasAborted) break;
       for (const m of cfg.models) {
+        if (options?.signal?.aborted) {
+          wasAborted = true;
+          break;
+        }
         if (!isKeyAvailable('github', m, token)) {
           tokenDead = true;
           diagnostics.push({
@@ -1344,8 +1520,20 @@ export async function callGitHubModelsDirectOnly(
           prompt,
           systemInstruction,
           { Authorization: `Bearer ${token}` },
-          'github'
+          'github',
+          options?.signal
         );
+        if (out.aborted || options?.signal?.aborted) {
+          wasAborted = true;
+          diagnostics.push({
+            tokenLabel,
+            endpoint: cfg.endpoint.includes('models.github.ai') ? 'models.github.ai' : 'models.inference.ai.azure.com',
+            model: m,
+            statusCode: 'ANULAT',
+            testedAt: new Date().toISOString(),
+          });
+          break;
+        }
         const statusCode = out.text ? `HTTP ${out.status || 200}` : out.status ? `HTTP ${out.status}` : sanitizeProviderError(out.error || 'error');
         diagnostics.push({
           tokenLabel,
@@ -1375,6 +1563,9 @@ export async function callGitHubModelsDirectOnly(
   }
 
   lastGithubDiagnostics = diagnostics.slice(-20);
+  if (wasAborted) {
+    return { text: null, errorCode: 'ANULAT', diagnostics: lastGithubDiagnostics, attemptedCalls: diagnostics.length, aborted: true };
+  }
   return { text: null, errorCode: lastCode, diagnostics: lastGithubDiagnostics, attemptedCalls: diagnostics.length };
 }
 
@@ -1396,8 +1587,10 @@ export async function callGeminiSafe(
   unavailableIds: Set<string>,
   prompt: string,
   systemInstruction?: string,
-  attemptCounter?: BudgetAttemptTracker
+  attemptCounter?: BudgetAttemptTracker,
+  externalSignal?: AbortSignal
 ): Promise<{ text: string; modelId: string } | null> {
+  if (externalSignal?.aborted) return null;
   const safePrompt = redactSecretsBeforeAi(prompt);
   const safeSys = systemInstruction ? redactSecretsBeforeAi(systemInstruction) : undefined;
 
@@ -1411,15 +1604,15 @@ export async function callGeminiSafe(
     keys.every((k) => isGeminiKeyInCooldown(k) || list.every((m) => !isKeyAvailable('gemini', m, k)));
   if (allInCooldown) {
     markProviderTestResult('gemini', false, 'Toate cheile Gemini sunt în cooldown temporar (HTTP 429)', 'HTTP 429');
-    if (canSpendBudget(attemptCounter, 1)) {
-      const ghDirect = await callGitHubModelsDirectOnly(safePrompt, safeSys, 'gpt-4o', { budget: attemptCounter });
+    if (canSpendBudget(attemptCounter, 1) && !externalSignal?.aborted) {
+      const ghDirect = await callGitHubModelsDirectOnly(safePrompt, safeSys, 'gpt-4o', { budget: attemptCounter, signal: externalSignal });
       if (ghDirect.text) {
         markProviderTestResult('github', true);
         return { text: ghDirect.text, modelId: 'github/models-failover (Quota Limit Protected)' };
       }
     }
-    if (canSpendBudget(attemptCounter, 1)) {
-      const openRes = await callOpenSourcePollinations(safePrompt, safeSys, { budget: attemptCounter });
+    if (canSpendBudget(attemptCounter, 1) && !externalSignal?.aborted) {
+      const openRes = await callOpenSourcePollinations(safePrompt, safeSys, { budget: attemptCounter, signal: externalSignal });
       if (openRes) {
         markProviderTestResult('opensource', true);
         return { text: openRes, modelId: 'opensource/pollinations-failover' };
@@ -1447,14 +1640,22 @@ export async function callGeminiSafe(
   let lastFailureSummary = '';
   let lastFailureCode = '';
   let budgetReached = false;
+  let aborted = false;
 
   let retriedAfter503 = false;
 
   for (let clientIdx = 0; clientIdx < clientEntries.length; clientIdx++) {
     const { client, key, keyLabel } = clientEntries[clientIdx];
     const keyVal = key || 'default';
-    if (budgetReached) break;
+    if (budgetReached || aborted || externalSignal?.aborted) {
+      aborted = aborted || Boolean(externalSignal?.aborted);
+      break;
+    }
     for (let modelIdx = 0; modelIdx < list.length; modelIdx++) {
+      if (externalSignal?.aborted) {
+        aborted = true;
+        break;
+      }
       const modelId = list[modelIdx];
       if (!isKeyAvailable('gemini', modelId, keyVal)) {
         diagBatch.push({ keyLabel, model: modelId, statusCode: 'pauză 429', testedAt: new Date().toISOString() });
@@ -1465,11 +1666,7 @@ export async function callGeminiSafe(
         break;
       }
       try {
-        const res = await client.models.generateContent({
-          model: modelId,
-          contents: safePrompt,
-          config: safeSys ? { systemInstruction: safeSys } : undefined,
-        });
+        const res = await callGeminiWithAbort(client, modelId, safePrompt, safeSys, externalSignal);
         recordKeyUsage('gemini', modelId, keyVal, estimateTokensFromStrings(safePrompt, res.text || ''));
         if (res.text && res.text.trim()) {
           diagBatch.push({ keyLabel, model: modelId, statusCode: 'HTTP 200', testedAt: new Date().toISOString() });
@@ -1478,9 +1675,13 @@ export async function callGeminiSafe(
           return { text: res.text.trim(), modelId };
         }
       } catch (err: any) {
+        recordKeyUsage('gemini', modelId, keyVal, estimateTokensFromStrings(safePrompt, ''));
+        if (externalSignal?.aborted || err?.aborted || err?.name === 'AbortError') {
+          aborted = true;
+          break;
+        }
         const msg = String(err?.message || err);
         const statusNum = Number(err?.status || err?.code || 0);
-        recordKeyUsage('gemini', modelId, keyVal, estimateTokensFromStrings(safePrompt, ''));
         if (
           statusNum === 429 ||
           msg.includes('429') ||
@@ -1521,6 +1722,10 @@ export async function callGeminiSafe(
             if (gemini503RetryDelayMs > 0) {
               await new Promise((r) => setTimeout(r, gemini503RetryDelayMs));
             }
+            if (externalSignal?.aborted) {
+              aborted = true;
+              break;
+            }
             const hasAnotherModel = modelIdx < list.length - 1;
             const hasAnotherKey = clientIdx < clientEntries.length - 1;
             if (hasAnotherModel) {
@@ -1542,7 +1747,6 @@ export async function callGeminiSafe(
           msg.includes('404') ||
           msg.includes('no longer available')
         ) {
-          // 404 on a model moves to next model and then next key WITHOUT rejecting/cooling down the key
           lastFailureCode = 'HTTP 404';
           lastFailureSummary = `${modelId}: HTTP 404`;
           diagBatch.push({ keyLabel, model: modelId, statusCode: 'HTTP 404', testedAt: new Date().toISOString() });
@@ -1554,6 +1758,10 @@ export async function callGeminiSafe(
         diagBatch.push({ keyLabel, model: modelId, statusCode: extracted, testedAt: new Date().toISOString() });
       }
     }
+  }
+
+  if (aborted || externalSignal?.aborted) {
+    return null;
   }
 
   if (diagBatch.length > 0) {
@@ -1569,15 +1777,15 @@ export async function callGeminiSafe(
   }
 
   if (canSpendBudget(attemptCounter, 1)) {
-    const ghFallbackDirect = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'gpt-4o', { budget: attemptCounter });
+    const ghFallbackDirect = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'gpt-4o', { budget: attemptCounter, signal: externalSignal });
     if (ghFallbackDirect.text) {
       markProviderTestResult('github', true);
       return { text: ghFallbackDirect.text, modelId: 'github/models-failover' };
     }
   }
 
-  if (canSpendBudget(attemptCounter, 1)) {
-    const openFallback = await callOpenSourcePollinations(prompt, systemInstruction, { budget: attemptCounter });
+  if (canSpendBudget(attemptCounter, 1) && !externalSignal?.aborted) {
+    const openFallback = await callOpenSourcePollinations(prompt, systemInstruction, { budget: attemptCounter, signal: externalSignal });
     if (openFallback) {
       markProviderTestResult('opensource', true);
       return { text: openFallback, modelId: 'opensource/pollinations-failover' };
@@ -1593,8 +1801,10 @@ async function invokeSingleWorldProvider(
   systemInstruction: string | undefined,
   ai: GoogleGenAI | null,
   unavailableIds: Set<string>,
-  attemptCounter?: BudgetAttemptTracker
+  attemptCounter?: BudgetAttemptTracker,
+  externalSignal?: AbortSignal
 ): Promise<{ text: string; modelUsed: string; direct: boolean } | null> {
+  if (externalSignal?.aborted) return null;
   const openRouterKey = process.env.OPENROUTER_API_KEY;
   const isDynamicDiscovered = provider.startsWith('net:') || provider.includes('/');
   const dynamicSlug = provider.startsWith('net:') ? provider.slice(4) : provider;
@@ -1613,14 +1823,19 @@ async function invokeSingleWorldProvider(
           dynamicSlug,
           prompt,
           systemInstruction,
-          { 'X-Title': 'WhatsOmni AI' }
+          { 'X-Title': 'WhatsOmni AI' },
+          undefined,
+          externalSignal
         );
+        if (externalSignal?.aborted) return null;
         if (text) {
           markProviderTestResult(provider, true);
           return { text, modelUsed: `${dynamicSlug} (OpenRouter Live)`, direct: true };
         }
       }
-      markProviderTestResult(provider, false, 'Necesită OPENROUTER_API_KEY valid');
+      if (!externalSignal?.aborted) {
+        markProviderTestResult(provider, false, 'Necesită OPENROUTER_API_KEY valid');
+      }
       return null;
     }
 
@@ -1631,7 +1846,8 @@ async function invokeSingleWorldProvider(
         unavailableIds,
         prompt,
         systemInstruction,
-        attemptCounter
+        attemptCounter,
+        externalSignal
       );
       if (gem) {
         return { text: gem.text, modelUsed: gem.modelId, direct: !gem.modelId.includes('failover') };
@@ -1646,8 +1862,12 @@ async function invokeSingleWorldProvider(
         process.env.OPENAI_API_KEY,
         'gpt-4o-mini',
         prompt,
-        systemInstruction
+        systemInstruction,
+        undefined,
+        undefined,
+        externalSignal
       );
+      if (out.aborted || externalSignal?.aborted) return null;
       if (out.text) {
         markProviderTestResult('openai', true);
         return { text: out.text, modelUsed: 'OpenAI GPT-4o-mini', direct: true };
@@ -1659,7 +1879,8 @@ async function invokeSingleWorldProvider(
 
     if (provider === 'claude' && process.env.ANTHROPIC_API_KEY) {
       if (!tryReserveBudgetCall(attemptCounter, 1)) return null;
-      const out = await callAnthropicDirectDetailed(process.env.ANTHROPIC_API_KEY, prompt, systemInstruction);
+      const out = await callAnthropicDirectDetailed(process.env.ANTHROPIC_API_KEY, prompt, systemInstruction, externalSignal);
+      if (out.aborted || externalSignal?.aborted) return null;
       if (out.text) {
         markProviderTestResult('claude', true);
         return { text: out.text, modelUsed: 'Anthropic Claude 3.7 Sonnet', direct: true };
@@ -1676,8 +1897,12 @@ async function invokeSingleWorldProvider(
         process.env.DEEPSEEK_API_KEY,
         'deepseek-chat',
         prompt,
-        systemInstruction
+        systemInstruction,
+        undefined,
+        undefined,
+        externalSignal
       );
+      if (out.aborted || externalSignal?.aborted) return null;
       if (out.text) {
         markProviderTestResult('deepseek', true);
         return { text: out.text, modelUsed: 'DeepSeek Chat', direct: true };
@@ -1694,8 +1919,12 @@ async function invokeSingleWorldProvider(
         process.env.GROQ_API_KEY,
         'llama-3.3-70b-versatile',
         prompt,
-        systemInstruction
+        systemInstruction,
+        undefined,
+        undefined,
+        externalSignal
       );
+      if (out.aborted || externalSignal?.aborted) return null;
       if (out.text) {
         markProviderTestResult('groq', true);
         return { text: out.text, modelUsed: 'Meta Llama 3.3 70B (Groq)', direct: true };
@@ -1712,8 +1941,12 @@ async function invokeSingleWorldProvider(
         process.env.CEREBRAS_API_KEY,
         'llama-3.3-70b',
         prompt,
-        systemInstruction
+        systemInstruction,
+        undefined,
+        undefined,
+        externalSignal
       );
+      if (out.aborted || externalSignal?.aborted) return null;
       if (out.text) {
         markProviderTestResult('cerebras', true);
         return { text: out.text, modelUsed: 'Cerebras Llama 3.3 70B', direct: true };
@@ -1732,8 +1965,12 @@ async function invokeSingleWorldProvider(
           hfToken,
           'Qwen/Qwen2.5-72B-Instruct',
           prompt,
-          systemInstruction
+          systemInstruction,
+          undefined,
+          undefined,
+          externalSignal
         );
+        if (out.aborted || externalSignal?.aborted) return null;
         if (out.text) {
           markProviderTestResult('huggingface', true);
           return { text: out.text, modelUsed: 'Hugging Face (Qwen2.5-72B)', direct: true };
@@ -1753,8 +1990,12 @@ async function invokeSingleWorldProvider(
         process.env.MISTRAL_API_KEY,
         'mistral-large-latest',
         prompt,
-        systemInstruction
+        systemInstruction,
+        undefined,
+        undefined,
+        externalSignal
       );
+      if (out.aborted || externalSignal?.aborted) return null;
       if (out.text) {
         markProviderTestResult('mistral', true);
         return { text: out.text, modelUsed: 'Mistral Large', direct: true };
@@ -1771,8 +2012,12 @@ async function invokeSingleWorldProvider(
         process.env.XAI_API_KEY,
         'grok-3-mini',
         prompt,
-        systemInstruction
+        systemInstruction,
+        undefined,
+        undefined,
+        externalSignal
       );
+      if (out.aborted || externalSignal?.aborted) return null;
       if (out.text) {
         markProviderTestResult('xai', true);
         return { text: out.text, modelUsed: 'xAI Grok 3 Mini', direct: true };
@@ -1789,8 +2034,12 @@ async function invokeSingleWorldProvider(
         process.env.PERPLEXITY_API_KEY,
         'sonar',
         prompt,
-        systemInstruction
+        systemInstruction,
+        undefined,
+        undefined,
+        externalSignal
       );
+      if (out.aborted || externalSignal?.aborted) return null;
       if (out.text) {
         markProviderTestResult('perplexity', true);
         return { text: out.text, modelUsed: 'Perplexity Sonar', direct: true };
@@ -1807,8 +2056,12 @@ async function invokeSingleWorldProvider(
         process.env.DASHSCOPE_API_KEY,
         'qwen-plus',
         prompt,
-        systemInstruction
+        systemInstruction,
+        undefined,
+        undefined,
+        externalSignal
       );
+      if (out.aborted || externalSignal?.aborted) return null;
       if (out.text) {
         markProviderTestResult('qwen', true);
         return { text: out.text, modelUsed: 'qwen-plus (DashScope Direct)', direct: true };
@@ -1825,8 +2078,12 @@ async function invokeSingleWorldProvider(
         process.env.COHERE_API_KEY,
         'command-r-plus',
         prompt,
-        systemInstruction
+        systemInstruction,
+        undefined,
+        undefined,
+        externalSignal
       );
+      if (out.aborted || externalSignal?.aborted) return null;
       if (out.text) {
         markProviderTestResult('cohere', true);
         return { text: out.text, modelUsed: 'command-r-plus (Cohere Direct)', direct: true };
@@ -1857,8 +2114,11 @@ async function invokeSingleWorldProvider(
           orModel,
           prompt,
           systemInstruction,
-          { 'X-Title': 'WhatsOmni AI' }
+          { 'X-Title': 'WhatsOmni AI' },
+          provider,
+          externalSignal
         );
+        if (out.aborted || externalSignal?.aborted) return null;
         if (out.text) {
           markProviderTestResult(provider, true);
           return { text: out.text, modelUsed: `${orModel} (OpenRouter)`, direct: true };
@@ -1877,8 +2137,11 @@ async function invokeSingleWorldProvider(
         'openai/gpt-4o-mini',
         prompt,
         systemInstruction,
-        { 'X-Title': 'Alexia AI' }
+        { 'X-Title': 'Alexia AI' },
+        undefined,
+        externalSignal
       );
+      if (out.aborted || externalSignal?.aborted) return null;
       if (out.text) {
         markProviderTestResult('openrouter', true);
         return { text: out.text, modelUsed: 'OpenRouter (openai/gpt-4o-mini)', direct: true };
@@ -1889,7 +2152,8 @@ async function invokeSingleWorldProvider(
     }
 
     if (provider === 'github' && getAllGitHubTokens().length > 0) {
-      const gh = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'openai/gpt-4o-mini', { budget: attemptCounter });
+      const gh = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'openai/gpt-4o-mini', { budget: attemptCounter, signal: externalSignal });
+      if (gh.aborted || externalSignal?.aborted) return null;
       if (gh.text) {
         markProviderTestResult('github', true);
         return { text: gh.text, modelUsed: gh.modelUsed || 'GitHub Models AI', direct: true };
@@ -1902,7 +2166,8 @@ async function invokeSingleWorldProvider(
 
     if (provider === 'ollama') {
       if (!tryReserveBudgetCall(attemptCounter, 1)) return null;
-      const ol = await callOllamaApiDetailed(prompt, systemInstruction);
+      const ol = await callOllamaApiDetailed(prompt, systemInstruction, undefined, externalSignal);
+      if (ol.aborted || externalSignal?.aborted) return null;
       if (ol.text) {
         markProviderTestResult('ollama', true);
         return { text: ol.text, modelUsed: `Ollama (${process.env.OLLAMA_MODEL || 'llama3'})`, direct: true };
@@ -1913,7 +2178,8 @@ async function invokeSingleWorldProvider(
     }
 
     if (provider === 'opensource') {
-      const openOut = await callOpenSourcePollinationsDetailed(prompt, systemInstruction, { budget: attemptCounter });
+      const openOut = await callOpenSourcePollinationsDetailed(prompt, systemInstruction, { budget: attemptCounter, signal: externalSignal });
+      if (openOut.aborted || externalSignal?.aborted) return null;
       if (openOut.text) {
         return {
           text: openOut.text,
@@ -1933,8 +2199,12 @@ async function invokeSingleWorldProvider(
           museKey,
           'muse-api',
           prompt,
-          systemInstruction
+          systemInstruction,
+          undefined,
+          undefined,
+          externalSignal
         );
+        if (out.aborted || externalSignal?.aborted) return null;
         if (out.text) {
           markProviderTestResult('muse', true);
           return { text: out.text, modelUsed: 'Muse AI (Direct)', direct: true };
@@ -1947,12 +2217,15 @@ async function invokeSingleWorldProvider(
       return null;
     }
   } catch (err: any) {
+    if (externalSignal?.aborted) return null;
     const code = extractErrorCodeFromMessage(err?.message);
     markProviderTestResult(provider, false, err?.message || 'Eroare apel', code);
     return null;
   }
 
-  markProviderTestResult(provider, false, 'Cheie API neconfigurată', 'neconfigurat');
+  if (!externalSignal?.aborted) {
+    markProviderTestResult(provider, false, 'Cheie API neconfigurată', 'neconfigurat');
+  }
   return null;
 }
 
@@ -1964,20 +2237,42 @@ export async function runWorldAiSwarm(params: {
   unavailableIds: Set<string>;
   compactMode?: boolean;
   maxBudgetCalls?: number;
+  signal?: AbortSignal;
+  attemptTracker?: BudgetAttemptTracker;
 }): Promise<WorldAiResult> {
   const start = Date.now();
-  const { prompt, provider = 'swarm', systemInstruction, ai, unavailableIds, compactMode = false, maxBudgetCalls } = params;
+  const { prompt, provider = 'swarm', systemInstruction, ai, unavailableIds, compactMode = false, maxBudgetCalls, signal, attemptTracker } = params;
+
+  if (signal?.aborted) {
+    const abortErr: any = new Error('Apel AI oprit la Pauză.');
+    abortErr.aborted = true;
+    abortErr.attemptedCalls = attemptTracker?.count || 0;
+    throw abortErr;
+  }
 
   if (provider !== 'swarm' && provider !== 'world_council') {
-    const single = await invokeSingleWorldProvider(provider, prompt, systemInstruction, ai, unavailableIds);
+    const singleTracker: BudgetAttemptTracker = attemptTracker || {
+      count: 0,
+      limit: typeof maxBudgetCalls === 'number' ? Math.max(0, Math.floor(maxBudgetCalls)) : undefined,
+    };
+    const single = await invokeSingleWorldProvider(provider, prompt, systemInstruction, ai, unavailableIds, singleTracker, signal);
+    if (signal?.aborted) {
+      const abortErr: any = new Error('Apel AI oprit la Pauză.');
+      abortErr.aborted = true;
+      abortErr.attemptedCalls = singleTracker.count;
+      throw abortErr;
+    }
     if (!single) {
-      throw new Error(`Motorul ${provider} nu a putut genera un răspuns momentan.`);
+      const failErr: any = new Error(`Motorul ${provider} nu a putut genera un răspuns momentan.`);
+      failErr.attemptedCalls = singleTracker.count;
+      throw failErr;
     }
     return {
       text: single.text,
       modelUsed: single.modelUsed,
       routedVia: single.direct ? 'direct' : 'universal-router',
       enginesUsed: [single.modelUsed],
+      attemptedCalls: singleTracker.count,
       durationMs: Date.now() - start,
     };
   }
@@ -2000,21 +2295,35 @@ export async function runWorldAiSwarm(params: {
     { id: 'mistral', label: 'Mistral Large', role: 'Claritate în Română', configured: Boolean(process.env.MISTRAL_API_KEY || hasOpenRouter) },
     { id: 'xai', label: 'xAI Grok', role: 'Verificare Directă', configured: Boolean(process.env.XAI_API_KEY || hasOpenRouter) },
     { id: 'perplexity', label: 'Perplexity Sonar', role: 'Cercetare Web Live', configured: Boolean(process.env.PERPLEXITY_API_KEY || hasOpenRouter) },
-    { id: 'qwen', label: 'Alibaba Qwen 2.5', role: 'Inginerie Multilingvă', configured: Boolean(process.env.DASHSCOPE_API_KEY || hasOpenRouter) },
-    { id: 'cohere', label: 'Cohere Command A', role: 'Sinteză RAG', configured: Boolean(process.env.COHERE_API_KEY || hasOpenRouter) },
+    {
+      id: 'qwen',
+      label: process.env.DASHSCOPE_API_KEY ? 'Alibaba Qwen (qwen-plus)' : 'Alibaba Qwen (qwen/qwen-2.5-72b-instruct)',
+      role: 'Inginerie Multilingvă',
+      configured: Boolean(process.env.DASHSCOPE_API_KEY || hasOpenRouter),
+    },
+    {
+      id: 'cohere',
+      label: process.env.COHERE_API_KEY ? 'Cohere (command-r-plus)' : 'Cohere (cohere/command-r-plus)',
+      role: 'Sinteză RAG',
+      configured: Boolean(process.env.COHERE_API_KEY || hasOpenRouter),
+    },
     { id: 'muse', label: 'Muse AI', role: 'Stil & Creativitate', configured: Boolean(process.env.MUSE_API_KEY || process.env.META_MUSE_TOKEN) },
   ];
 
   const councilTaskFactories: Array<() => Promise<CouncilOpinion | null>> = [];
-  const swarmAttemptCounter: BudgetAttemptTracker = {
+  const limitCap = typeof maxBudgetCalls === 'number' ? Math.max(0, Math.floor(maxBudgetCalls)) : undefined;
+  const swarmAttemptCounter: BudgetAttemptTracker = attemptTracker || {
     count: 0,
-    limit: typeof maxBudgetCalls === 'number' ? Math.max(0, Math.floor(maxBudgetCalls)) : undefined,
+    limit: limitCap,
   };
+  if (typeof limitCap === 'number' && swarmAttemptCounter.limit === undefined) {
+    swarmAttemptCounter.limit = limitCap;
+  }
 
   for (const ext of directCandidates.filter((c) => c.configured)) {
     councilTaskFactories.push(() => {
       const t0 = Date.now();
-      return invokeSingleWorldProvider(ext.id, prompt, systemInstruction, ai, unavailableIds, swarmAttemptCounter)
+      return invokeSingleWorldProvider(ext.id, prompt, systemInstruction, ai, unavailableIds, swarmAttemptCounter, signal)
         .then((res) =>
           res
             ? {
@@ -2058,7 +2367,7 @@ export async function runWorldAiSwarm(params: {
     for (const node of specialistNodes) {
       councilTaskFactories.push(() => {
         const t0 = Date.now();
-        return callGeminiSafe(ai, [node.model, ...GEMINI_TEXT_MODELS], unavailableIds, prompt, node.sys, swarmAttemptCounter)
+        return callGeminiSafe(ai, [node.model, ...GEMINI_TEXT_MODELS], unavailableIds, prompt, node.sys, swarmAttemptCounter, signal)
           .then((res) =>
             res
               ? {
@@ -2084,7 +2393,7 @@ export async function runWorldAiSwarm(params: {
         callOpenSourcePollinationsDetailed(
           prompt,
           'Răspunde scurt și la obiect în limba română (maxim 2-3 fraze) cu un punct de vedere practic.',
-          { budget: swarmAttemptCounter }
+          { budget: swarmAttemptCounter, signal }
         )
           .then((out) =>
             out.text
@@ -2100,9 +2409,10 @@ export async function runWorldAiSwarm(params: {
               : null
           )
           .catch(() => null),
-        new Promise<null>((resolve) =>
-          setTimeout(() => resolve(null), 4500)
-        ),
+        new Promise<null>((resolve) => {
+          const t = setTimeout(() => resolve(null), 4500);
+          signal?.addEventListener('abort', () => { clearTimeout(t); resolve(null); }, { once: true });
+        }),
       ]);
     });
   }
@@ -2126,20 +2436,32 @@ export async function runWorldAiSwarm(params: {
 
   const settled = await Promise.allSettled(councilTasks);
   let attemptedCalls = swarmAttemptCounter.count;
+  if (signal?.aborted) {
+    const abortErr: any = new Error('Apel AI oprit la Pauză.');
+    abortErr.aborted = true;
+    abortErr.attemptedCalls = Math.max(0, attemptedCalls);
+    throw abortErr;
+  }
   const opinions: CouncilOpinion[] = settled
     .map((r) => (r.status === 'fulfilled' ? r.value : null))
     .filter((x): x is CouncilOpinion => Boolean(x && x.text));
 
   if (opinions.length === 0) {
     let fallbackEmergency: string | null = null;
-    if (canSpendBudget(swarmAttemptCounter, 1)) {
-      const ghEmergency = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'gpt-4o', { budget: swarmAttemptCounter });
+    if (canSpendBudget(swarmAttemptCounter, 1) && !signal?.aborted) {
+      const ghEmergency = await callGitHubModelsDirectOnly(prompt, systemInstruction, 'gpt-4o', { budget: swarmAttemptCounter, signal });
       fallbackEmergency = ghEmergency.text;
-      if (!fallbackEmergency && canSpendBudget(swarmAttemptCounter, 1)) {
-        const openEmerg = await callOpenSourcePollinationsDetailed(prompt, systemInstruction, { budget: swarmAttemptCounter });
+      if (!fallbackEmergency && canSpendBudget(swarmAttemptCounter, 1) && !signal?.aborted) {
+        const openEmerg = await callOpenSourcePollinationsDetailed(prompt, systemInstruction, { budget: swarmAttemptCounter, signal });
         fallbackEmergency = openEmerg.text;
       }
       attemptedCalls = swarmAttemptCounter.count;
+    }
+    if (signal?.aborted) {
+      const abortErr: any = new Error('Apel AI oprit la Pauză.');
+      abortErr.aborted = true;
+      abortErr.attemptedCalls = Math.max(0, attemptedCalls);
+      throw abortErr;
     }
     if (fallbackEmergency) {
       return {
@@ -2169,7 +2491,7 @@ export async function runWorldAiSwarm(params: {
   }
 
   // Synthesize consensus answer combining all gathered AI opinions only when budget allows
-  const canSynthesize = canSpendBudget(swarmAttemptCounter, 1);
+  const canSynthesize = canSpendBudget(swarmAttemptCounter, 1) && !signal?.aborted;
   const synthesisInput = opinions
     .map((op, i) => `[${i + 1}. ${op.providerName} · ${op.role}]: ${op.text}`)
     .join('\n\n');
@@ -2186,9 +2508,16 @@ export async function runWorldAiSwarm(params: {
       unavailableIds,
       `Întrebare / Mesaj original: "${prompt}"\n\nAnalize de la motoarele Consiliului:\n${synthesisInput}\n\nFormulează sinteza finală optimă:`,
       synthSys,
-      swarmAttemptCounter
+      swarmAttemptCounter,
+      signal
     );
     attemptedCalls = swarmAttemptCounter.count;
+    if (signal?.aborted) {
+      const abortErr: any = new Error('Apel AI oprit la Pauză.');
+      abortErr.aborted = true;
+      abortErr.attemptedCalls = Math.max(0, attemptedCalls);
+      throw abortErr;
+    }
     finalText = synthRes?.text || opinions[0].text;
   }
   const enginesUsed = opinions.map((o) => o.providerName);
@@ -2220,7 +2549,8 @@ export interface RotationCandidate {
 export async function executeAiRotationChain(
   candidates: RotationCandidate[],
   cooldownDurationMs: number = 60_000,
-  maxBudgetCalls?: number
+  maxBudgetCalls?: number,
+  signal?: AbortSignal
 ): Promise<{
   ok: true;
   text: string;
@@ -2230,11 +2560,16 @@ export async function executeAiRotationChain(
   attemptsLog: Array<{ providerId: string; status?: number; error?: string }>;
 } | {
   ok: false;
+  aborted?: boolean;
   attemptedCalls: number;
   attemptsLog: Array<{ providerId: string; status?: number; error?: string }>;
 }> {
   let lastAttemptsLog: Array<{ providerId: string; status?: number; error?: string }> = [];
   let totalAttemptedCalls = 0;
+
+  if (signal?.aborted) {
+    return { ok: false, aborted: true, attemptedCalls: 0, attemptsLog: [{ providerId: 'abort', error: 'Anulat la Pauză' }] };
+  }
 
   if (typeof maxBudgetCalls === 'number' && maxBudgetCalls <= 0) {
     return {
@@ -2248,6 +2583,9 @@ export async function executeAiRotationChain(
   const attemptsLog: Array<{ providerId: string; status?: number; error?: string }> = [];
 
   for (const cand of candidates) {
+    if (signal?.aborted) {
+      return { ok: false, aborted: true, attemptedCalls: totalAttemptedCalls, attemptsLog };
+    }
     if (typeof maxBudgetCalls === 'number' && totalAttemptedCalls >= maxBudgetCalls) {
       break;
     }
@@ -2273,6 +2611,9 @@ export async function executeAiRotationChain(
       const out = await cand.execute(remainingBudget);
       const callCount = Math.max(0, Number(out.attemptedCalls ?? 1));
       totalAttemptedCalls += callCount;
+      if (signal?.aborted) {
+        return { ok: false, aborted: true, attemptedCalls: totalAttemptedCalls, attemptsLog };
+      }
       if (out.text && out.text.trim()) {
         markProviderTestResult(cand.id, true);
         return {
@@ -2312,6 +2653,9 @@ export async function executeAiRotationChain(
     } catch (err: any) {
       const errCallCount = Math.max(0, Number(err?.attemptedCalls ?? 1));
       totalAttemptedCalls += errCallCount;
+      if (signal?.aborted || err?.aborted || err?.name === 'AbortError') {
+        return { ok: false, aborted: true, attemptedCalls: totalAttemptedCalls, attemptsLog };
+      }
       const msg = sanitizeProviderError(err?.message || String(err));
       const codeMatch = msg.match(/\b(400|401|402|403|429|404)\b/);
       const extractedCode = codeMatch ? `HTTP ${codeMatch[1]}` : (msg.toLowerCase().includes('timeout') ? 'timeout' : 'eșuat');
@@ -2351,12 +2695,19 @@ export async function runSingleAiReply(params: {
   maxBudgetCalls?: number;
   profile?: RoutingProfileName;
   preferredProviderId?: string;
+  signal?: AbortSignal;
 }): Promise<WorldAiResult> {
   const start = Date.now();
-  const { prompt, systemInstruction, ai, maxBudgetCalls, preferredProviderId } = params;
+  const { prompt, systemInstruction, ai, maxBudgetCalls, preferredProviderId, signal } = params;
   const profile: RoutingProfileName = params.profile || 'rapid';
   const cleanPrompt = redactSecretsBeforeAi(prompt);
   const cleanSys = systemInstruction ? redactSecretsBeforeAi(systemInstruction) : undefined;
+  if (signal?.aborted) {
+    const abortErr: any = new Error('Apel AI oprit la Pauză.');
+    abortErr.aborted = true;
+    abortErr.attemptedCalls = 0;
+    throw abortErr;
+  }
 
   const geminiModelsOrder =
     profile === 'destept' ? ['gemini-3.8-flash', 'gemini-3.5-flash-lite'] : [...GEMINI_TEXT_MODELS];
@@ -2412,8 +2763,10 @@ export async function runSingleAiReply(params: {
 
         for (const { client, key, keyLabel } of clientEntries) {
           const keyVal = key || 'default';
+          if (signal?.aborted) break;
           if (typeof remainingBudget === 'number' && gemAttempts >= remainingBudget) break;
           for (const modelId of modelsToTry) {
+            if (signal?.aborted) break;
             if (!isKeyAvailable('gemini', modelId, keyVal)) {
               diagBatch.push({ keyLabel, model: modelId, statusCode: 'pauză 429', testedAt: new Date().toISOString() });
               continue;
@@ -2421,11 +2774,7 @@ export async function runSingleAiReply(params: {
             if (typeof remainingBudget === 'number' && gemAttempts >= remainingBudget) break;
             gemAttempts++;
             try {
-              const res = await client.models.generateContent({
-                model: modelId,
-                contents: cleanPrompt,
-                config: cleanSys ? { systemInstruction: cleanSys } : undefined,
-              });
+              const res = await callGeminiWithAbort(client, modelId, cleanPrompt, cleanSys, signal);
               recordKeyUsage('gemini', modelId, keyVal, estimateTokensFromStrings(cleanPrompt, res.text || ''));
               if (res.text && res.text.trim()) {
                 diagBatch.push({ keyLabel, model: modelId, statusCode: 'HTTP 200', testedAt: new Date().toISOString() });
@@ -2433,9 +2782,12 @@ export async function runSingleAiReply(params: {
                 return { text: res.text.trim(), modelUsed: modelId, attemptedCalls: gemAttempts };
               }
             } catch (err: any) {
+              recordKeyUsage('gemini', modelId, keyVal, estimateTokensFromStrings(cleanPrompt, ''));
+              if (signal?.aborted || err?.aborted || err?.name === 'AbortError') {
+                return { text: null, modelUsed: modelId, error: 'Anulat la Pauză', attemptedCalls: gemAttempts };
+              }
               const msg = String(err?.message || err);
               const statusNum = Number(err?.status || err?.code || 0);
-              recordKeyUsage('gemini', modelId, keyVal, estimateTokensFromStrings(cleanPrompt, ''));
               lastModelFailed = modelId;
               if (
                 statusNum === 429 ||
@@ -2485,7 +2837,7 @@ export async function runSingleAiReply(params: {
             }
           }
         }
-        if (diagBatch.length > 0) {
+        if (diagBatch.length > 0 && !signal?.aborted) {
           lastGeminiDiagnostics = [...lastGeminiDiagnostics, ...diagBatch].slice(-20);
         }
         return { text: null, modelUsed: lastModelFailed, status: lastStatus, error: lastError, attemptedCalls: gemAttempts };
@@ -2498,7 +2850,7 @@ export async function runSingleAiReply(params: {
       id: 'github',
       configured: getAllGitHubTokens().length > 0,
       execute: async (remainingBudget) => {
-        const gh = await callGitHubModelsDirectOnly(cleanPrompt, cleanSys, 'gpt-4o', { maxBudgetCalls: remainingBudget });
+        const gh = await callGitHubModelsDirectOnly(cleanPrompt, cleanSys, 'gpt-4o', { maxBudgetCalls: remainingBudget, signal });
         const ghAttempts = Math.max(0, gh.attemptedCalls ?? gh.diagnostics?.length ?? 0);
         if (gh.text) {
           return { text: gh.text, modelUsed: gh.modelUsed || 'GitHub Models AI', attemptedCalls: Math.max(1, ghAttempts) };
@@ -2523,13 +2875,16 @@ export async function runSingleAiReply(params: {
           'openai/gpt-4o-mini',
           cleanPrompt,
           cleanSys,
-          { 'X-Title': 'Alexia AI' }
+          { 'X-Title': 'Alexia AI' },
+          undefined,
+          signal
         );
         return {
           text: out.text,
           modelUsed: 'OpenRouter (openai/gpt-4o-mini)',
           status: out.status,
           error: out.error,
+          attemptedCalls: out.attemptedCalls ?? 1,
         };
       },
     },
@@ -2537,12 +2892,13 @@ export async function runSingleAiReply(params: {
       id: 'ollama',
       configured: Boolean(process.env.OLLAMA_HOST && process.env.OLLAMA_HOST.trim()),
       execute: async () => {
-        const out = await callOllamaApiDetailed(cleanPrompt, cleanSys);
+        const out = await callOllamaApiDetailed(cleanPrompt, cleanSys, undefined, signal);
         return {
           text: out.text,
           modelUsed: `Ollama (${process.env.OLLAMA_MODEL || 'llama3'})`,
           status: out.status,
           error: out.error,
+          attemptedCalls: out.attemptedCalls ?? 1,
         };
       },
     },
@@ -2555,13 +2911,17 @@ export async function runSingleAiReply(params: {
           process.env.GROQ_API_KEY,
           'llama-3.3-70b-versatile',
           cleanPrompt,
-          cleanSys
+          cleanSys,
+          undefined,
+          undefined,
+          signal
         );
         return {
           text: out.text,
           modelUsed: 'Meta Llama 3.3 70B (Groq)',
           status: out.status,
           error: out.error,
+          attemptedCalls: out.attemptedCalls ?? 1,
         };
       },
     },
@@ -2574,13 +2934,17 @@ export async function runSingleAiReply(params: {
           process.env.CEREBRAS_API_KEY,
           'llama-3.3-70b',
           cleanPrompt,
-          cleanSys
+          cleanSys,
+          undefined,
+          undefined,
+          signal
         );
         return {
           text: out.text,
           modelUsed: 'Cerebras Llama 3.3 70B',
           status: out.status,
           error: out.error,
+          attemptedCalls: out.attemptedCalls ?? 1,
         };
       },
     },
@@ -2594,13 +2958,17 @@ export async function runSingleAiReply(params: {
           hfToken,
           'Qwen/Qwen2.5-72B-Instruct',
           cleanPrompt,
-          cleanSys
+          cleanSys,
+          undefined,
+          undefined,
+          signal
         );
         return {
           text: out.text,
           modelUsed: 'Hugging Face (Qwen2.5-72B)',
           status: out.status,
           error: out.error,
+          attemptedCalls: out.attemptedCalls ?? 1,
         };
       },
     },
@@ -2613,21 +2981,25 @@ export async function runSingleAiReply(params: {
           process.env.OPENAI_API_KEY,
           'gpt-4o-mini',
           cleanPrompt,
-          cleanSys
+          cleanSys,
+          undefined,
+          undefined,
+          signal
         );
-        return { text: out.text, modelUsed: 'OpenAI GPT-4o-mini', status: out.status, error: out.error };
+        return { text: out.text, modelUsed: 'OpenAI GPT-4o-mini', status: out.status, error: out.error, attemptedCalls: out.attemptedCalls ?? 1 };
       },
     },
     {
       id: 'claude',
       configured: Boolean(process.env.ANTHROPIC_API_KEY),
       execute: async () => {
-        const out = await callAnthropicDirectDetailed(process.env.ANTHROPIC_API_KEY!, cleanPrompt, cleanSys);
+        const out = await callAnthropicDirectDetailed(process.env.ANTHROPIC_API_KEY!, cleanPrompt, cleanSys, signal);
         return {
           text: out.text,
           modelUsed: 'Anthropic Claude 3.7 Sonnet',
           status: out.status,
           error: out.error,
+          attemptedCalls: out.attemptedCalls ?? 1,
         };
       },
     },
@@ -2640,9 +3012,12 @@ export async function runSingleAiReply(params: {
           process.env.DEEPSEEK_API_KEY,
           'deepseek-chat',
           cleanPrompt,
-          cleanSys
+          cleanSys,
+          undefined,
+          undefined,
+          signal
         );
-        return { text: out.text, modelUsed: 'DeepSeek Chat', status: out.status, error: out.error };
+        return { text: out.text, modelUsed: 'DeepSeek Chat', status: out.status, error: out.error, attemptedCalls: out.attemptedCalls ?? 1 };
       },
     },
     {
@@ -2654,9 +3029,12 @@ export async function runSingleAiReply(params: {
           process.env.MISTRAL_API_KEY,
           'mistral-large-latest',
           cleanPrompt,
-          cleanSys
+          cleanSys,
+          undefined,
+          undefined,
+          signal
         );
-        return { text: out.text, modelUsed: 'Mistral Large', status: out.status, error: out.error };
+        return { text: out.text, modelUsed: 'Mistral Large', status: out.status, error: out.error, attemptedCalls: out.attemptedCalls ?? 1 };
       },
     },
     {
@@ -2668,16 +3046,19 @@ export async function runSingleAiReply(params: {
           process.env.XAI_API_KEY,
           'grok-3-mini',
           cleanPrompt,
-          cleanSys
+          cleanSys,
+          undefined,
+          undefined,
+          signal
         );
-        return { text: out.text, modelUsed: 'xAI Grok 3 Mini', status: out.status, error: out.error };
+        return { text: out.text, modelUsed: 'xAI Grok 3 Mini', status: out.status, error: out.error, attemptedCalls: out.attemptedCalls ?? 1 };
       },
     },
     {
       id: 'opensource',
       configured: true,
       execute: async (remainingBudget) => {
-        const out = await callPollinationsDirectDetailed(cleanPrompt, cleanSys, { maxBudgetCalls: remainingBudget });
+        const out = await callPollinationsDirectDetailed(cleanPrompt, cleanSys, { maxBudgetCalls: remainingBudget, signal });
         return {
           text: out.text,
           modelUsed: 'Pollinations Text (Fără cheie)',
@@ -2725,13 +3106,25 @@ export async function runSingleAiReply(params: {
     : orderedFromChain;
 
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let abortListener: (() => void) | undefined;
   try {
     const res = await Promise.race([
-      executeAiRotationChain(candidates, 90_000, maxBudgetCalls),
+      executeAiRotationChain(candidates, 90_000, maxBudgetCalls, signal),
       new Promise<null>((resolve) => {
         timer = setTimeout(() => resolve(null), 90_000);
+        if (signal) {
+          abortListener = () => resolve(null);
+          signal.addEventListener('abort', abortListener, { once: true });
+        }
       }),
     ]);
+
+    if (signal?.aborted || (res && !res.ok && (res as any).aborted)) {
+      const abortErr: any = new Error('Apel AI oprit la Pauză.');
+      abortErr.aborted = true;
+      abortErr.attemptedCalls = Math.max(0, res?.attemptedCalls ?? 0);
+      throw abortErr;
+    }
 
     if (!res || !res.ok) {
       const lastAttempt = res && !res.ok && res.attemptsLog.length > 0
@@ -2777,6 +3170,7 @@ export async function runSingleAiReply(params: {
     };
   } finally {
     if (timer) clearTimeout(timer);
+    if (signal && abortListener) signal.removeEventListener('abort', abortListener);
   }
 }
 
@@ -2872,8 +3266,9 @@ export async function runAutonomousAiCouncilReview(params: {
   ai: GoogleGenAI | null;
   unavailableIds: Set<string>;
   maxBudgetCalls?: number;
-}): Promise<AutonomousCouncilReviewOutput> {
-  const { diagnosisContext, ai, unavailableIds, maxBudgetCalls } = params;
+  signal?: AbortSignal;
+}): Promise<AutonomousCouncilReviewOutput & { aborted?: boolean }> {
+  const { diagnosisContext, ai, unavailableIds, maxBudgetCalls, signal } = params;
   const safeDiagnosisContext = redactSecretsBeforeAi(diagnosisContext);
 
   const desteptOrder = getProfileProviderOrder('destept');
@@ -2916,9 +3311,13 @@ NU inventa scoruri sau succese false.`;
   let proposerIdUsed = '';
   let proposalRaw: string | null = null;
 
-  const councilAttemptCounter = { count: 0 };
+  const councilAttemptCounter: BudgetAttemptTracker = {
+    count: 0,
+    limit: typeof maxBudgetCalls === 'number' ? Math.max(0, Math.floor(maxBudgetCalls)) : undefined,
+  };
 
   for (const eng of configuredEngines) {
+    if (signal?.aborted) break;
     if (typeof maxBudgetCalls === 'number' && totalAiCallsAttempted >= maxBudgetCalls) {
       break;
     }
@@ -2945,17 +3344,22 @@ NU inventa scoruri sau succese false.`;
       'Analist tehnic onest pentru Alexia. Răspunzi strict JSON valid fără markdown.',
       ai,
       unavailableIds,
-      councilAttemptCounter
+      councilAttemptCounter,
+      signal
     );
     const res =
       eng.id === 'opensource'
         ? await Promise.race([
             invPromise,
-            new Promise<null>((resolve) => setTimeout(() => resolve(null), 4500)),
+            new Promise<null>((resolve) => {
+              const t = setTimeout(() => resolve(null), 4500);
+              signal?.addEventListener('abort', () => { clearTimeout(t); resolve(null); }, { once: true });
+            }),
           ])
         : await invPromise;
-    const delta = Math.max(1, councilAttemptCounter.count - beforeCount);
+    const delta = Math.max(0, councilAttemptCounter.count - beforeCount);
     totalAiCallsAttempted += delta;
+    if (signal?.aborted) break;
     const dur = Date.now() - t0;
     if (res?.text) {
       participatingEngines.push(res.modelUsed);
@@ -2993,7 +3397,7 @@ NU inventa scoruri sau succese false.`;
   let reviewReason = 'Niciun al doilea motor AI configurat nu a răspuns pentru verificare încrucișată.';
   let reviewerIdUsed = '';
 
-  if (proposalRaw) {
+  if (proposalRaw && !signal?.aborted) {
     const reviewerPrompt = `Ești Reviewer (Verificator Independent) în Consiliul AI Alexia.
 Verifică propunerea tehnică de mai jos față de starea sistemului:
 Stare sistem:
@@ -3007,6 +3411,7 @@ Returnează STRICT JSON valid:
 {"verdict":"APROB"|"RESPING","reason":"maxim 2 fraze concise"}`;
 
     for (const eng of configuredEngines) {
+      if (signal?.aborted) break;
       if (typeof maxBudgetCalls === 'number' && totalAiCallsAttempted >= maxBudgetCalls) {
         break;
       }
@@ -3019,13 +3424,21 @@ Returnează STRICT JSON valid:
         'Verificator independent de cod și logică. Răspunzi strict JSON.',
         ai,
         unavailableIds,
-        councilAttemptCounter
+        councilAttemptCounter,
+        signal
       );
       const rev =
         eng.id === 'opensource'
-          ? await Promise.race([revPromise, new Promise<null>((resolve) => setTimeout(() => resolve(null), 4500))])
+          ? await Promise.race([
+              revPromise,
+              new Promise<null>((resolve) => {
+                const t = setTimeout(() => resolve(null), 4500);
+                signal?.addEventListener('abort', () => { clearTimeout(t); resolve(null); }, { once: true });
+              }),
+            ])
           : await revPromise;
-      totalAiCallsAttempted += Math.max(1, councilAttemptCounter.count - beforeRev);
+      totalAiCallsAttempted += Math.max(0, councilAttemptCounter.count - beforeRev);
+      if (signal?.aborted) break;
       if (rev?.text) {
         reviewerEngine = rev.modelUsed;
         reviewerIdUsed = eng.id;
@@ -3057,8 +3470,12 @@ Returnează STRICT JSON valid:
   let safetySummary = 'Verificare statică de securitate (secrete/căi) fără al treilea AI liber.';
   let langCheckerEngine = proposerIdUsed ? proposerEngine : 'reguli locale';
 
-  if (proposalRaw) {
+  if (proposalRaw && !signal?.aborted) {
     for (const eng of configuredEngines) {
+      if (signal?.aborted) break;
+      if (typeof maxBudgetCalls === 'number' && totalAiCallsAttempted >= maxBudgetCalls) {
+        break;
+      }
       if (eng.id === proposerIdUsed || eng.id === reviewerIdUsed) continue;
       if (isProviderInCooldown(eng.id)) continue;
       const beforeSaf = councilAttemptCounter.count;
@@ -3068,13 +3485,21 @@ Returnează STRICT JSON valid:
         'Auditor de siguranță și calitate în română.',
         ai,
         unavailableIds,
-        councilAttemptCounter
+        councilAttemptCounter,
+        signal
       );
       const saf =
         eng.id === 'opensource'
-          ? await Promise.race([safPromise, new Promise<null>((resolve) => setTimeout(() => resolve(null), 4500))])
+          ? await Promise.race([
+              safPromise,
+              new Promise<null>((resolve) => {
+                const t = setTimeout(() => resolve(null), 4500);
+                signal?.addEventListener('abort', () => { clearTimeout(t); resolve(null); }, { once: true });
+              }),
+            ])
           : await safPromise;
-      totalAiCallsAttempted += Math.max(1, councilAttemptCounter.count - beforeSaf);
+      totalAiCallsAttempted += Math.max(0, councilAttemptCounter.count - beforeSaf);
+      if (signal?.aborted) break;
       if (saf?.text) {
         safetyCheckerEngine = saf.modelUsed;
         safetySummary = saf.text.trim().slice(0, 220);
@@ -3101,6 +3526,7 @@ Returnează STRICT JSON valid:
     participatingEngines: Array.from(new Set(participatingEngines)),
     totalAiCallsAttempted,
     failedAiCallsCount,
+    aborted: Boolean(signal?.aborted),
   };
 }
 

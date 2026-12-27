@@ -580,6 +580,174 @@ export function pinnedHttpRequest(
   });
 }
 
+export interface SafePublicBinaryFetchResult {
+  ok: boolean;
+  blocked?: boolean;
+  status: number;
+  finalUrl: string;
+  contentType: string;
+  headers: Headers;
+  buffer: Buffer;
+  truncated: boolean;
+  pinnedAddress?: string;
+  error?: string;
+}
+
+export async function fetchSafePublicBinaryWithPinning(
+  rawUrl: string,
+  options: {
+    headers?: Record<string, string>;
+    timeoutMs?: number;
+    maxBytes?: number;
+    maxRedirects?: number;
+    dnsLookupFn?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+    requestFn?: typeof pinnedHttpRequest;
+  } = {}
+): Promise<SafePublicBinaryFetchResult> {
+  const dnsLookupFn = options.dnsLookupFn || defaultDnsLookup;
+  const doPinnedRequest = options.requestFn || pinnedHttpRequest;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const maxBytes = options.maxBytes ?? 10 * 1024 * 1024;
+  const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
+  const baseHeaders: Record<string, string> = {
+    'User-Agent': 'AlexiaMediaProxy/1.0',
+    Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+    ...(options.headers || {}),
+  };
+
+  let currentUrl = String(rawUrl || '').trim();
+  const visited = new Set<string>();
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const check = await validateSafePublicUrl(currentUrl, dnsLookupFn);
+    if (!check.ok || !check.url || !check.resolvedRecords || check.resolvedRecords.length === 0) {
+      return {
+        ok: false,
+        blocked: true,
+        status: 403,
+        finalUrl: currentUrl,
+        contentType: '',
+        headers: new Headers(),
+        buffer: Buffer.alloc(0),
+        truncated: false,
+        error: check.reason || 'URL blocat din motive de securitate',
+      };
+    }
+
+    const normalizedUrl = check.url.toString();
+    const pinnedRecord = check.resolvedRecords[0];
+    if (visited.has(normalizedUrl)) {
+      return {
+        ok: false,
+        blocked: true,
+        status: 400,
+        finalUrl: normalizedUrl,
+        contentType: '',
+        headers: new Headers(),
+        buffer: Buffer.alloc(0),
+        truncated: false,
+        error: 'Buclă de redirecționări detectată',
+      };
+    }
+    visited.add(normalizedUrl);
+
+    const reqHeaders = {
+      ...baseHeaders,
+      Referer: baseHeaders.Referer || `${check.url.protocol}//${check.url.host}/`,
+    };
+
+    const pinnedRes = await doPinnedRequest(check.url, pinnedRecord, reqHeaders, timeoutMs, maxBytes);
+
+    if (pinnedRes.status >= 300 && pinnedRes.status < 400) {
+      const location = pinnedRes.headers.get('location');
+      if (!location) {
+        return {
+          ok: false,
+          status: pinnedRes.status,
+          finalUrl: normalizedUrl,
+          contentType: '',
+          headers: pinnedRes.headers,
+          buffer: Buffer.alloc(0),
+          truncated: false,
+          pinnedAddress: pinnedRecord.address,
+          error: `HTTP ${pinnedRes.status} fără header Location`,
+        };
+      }
+      if (hop === maxRedirects) {
+        return {
+          ok: false,
+          blocked: true,
+          status: 400,
+          finalUrl: normalizedUrl,
+          contentType: '',
+          headers: pinnedRes.headers,
+          buffer: Buffer.alloc(0),
+          truncated: false,
+          pinnedAddress: pinnedRecord.address,
+          error: 'Prea multe redirecționări',
+        };
+      }
+      try {
+        currentUrl = new URL(location, normalizedUrl).toString();
+      } catch {
+        return {
+          ok: false,
+          blocked: true,
+          status: 400,
+          finalUrl: normalizedUrl,
+          contentType: '',
+          headers: pinnedRes.headers,
+          buffer: Buffer.alloc(0),
+          truncated: false,
+          pinnedAddress: pinnedRecord.address,
+          error: 'URL de redirecționare invalid',
+        };
+      }
+      continue;
+    }
+
+    const contentType = String(pinnedRes.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    const contentLength = Number(pinnedRes.headers.get('content-length') || 0);
+    if (pinnedRes.truncated || (Number.isFinite(contentLength) && contentLength > maxBytes) || pinnedRes.buffer.length > maxBytes) {
+      return {
+        ok: false,
+        status: 413,
+        finalUrl: normalizedUrl,
+        contentType,
+        headers: pinnedRes.headers,
+        buffer: Buffer.alloc(0),
+        truncated: true,
+        pinnedAddress: pinnedRecord.address,
+        error: `Imagine prea mare (depășește limita de ${Math.round(maxBytes / (1024 * 1024))}MB).`,
+      };
+    }
+
+    return {
+      ok: pinnedRes.ok,
+      status: pinnedRes.status,
+      finalUrl: normalizedUrl,
+      contentType,
+      headers: pinnedRes.headers,
+      buffer: pinnedRes.buffer,
+      truncated: false,
+      pinnedAddress: pinnedRecord.address,
+      error: pinnedRes.ok ? undefined : `HTTP ${pinnedRes.status}`,
+    };
+  }
+
+  return {
+    ok: false,
+    blocked: true,
+    status: 400,
+    finalUrl: currentUrl,
+    contentType: '',
+    headers: new Headers(),
+    buffer: Buffer.alloc(0),
+    truncated: false,
+    error: 'Prea multe redirecționări',
+  };
+}
+
 export async function inspectPublicLink(
   rawUrl: string,
   options: LinkInspectorOptions = {}

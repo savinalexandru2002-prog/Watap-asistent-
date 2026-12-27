@@ -3,9 +3,10 @@ import sharp from 'sharp';
 import type { GoogleGenAI } from '@google/genai';
 import { runWorldAiSwarm } from './worldAiOrchestrator.ts';
 import { isKeyAvailable, recordKeyUsage, recordKeyCooldown, estimateTokensFromStrings } from './keyQuotaManager.ts';
-import { validateSafePublicUrl } from './linkInspector.ts';
+import { validateSafePublicUrl, fetchSafePublicBinaryWithPinning, type pinnedHttpRequest } from './linkInspector.ts';
 
 export const MAX_IMAGE_PROXY_BYTES = 10 * 1024 * 1024; // 10MB hard cap
+export const MAX_IMAGE_INPUT_PIXELS = 25_000_000; // 25MP decompression cap
 
 export type WebImageSourceId =
   | 'pinterest'
@@ -2041,19 +2042,17 @@ export async function createCustomFallbackImageJpeg(options: {
   if (options.aiClient && variant === 0) {
     const clientKey =
       String((options.aiClient as any)?.apiKey || (options.aiClient as any)?.options?.apiKey || (options.aiClient as any)?._apiKey || '').trim();
-    let activeGeminiKey = clientKey || (process.env.GEMINI_API_KEY || '').trim();
-    if (!activeGeminiKey) {
+    const activeGeminiKey = clientKey || (() => {
+      const envPrimary = (process.env.GEMINI_API_KEY || '').trim();
+      if (envPrimary) return envPrimary;
       for (let i = 1; i <= 10; i++) {
         const k = (process.env[`GEMINI_API_KEY_${i}`] || '').trim();
-        if (k) {
-          activeGeminiKey = k;
-          break;
-        }
+        if (k) return k;
       }
-    }
-    if (!activeGeminiKey) activeGeminiKey = 'primary';
+      return '';
+    })();
     for (const modelName of ['gemini-3.5-flash-lite', 'gemini-3.8-flash']) {
-      if (!isKeyAvailable('gemini', modelName, activeGeminiKey)) continue;
+      if (activeGeminiKey && !isKeyAvailable('gemini', modelName, activeGeminiKey)) continue;
       const motifPrompt = `For artwork theme "${theme}", reply ONLY one JSON object like {"motif":"mountains|cybercity|cosmos|ocean|supercar|flame","accent":"#10B981"}.`;
       try {
         const resp = await Promise.race([
@@ -2064,7 +2063,9 @@ export async function createCustomFallbackImageJpeg(options: {
           new Promise<null>((r) => setTimeout(() => r(null), 2200)),
         ]);
         const rawTxt = resp?.text || '';
-        recordKeyUsage('gemini', modelName, activeGeminiKey, estimateTokensFromStrings(motifPrompt, rawTxt));
+        if (activeGeminiKey) {
+          recordKeyUsage('gemini', modelName, activeGeminiKey, estimateTokensFromStrings(motifPrompt, rawTxt));
+        }
         const jsonMatch = rawTxt.match(/\{[\s\S]*?\}/);
         if (jsonMatch) {
           const parsed = JSON.parse(jsonMatch[0]);
@@ -2075,11 +2076,13 @@ export async function createCustomFallbackImageJpeg(options: {
           break;
         }
       } catch (err: any) {
-        recordKeyUsage('gemini', modelName, activeGeminiKey, estimateTokensFromStrings(motifPrompt, ''));
+        if (activeGeminiKey) {
+          recordKeyUsage('gemini', modelName, activeGeminiKey, estimateTokensFromStrings(motifPrompt, ''));
+        }
         const msg = String(err?.message || err);
-        if (/429|quota|rate|resource_exhausted/i.test(msg)) {
+        if (activeGeminiKey && /429|quota|rate|resource_exhausted/i.test(msg)) {
           recordKeyCooldown('gemini', modelName, activeGeminiKey, 'HTTP 429', 60);
-        } else if (/\b(401|403)\b|api_key_invalid|permission_denied|unauthorized/i.test(msg)) {
+        } else if (activeGeminiKey && /\b(401|403)\b|api_key_invalid|permission_denied|unauthorized/i.test(msg)) {
           recordKeyCooldown('gemini', modelName, activeGeminiKey, 'HTTP 401/403', 300);
         }
         if (msg.includes('404') || msg.includes('NOT_FOUND')) {
@@ -2166,7 +2169,14 @@ export function buildGeneratedImageEndpointUrl(theme: string, variant: number): 
 
 export async function fetchVerifiedImageBuffer(
   rawUrl: string,
-  options?: { fallbackTheme?: string; aiClient?: GoogleGenAI | null; allowFallbackCreation?: boolean }
+  options?: {
+    fallbackTheme?: string;
+    aiClient?: GoogleGenAI | null;
+    allowFallbackCreation?: boolean;
+    maxBytes?: number;
+    dnsLookupFn?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+    requestFn?: typeof pinnedHttpRequest;
+  }
 ): Promise<{ buffer: Buffer; mimetype: string; wasFallbackCreated: boolean; sourceUrl: string }> {
   const cleanUrl = String(rawUrl || '').trim();
   const fallbackTheme = options?.fallbackTheme || 'peisaj natura';
@@ -2175,7 +2185,7 @@ export async function fetchVerifiedImageBuffer(
     const commaIdx = cleanUrl.indexOf(',');
     if (commaIdx > 0) {
       const rawBuf = Buffer.from(cleanUrl.slice(commaIdx + 1), 'base64');
-      const jpegBuf = await sharp(rawBuf, { animated: false, limitInputPixels: false })
+      const jpegBuf = await sharp(rawBuf, { animated: false, limitInputPixels: MAX_IMAGE_INPUT_PIXELS })
         .rotate()
         .jpeg({ quality: 88 })
         .toBuffer();
@@ -2203,67 +2213,37 @@ export async function fetchVerifiedImageBuffer(
   }
 
   if (cleanUrl && !cleanUrl.toLowerCase().includes('pollinations.ai') && /^https?:\/\//i.test(cleanUrl)) {
-    const safeCheck = await validateSafePublicUrl(cleanUrl);
-    if (!safeCheck.ok) {
-      throw new Error(`URL imagine respins (protecție adrese private/interne): ${safeCheck.reason || 'adresă nepermisă'}`);
-    }
-    const maxBytes = MAX_IMAGE_PROXY_BYTES;
-    const u = new URL(cleanUrl);
-    const res = await fetch(cleanUrl, {
-      redirect: 'manual',
+    const maxBytes = options?.maxBytes ?? MAX_IMAGE_PROXY_BYTES;
+    const pinnedRes = await fetchSafePublicBinaryWithPinning(cleanUrl, {
+      maxBytes,
+      timeoutMs: 8000,
       headers: {
         'User-Agent': BROWSER_UA,
-        Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-        Referer: `${u.protocol}//${u.host}/`,
       },
-      signal: AbortSignal.timeout(8000),
+      dnsLookupFn: options?.dnsLookupFn,
+      requestFn: options?.requestFn,
     });
 
-    if (res.ok) {
-      const contentLen = Number(res.headers.get('content-length') || 0);
-      if (Number.isFinite(contentLen) && contentLen > maxBytes) {
-        throw new Error(`Imagine prea mare (${Math.round(contentLen / (1024 * 1024))}MB > limită 10MB).`);
-      }
-      const ctype = String(res.headers.get('content-type') || '').toLowerCase();
+    if (pinnedRes.blocked) {
+      throw new Error(`URL imagine respins (protecție adrese private/interne): ${pinnedRes.error || 'adresă nepermisă'}`);
+    }
+    if (pinnedRes.status === 413 || pinnedRes.truncated) {
+      throw new Error(pinnedRes.error || `Imagine prea mare (depășește limita de ${Math.round(maxBytes / (1024 * 1024))}MB).`);
+    }
+
+    if (pinnedRes.ok) {
+      const ctype = pinnedRes.contentType;
       if (!ctype.includes('text/html') && !ctype.includes('application/json')) {
-        const chunks: Buffer[] = [];
-        let total = 0;
-        if (res.body && typeof (res.body as any).getReader === 'function') {
-          const reader = (res.body as ReadableStream<Uint8Array>).getReader();
-          try {
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              if (value) {
-                total += value.byteLength;
-                if (total > maxBytes) {
-                  await reader.cancel().catch(() => {});
-                  throw new Error('Imagine prea mare (depășește limita de 10MB).');
-                }
-                chunks.push(Buffer.from(value));
-              }
-            }
-          } finally {
-            reader.releaseLock();
-          }
-        } else {
-          const arrBuf = Buffer.from(await res.arrayBuffer());
-          if (arrBuf.length > maxBytes) {
-            throw new Error('Imagine prea mare (depășește limita de 10MB).');
-          }
-          chunks.push(arrBuf);
-          total = arrBuf.length;
-        }
-        const rawBuf = Buffer.concat(chunks, total);
+        const rawBuf = pinnedRes.buffer;
         if (rawBuf.length >= 4096) {
-          const meta = await sharp(rawBuf, { animated: false, limitInputPixels: false }).metadata();
+          const meta = await sharp(rawBuf, { animated: false, limitInputPixels: MAX_IMAGE_INPUT_PIXELS }).metadata();
           if ((meta.width || 0) >= 180 && (meta.height || 0) >= 180) {
-            const jpegBuf = await sharp(rawBuf, { animated: false, limitInputPixels: false })
+            const jpegBuf = await sharp(rawBuf, { animated: false, limitInputPixels: MAX_IMAGE_INPUT_PIXELS })
               .rotate()
               .flatten({ background: { r: 10, g: 15, b: 28 } })
               .jpeg({ quality: 88 })
               .toBuffer();
-            return { buffer: jpegBuf, mimetype: 'image/jpeg', wasFallbackCreated: false, sourceUrl: cleanUrl };
+            return { buffer: jpegBuf, mimetype: 'image/jpeg', wasFallbackCreated: false, sourceUrl: pinnedRes.finalUrl || cleanUrl };
           }
         }
       }

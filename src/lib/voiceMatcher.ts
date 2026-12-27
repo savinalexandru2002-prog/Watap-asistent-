@@ -3,6 +3,8 @@ import { getSetting, setSetting } from '../db/settings.ts';
 let ownerVoiceFingerprint: string | null = null;
 let ultronVoiceMode: boolean = false;
 let lastVoicePersistOk: boolean = true;
+let voiceFingerprintDirty: boolean = false;
+let ultronVoiceDirty: boolean = false;
 
 export function wasLastVoicePersistOk(): boolean {
   return lastVoicePersistOk;
@@ -13,11 +15,15 @@ export const WEAK_VOICE_CHECK_DISCLAIMER =
 
 export async function initVoiceMatcher(): Promise<void> {
   try {
-    const saved = await getSetting('owner_voice_fingerprint');
-    if (saved && saved.trim()) ownerVoiceFingerprint = saved.trim();
-    else ownerVoiceFingerprint = null;
-    const mode = await getSetting('ultron_voice_mode');
-    ultronVoiceMode = mode === 'true';
+    if (!voiceFingerprintDirty) {
+      const saved = await getSetting('owner_voice_fingerprint');
+      if (saved && saved.trim()) ownerVoiceFingerprint = saved.trim();
+      else ownerVoiceFingerprint = null;
+    }
+    if (!ultronVoiceDirty) {
+      const mode = await getSetting('ultron_voice_mode');
+      ultronVoiceMode = mode === 'true';
+    }
   } catch {}
 }
 
@@ -32,6 +38,7 @@ function computeLocalAudioFingerprint(audioBuffer: Buffer): { hash: number; leng
 
 export async function setOwnerVoiceFingerprint(audioBuffer: Buffer): Promise<string> {
   const { hash, length } = computeLocalAudioFingerprint(audioBuffer);
+  voiceFingerprintDirty = true;
   ownerVoiceFingerprint = `fp-${hash}-${length}`;
   let ok = false;
   try {
@@ -45,6 +52,7 @@ export async function setOwnerVoiceFingerprint(audioBuffer: Buffer): Promise<str
 
 export async function setOwnerVoiceFingerprintWithStatus(audioBuffer: Buffer): Promise<{ fingerprint: string; persistOk: boolean }> {
   const { hash, length } = computeLocalAudioFingerprint(audioBuffer);
+  voiceFingerprintDirty = true;
   ownerVoiceFingerprint = `fp-${hash}-${length}`;
   let persistOk = false;
   try {
@@ -57,6 +65,7 @@ export async function setOwnerVoiceFingerprintWithStatus(audioBuffer: Buffer): P
 }
 
 export async function clearOwnerVoiceFingerprint(): Promise<boolean> {
+  voiceFingerprintDirty = true;
   ownerVoiceFingerprint = null;
   let persistOk = false;
   try {
@@ -109,6 +118,7 @@ export function verifyIncomingVoice(audioBuffer: Buffer): {
 }
 
 export async function setUltronVoiceMode(enabled: boolean): Promise<boolean> {
+  ultronVoiceDirty = true;
   ultronVoiceMode = enabled;
   let persistOk = false;
   try {

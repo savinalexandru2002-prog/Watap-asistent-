@@ -42,16 +42,15 @@ export async function flushSmartAlertsToDb(): Promise<boolean> {
 }
 
 export async function initSmartAlerts(): Promise<number> {
-  activeAlerts.clear();
   try {
     const raw = await getSetting(SMART_ALERTS_DB_KEY);
-    if (!raw) return 0;
+    if (!raw) return activeAlerts.size;
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
       for (const item of parsed) {
         if (!item || typeof item !== 'object') continue;
         const scope = String(item.scope || '').toLowerCase().trim();
-        if (!scope) continue;
+        if (!scope || activeAlerts.has(scope)) continue;
         activeAlerts.set(scope, {
           scope,
           causeKey: redactSecretsBeforeAi(String(item.causeKey || 'unknown')).slice(0, 100),

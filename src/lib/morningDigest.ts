@@ -30,6 +30,7 @@ let config: MorningDigestConfig = {
   stoppedByOwner: false,
 };
 let lastDigestPersistOk = true;
+let digestDirty = false;
 
 async function persistDigestConfig(): Promise<boolean> {
   try {
@@ -49,12 +50,13 @@ export function wasLastDigestPersistOk(): boolean {
 export function resetMorningDigestForTest(): void {
   config = { enabled: true, timeHHMM: '08:00', lastSentDateKey: null, stoppedByOwner: false };
   lastDigestPersistOk = true;
+  digestDirty = false;
 }
 
 export async function initMorningDigestConfig(): Promise<MorningDigestConfig> {
   try {
     const raw = await getSetting(DIGEST_CFG_DB_KEY);
-    if (raw) {
+    if (raw && !digestDirty) {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
         config = {
@@ -87,6 +89,7 @@ export async function setMorningDigestTime(timeHHMM: string): Promise<{ ok: bool
   if (!valid) {
     return { ok: false, config: getMorningDigestConfig(), persisted: true, error: 'Ora invalidă. Folosește formatul HH:MM (ex: 08:00).' };
   }
+  digestDirty = true;
   config.timeHHMM = valid;
   config.enabled = true;
   config.stoppedByOwner = false;
@@ -95,6 +98,7 @@ export async function setMorningDigestTime(timeHHMM: string): Promise<{ ok: bool
 }
 
 export async function setMorningDigestEnabled(enabled: boolean): Promise<MorningDigestConfig> {
+  digestDirty = true;
   config.enabled = Boolean(enabled);
   config.stoppedByOwner = !config.enabled;
   await persistDigestConfig();
@@ -110,6 +114,7 @@ export function shouldSendScheduledDigest(now: Date = new Date()): boolean {
 }
 
 export async function markDigestSentForDate(now: Date = new Date()): Promise<void> {
+  digestDirty = true;
   const clock = getRomaniaClockSnapshot(now, config.timeHHMM, config.enabled);
   config.lastSentDateKey = clock.dateKey;
   await persistDigestConfig();

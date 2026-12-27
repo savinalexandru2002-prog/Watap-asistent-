@@ -43,6 +43,7 @@ export interface ElectricianPhotoItemWithKey extends ElectricianPhotoItem {
 
 let reports: ElectricianReport[] = [];
 let nextReportNumber = 1;
+const deletedReportIds = new Set<string>();
 
 function cleanText(raw: unknown, maxLen: number = 220): string {
   return redactSecretsBeforeAi(String(raw ?? '')).trim().slice(0, maxLen);
@@ -147,16 +148,17 @@ export function wasLastReportPersistOk(): boolean {
 export function resetElectricianReportsForTest(): void {
   reports = [];
   nextReportNumber = 1;
+  deletedReportIds.clear();
   lastPersistOk = true;
 }
 
 export async function initElectricianReports(): Promise<number> {
   try {
     const raw = await getSetting(REPORTS_DB_KEY);
-    if (!raw) return 0;
+    if (!raw) return reports.length;
     const parsed = JSON.parse(raw);
     if (parsed && Array.isArray(parsed.reports)) {
-      reports = parsed.reports.slice(0, 200).map((r: any) => ({
+      const dbReports: ElectricianReport[] = parsed.reports.slice(0, 200).map((r: any) => ({
         id: String(r.id || `rep-${r.number || Date.now()}`),
         number: Number(r.number || 1),
         date: cleanText(r.date, 20),
@@ -175,12 +177,20 @@ export async function initElectricianReports(): Promise<number> {
         createdAt: String(r.createdAt || new Date().toISOString()),
         updatedAt: String(r.updatedAt || new Date().toISOString()),
       }));
+      const existingIds = new Set(reports.map((r) => r.id));
+      for (const dbRep of dbReports) {
+        if (!existingIds.has(dbRep.id) && !deletedReportIds.has(dbRep.id)) {
+          reports.push(dbRep);
+          existingIds.add(dbRep.id);
+        }
+      }
+      reports = reports.slice(0, 200);
       const maxNum = reports.reduce((acc, r) => Math.max(acc, r.number), 0);
-      nextReportNumber = Math.max(Number(parsed.nextReportNumber || 1), maxNum + 1);
+      nextReportNumber = Math.max(nextReportNumber, Number(parsed.nextReportNumber || 1), maxNum + 1);
       return reports.length;
     }
   } catch {}
-  return 0;
+  return reports.length;
 }
 
 export function listElectricianReports(): ElectricianReport[] {
@@ -377,6 +387,7 @@ export async function deleteElectricianReport(
   if (!target) {
     return { ok: false, deleted: false, error: 'Raport negăsit.' };
   }
+  deletedReportIds.add(target.id);
   reports = reports.filter((r) => r.id !== target.id);
   const persistOk = await persistReports();
   return { ok: true, deleted: true, persistOk };

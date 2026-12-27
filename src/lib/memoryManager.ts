@@ -550,37 +550,51 @@ function isInsideRealRoot(realRoot: string, candidateRealPath: string): boolean 
   return candidateRealPath === realRoot || candidateRealPath.startsWith(realRoot + path.sep);
 }
 
-function isProtectedPathSegmentOrFilename(normalizedPosix: string): string | null {
+const ALWAYS_BLOCKED_DIRS = ['.git', 'node_modules', 'dist', '.aistudio', '.ssh'];
+const CONFIRMABLE_PROTECTED_SEGMENTS = ['baileys_auth', '.env', 'secrets'];
+
+function isProtectedPathSegmentOrFilename(
+  normalizedPosix: string,
+  allowConfirmedProtected: boolean = false
+): string | null {
   const segments = normalizedPosix.split('/').filter(Boolean);
   for (const seg of segments) {
     const lower = seg.toLowerCase();
-    if (lower === '.env' || lower.startsWith('.env.')) {
-      return `Fișier de mediu interzis: ${seg}`;
+    if (ALWAYS_BLOCKED_DIRS.includes(lower)) {
+      return `Director de sistem blocat: ${seg}`;
     }
-    if (BLOCKED_BACKUP_PATHS.includes(lower)) {
-      return `Cale protejată interzisă: ${seg}`;
+    if (!allowConfirmedProtected) {
+      if (lower === '.env' || lower.startsWith('.env.')) {
+        return `Fișier de mediu interzis: ${seg}`;
+      }
+      if (CONFIRMABLE_PROTECTED_SEGMENTS.includes(lower) || BLOCKED_BACKUP_PATHS.includes(lower)) {
+        return `Cale protejată interzisă: ${seg}`;
+      }
     }
   }
 
-  const baseName = path.posix.basename(normalizedPosix).toLowerCase();
-  const ext = path.posix.extname(baseName);
-  if (BLOCKED_SECRET_EXTENSIONS.has(ext)) {
-    return `Extensie de cheie/certificat interzisă: ${ext}`;
-  }
-  if (
-    /(?:^|[._-])(creds|credentials|service[_-]?account|firebase-adminsdk|firebase-applet-config|id_rsa|id_ed25519)(?:[._-]|$)/i.test(
-      baseName
-    ) ||
-    /(?:secrets?|tokens?)\.(?:json|txt|env|ya?ml|ini|conf|cfg)$/i.test(baseName)
-  ) {
-    return `Fișier de secrete/credențiale interzis: ${baseName}`;
+  if (!allowConfirmedProtected) {
+    const baseName = path.posix.basename(normalizedPosix).toLowerCase();
+    const ext = path.posix.extname(baseName);
+    if (BLOCKED_SECRET_EXTENSIONS.has(ext)) {
+      return `Extensie de cheie/certificat interzisă: ${ext}`;
+    }
+    if (
+      /(?:^|[._-])(creds|credentials|service[_-]?account|firebase-adminsdk|firebase-applet-config|id_rsa|id_ed25519)(?:[._-]|$)/i.test(
+        baseName
+      ) ||
+      /(?:secrets?|tokens?)\.(?:json|txt|env|ya?ml|ini|conf|cfg)$/i.test(baseName)
+    ) {
+      return `Fișier de secrete/credențiale interzis: ${baseName}`;
+    }
   }
   return null;
 }
 
 export function isConfinedSafeWorkspaceFile(
   workspaceRoot: string,
-  relPath: string
+  relPath: string,
+  options?: { allowConfirmedProtected?: boolean }
 ): { ok: boolean; absPath?: string; reason?: string } {
   const raw = String(relPath || '');
   if (!raw.trim() || raw.includes('\0') || path.isAbsolute(raw)) {
@@ -592,7 +606,7 @@ export function isConfinedSafeWorkspaceFile(
     return { ok: false, reason: 'Path traversal respins.' };
   }
 
-  const blockedReason = isProtectedPathSegmentOrFilename(normalized);
+  const blockedReason = isProtectedPathSegmentOrFilename(normalized, Boolean(options?.allowConfirmedProtected));
   if (blockedReason) {
     return { ok: false, reason: blockedReason };
   }
@@ -799,10 +813,14 @@ export interface FileBackupEntry {
   content: string | null;
 }
 
-export function createConfinedFileBackup(workspaceRoot: string, relPaths: string[]): { ok: boolean; backups: FileBackupEntry[]; error?: string } {
+export function createConfinedFileBackup(
+  workspaceRoot: string,
+  relPaths: string[],
+  options?: { allowConfirmedProtected?: boolean }
+): { ok: boolean; backups: FileBackupEntry[]; error?: string } {
   const backups: FileBackupEntry[] = [];
   for (const rel of relPaths) {
-    const check = isConfinedSafeWorkspaceFile(workspaceRoot, rel);
+    const check = isConfinedSafeWorkspaceFile(workspaceRoot, rel, options);
     if (!check.ok || !check.absPath) {
       return { ok: false, backups: [], error: check.reason || 'Cale nesigură.' };
     }
@@ -823,9 +841,13 @@ export function createConfinedFileBackup(workspaceRoot: string, relPaths: string
   return { ok: true, backups };
 }
 
-export function restoreConfinedFileBackup(workspaceRoot: string, backups: FileBackupEntry[]): void {
+export function restoreConfinedFileBackup(
+  workspaceRoot: string,
+  backups: FileBackupEntry[],
+  options?: { allowConfirmedProtected?: boolean }
+): void {
   for (const item of backups) {
-    const check = isConfinedSafeWorkspaceFile(workspaceRoot, item.relPath);
+    const check = isConfinedSafeWorkspaceFile(workspaceRoot, item.relPath, options);
     if (!check.ok || !check.absPath) continue;
     if (item.existed && item.content !== null) {
       fs.mkdirSync(path.dirname(check.absPath), { recursive: true });

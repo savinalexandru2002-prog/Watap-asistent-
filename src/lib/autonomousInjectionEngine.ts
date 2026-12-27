@@ -355,11 +355,18 @@ export function calculateHonestInjectionChecks(params: {
 }
 
 export interface AutonomousInjectionHandlerDeps {
-  runSwarm: (params: { prompt: string; systemInstruction?: string; maxBudgetCalls?: number }) => Promise<{
+  runSwarm: (params: {
+    prompt: string;
+    systemInstruction?: string;
+    maxBudgetCalls?: number;
+    signal?: AbortSignal;
+    attemptTracker?: { count: number };
+  }) => Promise<{
     text: string;
     modelUsed?: string;
     enginesUsed?: string[];
     attemptedCalls?: number;
+    aborted?: boolean;
     opinions?: Array<{ providerId: string; providerName: string; role: string; modelUsed: string; text: string }>;
   }>;
   runCodeChecks: () => Promise<{
@@ -384,6 +391,7 @@ export interface AutonomousInjectionHandlerDeps {
   onCycleCreated: (cycle: any) => void;
   workspaceDir?: string;
   isBauEnabled?: () => boolean;
+  registerPauseAbort?: () => { signal: AbortSignal; cleanup: () => void };
 }
 
 /**
@@ -467,18 +475,95 @@ export async function handleInjectInstructionEndpoint(
   };
   // NOTE: lastAutonomousRunDate is intentionally NOT touched here so 08:00 morning backup and cycle are NOT skipped!
 
+  const pauseHandle = deps.registerPauseAbort
+    ? deps.registerPauseAbort()
+    : { signal: new AbortController().signal, cleanup: () => {} };
+  const attemptTracker = { count: 0 };
+
+  const raceSwarmWithPause = <T>(promise: Promise<T>): Promise<{ aborted: true } | { aborted: false; value: T }> => {
+    const sig = pauseHandle.signal;
+    if (sig.aborted) {
+      promise.catch(() => {});
+      return Promise.resolve({ aborted: true });
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => resolve({ aborted: true });
+      sig.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (value) => {
+          sig.removeEventListener('abort', onAbort);
+          if (sig.aborted) resolve({ aborted: true });
+          else resolve({ aborted: false, value });
+        },
+        (err) => {
+          sig.removeEventListener('abort', onAbort);
+          if (sig.aborted) resolve({ aborted: true });
+          else reject(err);
+        }
+      );
+    });
+  };
+
   try {
     const prompt = validation.prompt!;
 
-    const swarmRes = await deps.runSwarm({
-      prompt: `Instrucțiune/Cod injectat de proprietar pentru clasa AI:\n${prompt}\n\nFiecare AI configurat scrie separat: 1) Cauza identificată, 2) Propunerea ta concretă, 3) Comentariu/Observație față de abordare. Scurt și la obiect.`,
-      systemInstruction: 'Ești motorul central al clasei AI a Alexiei. Analizează solicitarea tehnic, fără secrete.',
-      maxBudgetCalls: maxAllowedForRun,
-    });
+    const racedSwarm = await raceSwarmWithPause(
+      deps.runSwarm({
+        prompt: `Instrucțiune/Cod injectat de proprietar pentru clasa AI:\n${prompt}\n\nFiecare AI configurat scrie separat: 1) Cauza identificată, 2) Propunerea ta concretă, 3) Comentariu/Observație față de abordare. Scurt și la obiect.`,
+        systemInstruction: 'Ești motorul central al clasei AI a Alexiei. Analizează solicitarea tehnic, fără secrete.',
+        maxBudgetCalls: maxAllowedForRun,
+        signal: pauseHandle.signal,
+        attemptTracker,
+      })
+    );
+    if (racedSwarm.aborted || pauseHandle.signal.aborted || (deps.isBauEnabled && !deps.isBauEnabled())) {
+      const startedCalls = Math.min(maxAllowedForRun, Math.max(attemptTracker.count, reservedCalls > 0 ? 1 : 0));
+      const updatedBudgetPause = applyAtomicDelta(startedCalls);
+      const pPause = await deps.persistSetting(
+        'autonomous_daily_budget',
+        JSON.stringify({ dateKey: todayKey, used: updatedBudgetPause }),
+        { dateKey: todayKey, used: updatedBudgetPause },
+        'autonomous_daily_budget'
+      );
+      res.status(409).json({
+        success: false,
+        abortedOnPause: true,
+        budgetPersisted: pPause.dbOk,
+        attemptedCallsCounted: startedCalls,
+        budgetUsed: updatedBudgetPause,
+        error: 'Instrucțiunea a fost oprită imediat pe Pauză; propunerea nu a fost salvată.',
+      });
+      return;
+    }
+
+    const swarmRes = racedSwarm.value;
+    if (swarmRes.aborted || pauseHandle.signal.aborted || (deps.isBauEnabled && !deps.isBauEnabled())) {
+      const startedCalls = Math.min(
+        maxAllowedForRun,
+        Math.max(attemptTracker.count, Number(swarmRes.attemptedCalls || 0), reservedCalls > 0 ? 1 : 0)
+      );
+      const updatedBudgetPause = applyAtomicDelta(startedCalls);
+      const pPause = await deps.persistSetting(
+        'autonomous_daily_budget',
+        JSON.stringify({ dateKey: todayKey, used: updatedBudgetPause }),
+        { dateKey: todayKey, used: updatedBudgetPause },
+        'autonomous_daily_budget'
+      );
+      res.status(409).json({
+        success: false,
+        abortedOnPause: true,
+        budgetPersisted: pPause.dbOk,
+        attemptedCallsCounted: startedCalls,
+        budgetUsed: updatedBudgetPause,
+        error: 'Instrucțiunea a fost oprită imediat pe Pauză; propunerea nu a fost salvată.',
+      });
+      return;
+    }
+
     recordFactJournal('Clasa AI', 'runSwarm', `Motoare: ${(swarmRes.enginesUsed || []).join(', ') || swarmRes.modelUsed || 'necunoscut'} · ${prompt.length} bytes.`);
 
     const successfulEnginesCount = Math.max(1, swarmRes.enginesUsed?.length || 1);
-    const rawCountedCalls = Math.max(successfulEnginesCount, Number(swarmRes.attemptedCalls || 0));
+    const rawCountedCalls = Math.max(successfulEnginesCount, attemptTracker.count, Number(swarmRes.attemptedCalls || 0));
     const totalCountedCalls = Math.min(maxAllowedForRun, rawCountedCalls);
     const updatedBudget = applyAtomicDelta(totalCountedCalls);
 
@@ -666,6 +751,17 @@ export async function handleInjectInstructionEndpoint(
       rolledBack: false,
     };
 
+    if (pauseHandle.signal.aborted || (deps.isBauEnabled && !deps.isBauEnabled())) {
+      res.status(409).json({
+        success: false,
+        abortedOnPause: true,
+        attemptedCallsCounted: totalCountedCalls,
+        budgetUsed: updatedBudget,
+        error: 'Bau este pe Pauză — propunerea nu a fost salvată.',
+      });
+      return;
+    }
+
     deps.onCycleCreated(newCycle);
 
     res.json({
@@ -691,9 +787,12 @@ export async function handleInjectInstructionEndpoint(
     });
   } catch (e: any) {
     // DACĂ ROIUL CADE CU EROARE: apelurile încercate se numără cu plafon dur la limita zilnică și se salvează persistent
+    const isPausedAbort = Boolean(e?.aborted || pauseHandle.signal.aborted || (deps.isBauEnabled && !deps.isBauEnabled()));
     const hasExplicitAttempted = typeof e?.attemptedCalls === 'number' && Number.isFinite(e.attemptedCalls);
     const rawAttemptedCalls = hasExplicitAttempted
-      ? Math.max(0, e.attemptedCalls)
+      ? Math.max(attemptTracker.count, e.attemptedCalls)
+      : attemptTracker.count > 0
+      ? attemptTracker.count
       : Math.max(1, validation.estimatedSwarmCalls || 1);
     const attemptedCalls = Math.min(maxAllowedForRun, rawAttemptedCalls);
     const updatedBudgetFail = applyAtomicDelta(attemptedCalls);
@@ -711,15 +810,19 @@ export async function handleInjectInstructionEndpoint(
     }
 
     const sanitized = sanitizeProviderError(e?.message || 'Eroare necunoscută');
-    res.status(500).json({
+    res.status(isPausedAbort ? 409 : 500).json({
       success: false,
+      abortedOnPause: isPausedAbort,
       budgetPersisted: pFail.dbOk,
       attemptedCallsCounted: attemptedCalls,
       budgetUsed: updatedBudgetFail,
       dbPersistenceWarning: persistWarn,
-      error: `Eroare la execuția instrucțiunii autonome: ${sanitized}`,
+      error: isPausedAbort
+        ? 'Execuția a fost oprită imediat pe Pauză; apelurile pornite au fost contorizate și propunerea nu a fost salvată.'
+        : `Eroare la execuția instrucțiunii autonome: ${sanitized}`,
     });
   } finally {
+    pauseHandle.cleanup();
     setIsInjectionRunning(false);
   }
 }

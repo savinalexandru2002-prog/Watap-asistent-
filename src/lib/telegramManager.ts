@@ -133,7 +133,16 @@ export interface TelegramHooks {
     chatId: string;
   }) => Promise<{ ok: boolean; message: string }>;
   onRollbackCode?: (params: { senderName: string; chatId: string }) => Promise<{ ok: boolean; message: string }>;
-  onApproveCycle: (cycleId: string, confirmationId?: string) => Promise<{ ok: boolean; message: string; rolledBack?: boolean }>;
+  onApproveCycle: (
+    cycleId: string,
+    confirmationId?: string
+  ) => Promise<{
+    ok: boolean;
+    message: string;
+    rolledBack?: boolean;
+    requiresSeparateConfirmation?: boolean;
+    confirmationId?: string;
+  }>;
   onRejectCycle: (cycleId: string) => Promise<{ ok: boolean; message: string }>;
   onApproveGithubUpdate?: (params: { sha: string; senderName: string; chatId: string }) => Promise<{ ok: boolean; message: string; rolledBack?: boolean }>;
   onRejectGithubUpdate?: (params: { sha: string; senderName: string; chatId: string }) => Promise<{ ok: boolean; message: string }>;
@@ -149,6 +158,7 @@ export interface TelegramHooks {
   onFiicaCommand?: (params: { question: string; senderName: string; chatId: string }) => Promise<TelegramMediaReplyResult>;
   onClockCommand?: () => Promise<string>;
   onBackgroundCommand?: (params: { rawArgs: string; senderName: string; chatId: string }) => Promise<TelegramMediaReplyResult>;
+  onTelegramRecovery?: () => Promise<void> | void;
 }
 
 const TELEGRAM_COMMANDS_LIST = [
@@ -280,6 +290,16 @@ class TelegramManager {
   private pairingAttempts: number = 0;
   private pairingLockedUntil: number = 0;
   private lastPendingApproval: { kind: 'cycle' | 'rewrite'; id: string } | null = null;
+  private pendingProtectedApproval: { cycleId: string; confirmationId: string } | null = null;
+  private pendingMediaRecovery: Array<{
+    key: string;
+    kind: 'photo' | 'video';
+    chatId: string;
+    buffer: Buffer;
+    caption: string;
+    queuedAt: number;
+  }> = [];
+  private isFlushingRecovery: boolean = false;
   private awaitingVoiceLearn: { chatId: string; expiresAt: number } | null = null;
   private lastOwnerPhoto: { buffer: Buffer; at: number } | null = null;
 
@@ -288,6 +308,9 @@ class TelegramManager {
     this.alertCooldowns.clear();
     this.incidentSyncChain = Promise.resolve();
     this.lastPendingApproval = null;
+    this.pendingProtectedApproval = null;
+    this.pendingMediaRecovery = [];
+    this.isFlushingRecovery = false;
     this.awaitingVoiceLearn = null;
     this.lastOwnerPhoto = null;
     this.pairingAttempts = 0;
@@ -302,6 +325,9 @@ class TelegramManager {
     this.pairingAttempts = 0;
     this.pairingLockedUntil = 0;
     this.lastPendingApproval = null;
+    this.pendingProtectedApproval = null;
+    this.pendingMediaRecovery = [];
+    this.isFlushingRecovery = false;
     this.awaitingVoiceLearn = null;
   }
 
@@ -311,6 +337,68 @@ class TelegramManager {
 
   public setLastPendingApproval(item: { kind: 'cycle' | 'rewrite'; id: string } | null): void {
     this.lastPendingApproval = item ? { ...item } : null;
+  }
+
+  public getPendingProtectedApprovalForTest(): { cycleId: string; confirmationId: string } | null {
+    return this.pendingProtectedApproval ? { ...this.pendingProtectedApproval } : null;
+  }
+
+  public getPendingMediaRecoveryCountForTest(): number {
+    return this.pendingMediaRecovery.length;
+  }
+
+  private enqueueFailedMedia(params: {
+    kind: 'photo' | 'video';
+    chatId: string;
+    buffer: Buffer;
+    caption: string;
+  }): boolean {
+    const hash = crypto.createHash('sha256').update(params.buffer).digest('hex').slice(0, 16);
+    const key = `${params.kind}:${params.chatId}:${hash}`;
+    const now = Date.now();
+    this.pendingMediaRecovery = this.pendingMediaRecovery.filter((it) => now - it.queuedAt < 60 * 60_000);
+    if (this.pendingMediaRecovery.some((it) => it.key === key)) {
+      return false;
+    }
+    while (this.pendingMediaRecovery.length >= 10) {
+      this.pendingMediaRecovery.shift();
+    }
+    this.pendingMediaRecovery.push({
+      key,
+      kind: params.kind,
+      chatId: params.chatId,
+      buffer: params.buffer,
+      caption: params.caption.slice(0, 900),
+      queuedAt: now,
+    });
+    return true;
+  }
+
+  public async flushRecoveryQueues(): Promise<{ mediaSent: number }> {
+    if (this.isFlushingRecovery || this.isShuttingDown) {
+      return { mediaSent: 0 };
+    }
+    this.isFlushingRecovery = true;
+    let mediaSent = 0;
+    try {
+      if (this.hooks?.onTelegramRecovery) {
+        await Promise.resolve(this.hooks.onTelegramRecovery()).catch(() => {});
+      }
+      const batch = this.pendingMediaRecovery.splice(0, this.pendingMediaRecovery.length);
+      for (const item of batch) {
+        if (this.isShuttingDown) break;
+        const ok =
+          item.kind === 'photo'
+            ? await this.sendPhotoMessage(item.chatId, item.buffer, item.caption)
+            : await this.sendVideoMessage(item.chatId, item.buffer, item.caption);
+        if (ok) {
+          mediaSent += 1;
+        }
+      }
+    } finally {
+      this.isFlushingRecovery = false;
+    }
+    return { mediaSent };
   }
 
   public async handleIncomingUpdateForTest(upd: any): Promise<void> {
@@ -581,9 +669,13 @@ class TelegramManager {
         );
 
         if (res.ok && Array.isArray(res.result)) {
+          const recovered = this.consecutivePollErrors > 0 || this.connectionState === 'error';
           this.consecutivePollErrors = 0;
           this.connectionState = 'connected';
           this.lastError = null;
+          if (recovered || this.pendingMediaRecovery.length > 0) {
+            void this.flushRecoveryQueues().catch(() => {});
+          }
           for (const upd of res.result) {
             if (typeof upd.update_id === 'number') {
               this.updateOffset = Math.max(this.updateOffset, upd.update_id + 1);
@@ -694,15 +786,29 @@ class TelegramManager {
 
       if (data.startsWith('tg_approve:')) {
         const cycleId = data.slice('tg_approve:'.length);
-        const result = await this.hooks.onApproveCycle(cycleId);
-        if (this.lastPendingApproval?.kind === 'cycle' && this.lastPendingApproval.id === cycleId) {
-          this.lastPendingApproval = null;
+        const autoConfId =
+          this.pendingProtectedApproval?.cycleId === cycleId ? this.pendingProtectedApproval.confirmationId : undefined;
+        const result = await this.hooks.onApproveCycle(cycleId, autoConfId);
+        let replyText = result.message;
+        if (result.requiresSeparateConfirmation && result.confirmationId) {
+          this.lastPendingApproval = { kind: 'cycle', id: cycleId };
+          this.pendingProtectedApproval = { cycleId, confirmationId: result.confirmationId };
+          if (!replyText.includes(result.confirmationId)) {
+            replyText += `\n🔐 ID confirmare: ${result.confirmationId}\nConfirmă: /confirmare ${result.confirmationId}\nApoi aprobă: /aproba ${cycleId} ${result.confirmationId}`;
+          }
+        } else {
+          if (this.pendingProtectedApproval?.cycleId === cycleId) {
+            this.pendingProtectedApproval = null;
+          }
+          if (this.lastPendingApproval?.kind === 'cycle' && this.lastPendingApproval.id === cycleId) {
+            this.lastPendingApproval = null;
+          }
         }
         await this.callTelegramApi('answerCallbackQuery', {
           callback_query_id: cqId,
-          text: result.ok ? 'Modificare aprobată!' : result.message.slice(0, 180),
+          text: result.ok ? 'Modificare aprobată!' : replyText.slice(0, 180),
         });
-        await this.sendTextMessage(chatId, result.message);
+        await this.sendTextMessage(chatId, replyText);
         this.addLog({
           timestamp: new Date().toISOString(),
           chatId: maskChatId(chatId) || 'owner',
@@ -712,7 +818,7 @@ class TelegramManager {
           direction: 'callback',
           action: result.rolledBack ? 'rollback' : 'approval',
           incomingText: `Aprobare buton (${cycleId})`,
-          replyText: result.message,
+          replyText,
         });
       } else if (data.startsWith('tg_reject:')) {
         const cycleId = data.slice('tg_reject:'.length);
@@ -1042,7 +1148,19 @@ class TelegramManager {
             chatId,
           });
           if (vRes.video?.buffer) {
-            await this.sendVideoMessage(chatId, vRes.video.buffer, vRes.video.caption || vRes.text);
+            const vidSent = await this.sendVideoMessage(chatId, vRes.video.buffer, vRes.video.caption || vRes.text);
+            if (!vidSent) {
+              this.enqueueFailedMedia({
+                kind: 'video',
+                chatId,
+                buffer: vRes.video.buffer,
+                caption: vRes.video.caption || vRes.text || 'Video compus',
+              });
+              await this.sendTextMessage(
+                chatId,
+                `${vRes.text || 'Video generat.'}\n⏳ Telegram a picat la trimitere — videoclipul a fost pus în coadă și se va retrimite o singură dată la revenire.`
+              );
+            }
           } else {
             await this.sendTextMessage(chatId, vRes.text || 'Nu am putut genera videoclipul.');
           }
@@ -1259,6 +1377,7 @@ class TelegramManager {
         '/bau_start',
         '/bau_pauza',
         '/bau_pause',
+        '/confirmare',
         '/stop',
         '/porneste',
         '/pornește',
@@ -1356,28 +1475,50 @@ class TelegramManager {
             }
           }
         } else if (normalizedCmd === '/aproba' || normalizedCmd === '/aprobă') {
-          const explicitId = (parts[1] || '').trim();
-          const target = explicitId
-            ? { kind: explicitId.startsWith('rw-') ? ('rewrite' as const) : ('cycle' as const), id: explicitId }
-            : this.lastPendingApproval;
+          const arg1 = (parts[1] || '').trim();
+          const arg2 = (parts[2] || '').trim();
+          const isArg1Confirm = arg1.startsWith('confirm-');
+          const explicitCycleId = isArg1Confirm ? '' : arg1;
+          const explicitConfirmationId =
+            (isArg1Confirm ? arg1 : arg2) ||
+            (this.pendingProtectedApproval &&
+            (!explicitCycleId || this.pendingProtectedApproval.cycleId === explicitCycleId)
+              ? this.pendingProtectedApproval.confirmationId
+              : undefined);
+          const fallbackCycleId = this.lastPendingApproval?.id || this.pendingProtectedApproval?.cycleId || '';
+          const target = explicitCycleId
+            ? { kind: explicitCycleId.startsWith('rw-') ? ('rewrite' as const) : ('cycle' as const), id: explicitCycleId }
+            : isArg1Confirm && fallbackCycleId
+            ? { kind: fallbackCycleId.startsWith('rw-') ? ('rewrite' as const) : ('cycle' as const), id: fallbackCycleId }
+            : this.lastPendingApproval || (this.pendingProtectedApproval ? { kind: 'cycle' as const, id: this.pendingProtectedApproval.cycleId } : null);
           if (!target) {
             reply = 'ℹ️ Nu există nicio propunere sau rescriere de cod în așteptarea aprobării.';
           } else if (target.kind === 'rewrite') {
             const res = this.hooks.onConfirmRewriteCode
               ? await this.hooks.onConfirmRewriteCode({ rewriteId: target.id, senderName, chatId })
               : { ok: false, message: 'Confirmarea rescrierii de cod nu este disponibilă.' };
-            if (!explicitId || this.lastPendingApproval?.id === target.id) {
+            if (!explicitCycleId || this.lastPendingApproval?.id === target.id) {
               this.lastPendingApproval = null;
             }
             reply = res.message;
             logAction = res.rolledBack ? 'rollback' : 'code_rewrite';
           } else {
-            const explicitConfirmationId = (parts[2] || '').trim() || undefined;
             const res = await this.hooks.onApproveCycle(target.id, explicitConfirmationId);
-            if (!explicitId || this.lastPendingApproval?.id === target.id) {
-              this.lastPendingApproval = null;
-            }
             reply = res.message;
+            if (res.requiresSeparateConfirmation && res.confirmationId) {
+              this.lastPendingApproval = { kind: 'cycle', id: target.id };
+              this.pendingProtectedApproval = { cycleId: target.id, confirmationId: res.confirmationId };
+              if (!reply.includes(res.confirmationId)) {
+                reply += `\n🔐 ID confirmare: ${res.confirmationId}\n1) Confirmă: /confirmare ${res.confirmationId}\n2) Apoi aprobă: /aproba ${target.id} ${res.confirmationId}`;
+              }
+            } else {
+              if (this.pendingProtectedApproval?.cycleId === target.id) {
+                this.pendingProtectedApproval = null;
+              }
+              if (!explicitCycleId || this.lastPendingApproval?.id === target.id) {
+                this.lastPendingApproval = null;
+              }
+            }
             logAction = res.rolledBack ? 'rollback' : 'approval';
           }
         } else if (normalizedCmd === '/respinge') {
@@ -1398,6 +1539,9 @@ class TelegramManager {
             logAction = 'code_rewrite';
           } else {
             const res = await this.hooks.onRejectCycle(target.id);
+            if (this.pendingProtectedApproval?.cycleId === target.id) {
+              this.pendingProtectedApproval = null;
+            }
             if (!explicitId || this.lastPendingApproval?.id === target.id) {
               this.lastPendingApproval = null;
             }
@@ -1418,6 +1562,10 @@ class TelegramManager {
             reply = 'Folosește: /confirmare <confirmationId> (primit la o propunere Bau care atinge o zonă protejată).';
           } else if (typeof (this.hooks as any).onConfirmProtectedCommand === 'function') {
             reply = await (this.hooks as any).onConfirmProtectedCommand(confId, senderName);
+            const pendingProt = this.pendingProtectedApproval;
+            if (pendingProt && pendingProt.confirmationId === confId && !reply.includes('/aproba')) {
+              reply += `\nAcum poți aproba: /aproba ${pendingProt.cycleId} ${confId}`;
+            }
           } else {
             reply = 'Confirmarea zonelor protejate nu este configurată în server.';
           }
@@ -1444,20 +1592,30 @@ class TelegramManager {
             const pRes = await this.hooks.onPhotoCommand({ description: desc, senderName, chatId });
             reply = pRes.text || '';
             if (pRes.photo?.buffer) {
-              await this.sendPhotoMessage(chatId, pRes.photo.buffer, pRes.photo.caption || reply);
-              this.addLog({
-                timestamp: new Date().toISOString(),
-                chatId: maskChatId(chatId) || 'owner',
-                senderName,
-                username,
-                isOwner: true,
-                direction: 'in',
-                action: 'media',
-                incomingText: logIncomingText,
-                replyText: reply,
-                durationMs: Date.now() - t0,
+              const captionText = pRes.photo.caption || reply;
+              const sentPhoto = await this.sendPhotoMessage(chatId, pRes.photo.buffer, captionText);
+              if (sentPhoto) {
+                this.addLog({
+                  timestamp: new Date().toISOString(),
+                  chatId: maskChatId(chatId) || 'owner',
+                  senderName,
+                  username,
+                  isOwner: true,
+                  direction: 'in',
+                  action: 'media',
+                  incomingText: logIncomingText,
+                  replyText: reply,
+                  durationMs: Date.now() - t0,
+                });
+                return;
+              }
+              this.enqueueFailedMedia({
+                kind: 'photo',
+                chatId,
+                buffer: pRes.photo.buffer,
+                caption: captionText,
               });
-              return;
+              reply = `${reply || 'Poza a fost generată.'}\n⏳ Telegram nu a preluat poza acum — a fost pusă în coadă și va fi trimisă automat o singură dată la revenire.`;
             }
           }
         } else if (normalizedCmd === '/video') {
@@ -1479,20 +1637,30 @@ class TelegramManager {
             });
             reply = vRes.text || '';
             if (vRes.video?.buffer) {
-              await this.sendVideoMessage(chatId, vRes.video.buffer, vRes.video.caption || reply);
-              this.addLog({
-                timestamp: new Date().toISOString(),
-                chatId: maskChatId(chatId) || 'owner',
-                senderName,
-                username,
-                isOwner: true,
-                direction: 'in',
-                action: 'media',
-                incomingText: logIncomingText,
-                replyText: reply,
-                durationMs: Date.now() - t0,
+              const captionText = vRes.video.caption || reply;
+              const sentVideo = await this.sendVideoMessage(chatId, vRes.video.buffer, captionText);
+              if (sentVideo) {
+                this.addLog({
+                  timestamp: new Date().toISOString(),
+                  chatId: maskChatId(chatId) || 'owner',
+                  senderName,
+                  username,
+                  isOwner: true,
+                  direction: 'in',
+                  action: 'media',
+                  incomingText: logIncomingText,
+                  replyText: reply,
+                  durationMs: Date.now() - t0,
+                });
+                return;
+              }
+              this.enqueueFailedMedia({
+                kind: 'video',
+                chatId,
+                buffer: vRes.video.buffer,
+                caption: captionText,
               });
-              return;
+              reply = `${reply || 'Videoclipul a fost generat.'}\n⏳ Telegram nu a preluat videoclipul acum — a fost pus în coadă și va fi trimis automat o singură dată la revenire.`;
             }
           }
         } else if (normalizedCmd === '/fundal') {

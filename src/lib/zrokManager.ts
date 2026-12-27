@@ -97,6 +97,7 @@ let settingsPersistChain: Promise<void> = Promise.resolve();
 const ZROK_AUTH_PAUSE_MS = 6 * 60 * 60 * 1000;
 let deadTunnelAlertHandler: ((info: { code: number | null; signal: string | null; reason: string }) => void | boolean | Promise<void | boolean>) | null = null;
 let deadTunnelAlertSentForIncident = false;
+let pendingDeadTunnelAlertInfo: { code: number | null; signal: string | null; reason: string } | null = null;
 let manualTunnelStop = false;
 
 export function setZrokDeadTunnelAlertHandler(
@@ -111,23 +112,36 @@ export async function emitDeadTunnelAlertOnce(info: {
   reason: string;
 }): Promise<boolean> {
   if (deadTunnelAlertSentForIncident) return false;
-  if (!deadTunnelAlertHandler) return false;
+  if (!deadTunnelAlertHandler) {
+    pendingDeadTunnelAlertInfo = { ...info };
+    return false;
+  }
   deadTunnelAlertSentForIncident = true;
   try {
     const res = await deadTunnelAlertHandler(info);
     if ((res as any) === false) {
       deadTunnelAlertSentForIncident = false;
+      pendingDeadTunnelAlertInfo = { ...info };
       return false;
     }
+    pendingDeadTunnelAlertInfo = null;
     return true;
   } catch {
     deadTunnelAlertSentForIncident = false;
+    pendingDeadTunnelAlertInfo = { ...info };
     return false;
   }
 }
 
+export async function flushPendingDeadTunnelAlert(): Promise<boolean> {
+  if (!pendingDeadTunnelAlertInfo || deadTunnelAlertSentForIncident) return false;
+  const info = pendingDeadTunnelAlertInfo;
+  return await emitDeadTunnelAlertOnce(info);
+}
+
 export function resetZrokDeadTunnelIncidentForTest(): void {
   deadTunnelAlertSentForIncident = false;
+  pendingDeadTunnelAlertInfo = null;
   manualTunnelStop = false;
 }
 
@@ -257,6 +271,61 @@ function getZrokBasicAuthHeader(basicAuth?: string): Record<string, string> {
   return {};
 }
 
+export function hasConfiguredZrokBasicAuth(expectedBasicAuth?: string): boolean {
+  const val = (expectedBasicAuth ?? zrokSettingsCache.basicAuth ?? '').trim();
+  const colonIdx = val.indexOf(':');
+  return colonIdx > 0 && colonIdx < val.length - 1;
+}
+
+export function setZrokBasicAuthCacheForTest(basicAuth: string): void {
+  zrokSettingsCache.basicAuth = String(basicAuth || '').trim();
+}
+
+export function isTunnelProxiedRequest(
+  headers: Record<string, string | string[] | undefined>,
+  options?: { forceCheck?: boolean }
+): boolean {
+  if (options?.forceCheck) return true;
+  const host = String(headers['host'] || '').toLowerCase().split(':')[0].trim();
+  const fwdHost = String(headers['x-forwarded-host'] || '').toLowerCase().split(',')[0].split(':')[0].trim();
+  const zrokShareHeader = String(headers['x-zrok-share'] || headers['zrok-share'] || '').trim();
+  if (zrokShareHeader) return true;
+  return (
+    /(?:^|\.)zrok\.io$/i.test(host) ||
+    /(?:^|\.)zrok\.io$/i.test(fwdHost) ||
+    /(?:^|\.)trycloudflare\.com$/i.test(host) ||
+    /(?:^|\.)trycloudflare\.com$/i.test(fwdHost)
+  );
+}
+
+export function verifyZrokBasicAuthHeader(
+  authHeader: string | string[] | undefined,
+  expectedBasicAuth?: string
+): { configured: boolean; authorized: boolean } {
+  const expected = (expectedBasicAuth ?? zrokSettingsCache.basicAuth ?? '').trim();
+  const colonIdx = expected.indexOf(':');
+  if (colonIdx <= 0 || colonIdx >= expected.length - 1) {
+    return { configured: false, authorized: true };
+  }
+  const rawAuth = Array.isArray(authHeader) ? String(authHeader[0] || '') : String(authHeader || '');
+  const match = rawAuth.match(/^Basic\s+([A-Za-z0-9+/=]+)$/i);
+  if (!match?.[1]) {
+    return { configured: true, authorized: false };
+  }
+  let decoded = '';
+  try {
+    decoded = Buffer.from(match[1], 'base64').toString('utf8');
+  } catch {
+    return { configured: true, authorized: false };
+  }
+  const a = Buffer.from(decoded, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) {
+    return { configured: true, authorized: false };
+  }
+  return { configured: true, authorized: crypto.timingSafeEqual(a, b) };
+}
+
 export function sanitizeTunnelError(raw: string): string {
   let clean = String(raw || '').trim();
   if (!clean) return 'Eroare necunoscută tunel.';
@@ -284,7 +353,8 @@ export function isCloudflareFallbackConfigured(): boolean {
 
 export function canWatchdogAutoStartZrok(): boolean {
   if (zrokRunning || zrokProcess || cloudflaredProcess || startInFlight) return false;
-  return Date.now() >= zrokRetryAfterMs;
+  const pausedUntil = Math.max(zrokRetryAfterMs, Number(zrokSettingsCache.authPauseUntilMs || 0));
+  return Date.now() >= pausedUntil;
 }
 
 async function fetchPublicTunnelHealth(
@@ -1306,10 +1376,10 @@ async function startZrokTunnelInternal(
   }
 
   // SECURITY: never pass basic-auth password as a CLI argument (visible in process list / ps aux).
-  // Basic auth is kept encrypted in DB and verified via HTTP middleware / Authorization header.
+  // Basic auth is saved encrypted in DB and actively verified on tunnel HTTP requests via middleware.
   const colonIdx = cleanBasicAuth.indexOf(':');
   if (colonIdx > 0 && colonIdx < cleanBasicAuth.length - 1) {
-    pushZrokLog('Basic auth activat din configurația criptată (nu este transmis în argumentele procesului).');
+    pushZrokLog('Basic auth activat via middleware HTTP (parola este criptată în DB și verificată pe cererile tunelului).');
   }
 
   let spawnAttempts = 0;
@@ -1342,6 +1412,7 @@ async function startZrokTunnelInternal(
         zrokBackoffAttempts = 0;
         zrokRetryAfterMs = 0;
         deadTunnelAlertSentForIncident = false;
+        pendingDeadTunnelAlertInfo = null;
         manualTunnelStop = false;
         setZrokLastError(null);
         zrokFallbackNotice = null;
@@ -1743,13 +1814,15 @@ export async function runZrokDiagnostics(port: number = 3000): Promise<ZrokDiagn
   // 3. Vite + Express Host Header / Reverse Proxy compatibility check
   const t3 = Date.now();
   try {
+    const diagAuthSettings = await loadZrokSettings();
+    const diagBasicHeaders = getZrokBasicAuthHeader(diagAuthSettings.basicAuth);
     const [htmlRes, apiRes] = await Promise.all([
       fetch(`http://127.0.0.1:${port}/`, {
-        headers: { Host: 'zrok-test.shares.zrok.io', 'X-Forwarded-Proto': 'https' },
+        headers: { Host: 'zrok-test.shares.zrok.io', 'X-Forwarded-Proto': 'https', ...diagBasicHeaders },
         signal: AbortSignal.timeout(5000),
       }),
       fetch(`http://127.0.0.1:${port}/api/health`, {
-        headers: { Host: 'zrok-test.shares.zrok.io', 'X-Forwarded-Proto': 'https' },
+        headers: { Host: 'zrok-test.shares.zrok.io', 'X-Forwarded-Proto': 'https', ...diagBasicHeaders },
         signal: AbortSignal.timeout(5000),
       }),
     ]);

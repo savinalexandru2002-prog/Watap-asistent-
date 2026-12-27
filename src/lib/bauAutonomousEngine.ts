@@ -140,11 +140,50 @@ export const BAU_AI_FRESHNESS_WINDOW_MS = 15 * 60_000; // Proba AI doar dacă ni
 export const BAU_PROBLEM_DEDUP_WINDOW_MS = 15 * 60_000; // Fără propuneri/discuții duplicate pentru aceeași cauză
 const STAGED_CONFIRMATION_TTL_MS = 5 * 60_000;
 
+const BAU_MAX_STAGED_CONFIRMATIONS = 100;
+
 let bauState: BauAutonomousState = { ...DEFAULT_BAU_STATE };
 let isBauCycleRunning = false;
 let activeCycleAbortController: AbortController | null = null;
+const activeBauAbortControllers = new Set<AbortController>();
 let bauLoopTimer: ReturnType<typeof setTimeout> | null = null;
 let bauLoopGeneration = 0;
+
+export function createLinkedBauAbortController(externalSignal?: AbortSignal): {
+  controller: AbortController;
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  activeBauAbortControllers.add(controller);
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  return {
+    controller,
+    signal: controller.signal,
+    cleanup: () => {
+      activeBauAbortControllers.delete(controller);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    },
+  };
+}
+
+function abortAllActiveBauOperations(): void {
+  activeCycleAbortController?.abort();
+  for (const ctrl of Array.from(activeBauAbortControllers)) {
+    try {
+      ctrl.abort();
+    } catch {}
+  }
+}
 
 function raceWithPauseAbort<T>(
   promise: Promise<T>,
@@ -244,7 +283,7 @@ function detectForbiddenZone(input: BauSafetyValidationInput): {
         reason: `Zonă interzisă fără confirmare separată: sesiunea WhatsApp (${p}).`,
       };
     }
-    const confined = isConfinedSafeWorkspaceFile(wsRoot, p);
+    const confined = isConfinedSafeWorkspaceFile(wsRoot, p, { allowConfirmedProtected: true });
     if (!confined.ok) {
       return {
         blockedCategory: 'unsafe_path',
@@ -336,6 +375,11 @@ export function stageProtectedZoneConfirmation(params: {
   for (const [k, rec] of stagedProtectedConfirmations.entries()) {
     if (rec.expiresAtMs <= now) stagedProtectedConfirmations.delete(k);
   }
+  while (stagedProtectedConfirmations.size >= BAU_MAX_STAGED_CONFIRMATIONS) {
+    const oldestKey = stagedProtectedConfirmations.keys().next().value;
+    if (!oldestKey) break;
+    stagedProtectedConfirmations.delete(oldestKey);
+  }
 
   const id = `confirm-${now.toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
   const cleanPaths = (params.targetPaths || []).filter(Boolean).map((p) => sanitizeTextForClassroom(String(p)));
@@ -405,8 +449,9 @@ export function getBauStatusSnapshot(): BauAutonomousState {
 
 export function resetBauStateForTest(): void {
   bauLoopGeneration += 1;
-  activeCycleAbortController?.abort();
+  abortAllActiveBauOperations();
   activeCycleAbortController = null;
+  activeBauAbortControllers.clear();
   if (bauLoopTimer) {
     clearTimeout(bauLoopTimer);
     bauLoopTimer = null;
@@ -528,7 +573,7 @@ export async function startBauAutonomy(actor: string, persistFn?: PersistBauFn):
 
 export async function pauseBauAutonomy(actor: string, persistFn?: PersistBauFn): Promise<{ state: BauAutonomousState; dbOk: boolean }> {
   stopBauContinuousLoopTimer();
-  activeCycleAbortController?.abort();
+  abortAllActiveBauOperations();
   const nowIso = new Date().toISOString();
   bauState = {
     ...bauState,
@@ -558,9 +603,10 @@ export function validateBauActionSafety(input: BauSafetyValidationInput): BauSaf
     return { allowed: true };
   }
 
-  // Only allow bypass if backed by a verified, non-expired, owner-confirmed staged confirmation ID matching the exact payload
+  // Only allow bypass if NOT an unsafe workspace traversal/symlink/system-dir escape,
+  // and backed by a verified, non-expired, owner-confirmed staged confirmation ID matching exact payload.
   const confId = String(input.stagedConfirmationId || '').trim();
-  if (confId) {
+  if (confId && violation.blockedCategory !== 'unsafe_path') {
     const rec = stagedProtectedConfirmations.get(confId);
     const expectedFp = computeProtectedActionFingerprint(input);
     if (rec && rec.confirmedByOwner && rec.expiresAtMs > Date.now() && rec.fingerprint === expectedFp) {
@@ -615,7 +661,11 @@ export interface BauCycleDeps {
   repairDatabasePool: () => Promise<{ ok: boolean; detail: string }>;
   repairTunnel: () => Promise<{ ok: boolean; detail: string }>;
   clearExpiredAiCooldowns: () => number;
-  probeAiWithFailover: (maxBudgetCalls?: number, signal?: AbortSignal) => Promise<{
+  probeAiWithFailover: (
+    maxBudgetCalls?: number,
+    signal?: AbortSignal,
+    attemptTracker?: { count: number }
+  ) => Promise<{
     ok: boolean;
     modelUsed?: string;
     errorCode?: string;
@@ -624,7 +674,12 @@ export interface BauCycleDeps {
     replyText?: string;
   }>;
   getRecentHealthyAi?: (maxAgeMs: number) => { modelUsed: string; testedAt: string } | null;
-  gatherAiOpinions?: (problemContext: string, maxBudgetCalls?: number, signal?: AbortSignal) => Promise<{
+  gatherAiOpinions?: (
+    problemContext: string,
+    maxBudgetCalls?: number,
+    signal?: AbortSignal,
+    attemptTracker?: { count: number }
+  ) => Promise<{
     opinions: Array<{ sender: string; role: string; text: string }>;
     attemptedCalls: number;
   }>;
@@ -634,6 +689,7 @@ export interface BauCycleDeps {
     logsBlob: string;
     maxBudgetCalls?: number;
     signal?: AbortSignal;
+    attemptTracker?: { count: number };
   }) => Promise<BauCodeProposalCandidate | null>;
   checkCommits?: () => Promise<BauCommitCheckReport>;
   getCodeChangeSignature?: () => Promise<string> | string;
@@ -729,7 +785,18 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
   let aiCallsAttemptedInCycle = 0;
   let budgetExhausted = false;
 
+  const prevSnapshotOnPause = {
+    cycleCount: bauState.cycleCount,
+    lastProblemSignature: bauState.lastProblemSignature,
+    lastProblemReportedAt: bauState.lastProblemReportedAt,
+  };
+
   const abortedResult = async (stage: string): Promise<BauCycleRunResult> => {
+    bauState.cycleCount = prevSnapshotOnPause.cycleCount;
+    bauState.lastProblemSignature = prevSnapshotOnPause.lastProblemSignature;
+    bauState.lastProblemReportedAt = prevSnapshotOnPause.lastProblemReportedAt;
+    bauState.status = 'paused';
+    bauState.statusLabel = 'Pauză (Oprit)';
     bauState.lastResult = `Oprit sigur pe Pauză înainte de ${stage}.`;
     bauState.lastActionAt = new Date().toISOString();
     await persistBauState(deps.persistSetting);
@@ -743,7 +810,7 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
       repairsPerformed,
       aiCallsAttemptedInCycle,
       nonAiChecksCompleted: false,
-      proposalCycleId,
+      proposalCycleId: null,
     };
   };
 
@@ -989,29 +1056,48 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
         };
       } else {
         await persistBudgetNow();
-        const racedProbe = await raceWithPauseAbort(
-          deps.probeAiWithFailover(Math.min(remainingForProbe, probeResv.reserved), cycleAbort.signal),
-          cycleAbort.signal
-        );
-        if (racedProbe.aborted || !bauState.enabled) {
-          const startedCost = Math.min(1, probeResv.reserved);
-          const unusedRefund = Math.max(0, probeResv.reserved - startedCost);
-          if (unusedRefund > 0) atomicRefund(unusedRefund, probeResv.dateKey);
-          aiCallsAttemptedInCycle += startedCost;
+        const probeTracker = { count: 0 };
+        try {
+          const racedProbe = await raceWithPauseAbort(
+            deps.probeAiWithFailover(Math.min(remainingForProbe, probeResv.reserved), cycleAbort.signal, probeTracker),
+            cycleAbort.signal
+          );
+          if (racedProbe.aborted || !bauState.enabled || cycleAbort.signal.aborted) {
+            const startedCost = probeTracker.count > 0 ? Math.min(probeResv.reserved, probeTracker.count) : Math.min(1, probeResv.reserved);
+            const unusedRefund = Math.max(0, probeResv.reserved - startedCost);
+            if (unusedRefund > 0) atomicRefund(unusedRefund, probeResv.dateKey);
+            aiCallsAttemptedInCycle += startedCost;
+            await persistBudgetNow();
+            return await abortedResult('testarea AI (apel anulat la Pauză)');
+          }
+          aiProbeResult = racedProbe.value;
+          recordFactJournal('Bau', 'probeAiWithFailover', aiProbeResult.ok ? `OK (${aiProbeResult.modelUsed || 'router'})` : `EȘUAT (${aiProbeResult.errorCode || 'AI_INDISPONIBIL'})`);
+          const rawCounted = Math.max(probeTracker.count, Number(aiProbeResult.attemptedCalls || 0));
+          const actualProbe = Math.min(probeResv.reserved, rawCounted);
+          const refundProbe = Math.max(0, probeResv.reserved - actualProbe);
+          if (refundProbe > 0) atomicRefund(refundProbe, probeResv.dateKey);
+          if (rawCounted > probeResv.reserved) {
+            atomicReserve(rawCounted - probeResv.reserved, bauLimit);
+          }
+          aiCallsAttemptedInCycle += rawCounted;
           await persistBudgetNow();
-          return await abortedResult('testarea AI (apel anulat la Pauză)');
+        } catch (probeErr: any) {
+          const rawErrCalls = Math.max(probeTracker.count, Number(probeErr?.attemptedCalls ?? 1));
+          const usedErr = Math.min(probeResv.reserved, rawErrCalls);
+          const refundErr = Math.max(0, probeResv.reserved - usedErr);
+          if (refundErr > 0) atomicRefund(refundErr, probeResv.dateKey);
+          aiCallsAttemptedInCycle += usedErr;
+          await persistBudgetNow();
+          if (probeErr?.aborted || cycleAbort.signal.aborted || !bauState.enabled) {
+            return await abortedResult('testarea AI (apel anulat la Pauză)');
+          }
+          aiProbeResult = {
+            ok: false,
+            errorCode: extractErrorCodeFromMessage(probeErr?.message) || 'AI_INDISPONIBIL',
+            error: sanitizeProviderError(probeErr?.message || 'Eroare probă AI'),
+            attemptedCalls: usedErr,
+          };
         }
-        aiProbeResult = racedProbe.value;
-        recordFactJournal('Bau', 'probeAiWithFailover', aiProbeResult.ok ? `OK (${aiProbeResult.modelUsed || 'router'})` : `EȘUAT (${aiProbeResult.errorCode || 'AI_INDISPONIBIL'})`);
-        const rawCounted = Math.max(0, Number(aiProbeResult.attemptedCalls || 0));
-        const actualProbe = Math.min(probeResv.reserved, rawCounted);
-        const refundProbe = Math.max(0, probeResv.reserved - actualProbe);
-        if (refundProbe > 0) atomicRefund(refundProbe, probeResv.dateKey);
-        if (rawCounted > probeResv.reserved) {
-          atomicReserve(rawCounted - probeResv.reserved, bauLimit);
-        }
-        aiCallsAttemptedInCycle += rawCounted;
-        await persistBudgetNow();
 
         if (aiProbeResult.ok) {
           bauState.lastSuccessfulAiAt = new Date().toISOString();
@@ -1144,21 +1230,22 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
         const proposalReserveNeeded = hasProposerCall ? 1 : 0;
         const maxOpinionsBudget = Math.max(0, remainingBeforeOpinions - proposalReserveNeeded);
 
-        if (!budgetExhausted && aiProbeResult.ok && deps.gatherAiOpinions && maxOpinionsBudget >= 1 && bauState.enabled) {
+        if (!budgetExhausted && aiProbeResult.ok && deps.gatherAiOpinions && maxOpinionsBudget >= 1 && bauState.enabled && !cycleAbort.signal.aborted) {
           const estimatedOpinionCalls = Math.min(
             maxOpinionsBudget,
             Math.max(1, deps.getKnownConfiguredAiNames().length || 1)
           );
           const opResv = atomicReserve(estimatedOpinionCalls, bauLimit);
-          if (opResv.ok && bauState.enabled) {
+          if (opResv.ok && bauState.enabled && !cycleAbort.signal.aborted) {
             await persistBudgetNow();
+            const opTracker = { count: 0 };
             try {
               const racedOp = await raceWithPauseAbort(
-                deps.gatherAiOpinions(causeMsg, opResv.reserved, cycleAbort.signal),
+                deps.gatherAiOpinions(causeMsg, opResv.reserved, cycleAbort.signal, opTracker),
                 cycleAbort.signal
               );
-              if (racedOp.aborted || !bauState.enabled) {
-                const startedCost = Math.min(1, opResv.reserved);
+              if (racedOp.aborted || !bauState.enabled || cycleAbort.signal.aborted) {
+                const startedCost = opTracker.count > 0 ? Math.min(opResv.reserved, opTracker.count) : Math.min(1, opResv.reserved);
                 const unusedRefund = Math.max(0, opResv.reserved - startedCost);
                 if (unusedRefund > 0) atomicRefund(unusedRefund, opResv.dateKey);
                 aiCallsAttemptedInCycle += startedCost;
@@ -1166,7 +1253,7 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
                 return await abortedResult('opiniile AI (apel anulat la Pauză)');
               }
               const opRes = racedOp.value;
-              const opActualRaw = Math.max(0, Number(opRes.attemptedCalls || 0));
+              const opActualRaw = Math.max(opTracker.count, Number(opRes.attemptedCalls || 0));
               const usedNow = Math.min(opResv.reserved, opActualRaw);
               atomicRefund(Math.max(0, opResv.reserved - usedNow), opResv.dateKey);
               aiCallsAttemptedInCycle += usedNow;
@@ -1184,26 +1271,30 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
                 });
               }
             } catch (opErr: any) {
-              const errCalls = Math.max(0, Number(opErr?.attemptedCalls ?? Math.min(1, opResv.reserved)));
+              const errCalls = Math.max(opTracker.count, Number(opErr?.attemptedCalls ?? Math.min(1, opResv.reserved)));
               const usedErr = Math.min(opResv.reserved, errCalls);
               atomicRefund(Math.max(0, opResv.reserved - usedErr), opResv.dateKey);
               aiCallsAttemptedInCycle += usedErr;
               await persistBudgetNow();
+              if (opErr?.aborted || cycleAbort.signal.aborted || !bauState.enabled) {
+                return await abortedResult('opiniile AI (apel anulat la Pauză)');
+              }
             }
           } else if (opResv.reserved > 0) {
             atomicRefund(opResv.reserved, opResv.dateKey);
           }
         }
 
-        if (!bauState.enabled) return await abortedResult('crearea propunerii');
+        if (!bauState.enabled || cycleAbort.signal.aborted) return await abortedResult('crearea propunerii');
 
         if (deps.onProposalCreated) {
           let codeCandidate: BauCodeProposalCandidate | null = null;
           const remainingForProp = Math.max(0, bauLimit - deps.getBudgetUsed());
-          if (deps.proposeCodeOrDiagnostic && bauState.enabled && remainingForProp >= 1) {
+          if (deps.proposeCodeOrDiagnostic && bauState.enabled && !cycleAbort.signal.aborted && remainingForProp >= 1) {
             const propResv = atomicReserve(1, bauLimit);
-            if (propResv.ok && bauState.enabled) {
+            if (propResv.ok && bauState.enabled && !cycleAbort.signal.aborted) {
               await persistBudgetNow();
+              const propTracker = { count: 0 };
               try {
                 const racedProp = await raceWithPauseAbort(
                   deps.proposeCodeOrDiagnostic({
@@ -1212,11 +1303,12 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
                     logsBlob,
                     maxBudgetCalls: propResv.reserved,
                     signal: cycleAbort.signal,
+                    attemptTracker: propTracker,
                   }),
                   cycleAbort.signal
                 );
-                if (racedProp.aborted || !bauState.enabled) {
-                  const startedCost = Math.min(1, propResv.reserved);
+                if (racedProp.aborted || !bauState.enabled || cycleAbort.signal.aborted) {
+                  const startedCost = propTracker.count > 0 ? Math.min(propResv.reserved, propTracker.count) : Math.min(1, propResv.reserved);
                   const unusedRefund = Math.max(0, propResv.reserved - startedCost);
                   if (unusedRefund > 0) atomicRefund(unusedRefund, propResv.dateKey);
                   aiCallsAttemptedInCycle += startedCost;
@@ -1226,18 +1318,21 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
                 codeCandidate = racedProp.value;
                 const propActualRaw =
                   typeof codeCandidate?.attemptedCalls === 'number'
-                    ? Math.max(0, codeCandidate.attemptedCalls)
-                    : propResv.reserved;
+                    ? Math.max(propTracker.count, codeCandidate.attemptedCalls)
+                    : Math.max(propTracker.count, propResv.reserved);
                 const usedProp = Math.min(propResv.reserved, propActualRaw);
                 atomicRefund(Math.max(0, propResv.reserved - usedProp), propResv.dateKey);
                 aiCallsAttemptedInCycle += usedProp;
                 await persistBudgetNow();
               } catch (propErr: any) {
-                const errCalls = Math.max(0, Number(propErr?.attemptedCalls ?? 0));
+                const errCalls = Math.max(propTracker.count, Number(propErr?.attemptedCalls ?? 0));
                 const usedPropErr = Math.min(propResv.reserved, errCalls);
                 atomicRefund(Math.max(0, propResv.reserved - usedPropErr), propResv.dateKey);
                 aiCallsAttemptedInCycle += usedPropErr;
                 await persistBudgetNow();
+                if (propErr?.aborted || cycleAbort.signal.aborted || !bauState.enabled) {
+                  return await abortedResult('propunerea AI (apel anulat la Pauză)');
+                }
                 codeCandidate = null;
               }
             } else if (propResv.reserved > 0) {
@@ -1246,6 +1341,10 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
           } else if (deps.getBudgetUsed() >= bauLimit) {
             budgetExhausted = true;
             bauState.lastBudgetPausedAiAt = nowIso;
+          }
+
+          if (!bauState.enabled || cycleAbort.signal.aborted) {
+            return await abortedResult('salvarea propunerii (Pauză activată)');
           }
 
           // Validate any proposed safePatch against protected zones
