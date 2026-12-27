@@ -9,6 +9,7 @@ import {
   runSingleAiReply,
   sanitizeProviderError,
 } from './worldAiOrchestrator.ts';
+import { recordFactJournal } from './actionFactJournal.ts';
 
 export const MAX_VIDEO_BYTES = 20 * 1024 * 1024; // 20 MB
 export const MAX_VIDEO_SECONDS = 60; // 60 secunde
@@ -438,14 +439,27 @@ export async function transcribeIncomingAudioBuffer(params: {
     };
   }
 
-  const res = await routeAudioTranscription({
-    audioBuffer: params.buffer,
-    mimeType: params.mimeType,
-    filename: params.filename,
-    ai: params.ai,
-  });
+  let res: Awaited<ReturnType<typeof routeAudioTranscription>>;
+  try {
+    res = await routeAudioTranscription({
+      audioBuffer: params.buffer,
+      mimeType: params.mimeType,
+      filename: params.filename,
+      ai: params.ai,
+    });
+  } catch (err: any) {
+    const safeErr = sanitizeProviderError(err?.message || 'excepție necunoscută');
+    recordFactJournal('Media', 'audio:transcriere-exceptie', safeErr.slice(0, 180));
+    return {
+      ok: false,
+      transcript: null,
+      honestMessage: `Nu pot transcrie mesajul audio acum (${safeErr}).`,
+      error: safeErr,
+    };
+  }
 
   if (res.ok && res.text) {
+    recordFactJournal('Media', 'audio:transcriere', `OK (${res.modelUsed || 'router'})`);
     return {
       ok: true,
       transcript: res.text,
@@ -460,6 +474,7 @@ export async function transcribeIncomingAudioBuffer(params: {
     codeEntries.length > 0
       ? codeEntries.map(([id, code]) => `${id}: ${code}`).join(', ')
       : sanitizeProviderError(res.error || 'neconfigurat');
+  recordFactJournal('Media', 'audio:transcriere-eroare', shortCodes.slice(0, 180));
 
   return {
     ok: false,

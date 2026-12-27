@@ -73,16 +73,62 @@ export function ElectricianReportPanel() {
     }
   };
 
+  const CREATE_KEY_STORAGE = 'alexia_report_pending_create_key_v1';
+  const PHOTO_KEY_STORAGE = 'alexia_report_pending_photo_keys_v1';
   const createKeyRef = React.useRef<string | null>(null);
   const photoKeyMapRef = React.useRef<Record<string, string>>({});
+
+  const readStoredCreateKey = (): string | null => {
+    if (createKeyRef.current) return createKeyRef.current;
+    try {
+      const saved = typeof window !== 'undefined' ? window.sessionStorage?.getItem(CREATE_KEY_STORAGE) : null;
+      if (saved) {
+        createKeyRef.current = saved;
+        return saved;
+      }
+    } catch {}
+    return null;
+  };
+  const writeStoredCreateKey = (key: string | null) => {
+    createKeyRef.current = key;
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        if (key) window.sessionStorage.setItem(CREATE_KEY_STORAGE, key);
+        else window.sessionStorage.removeItem(CREATE_KEY_STORAGE);
+      }
+    } catch {}
+  };
+  const readStoredPhotoKeys = (): Record<string, string> => {
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        const raw = window.sessionStorage.getItem(PHOTO_KEY_STORAGE);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') {
+            photoKeyMapRef.current = { ...parsed, ...photoKeyMapRef.current };
+          }
+        }
+      }
+    } catch {}
+    return photoKeyMapRef.current;
+  };
+  const writeStoredPhotoKeys = (map: Record<string, string>) => {
+    photoKeyMapRef.current = map;
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        if (Object.keys(map).length > 0) window.sessionStorage.setItem(PHOTO_KEY_STORAGE, JSON.stringify(map));
+        else window.sessionStorage.removeItem(PHOTO_KEY_STORAGE);
+      }
+    } catch {}
+  };
 
   const handleCreate = async () => {
     setBusy(true);
     setNotice(null);
     setNoticeIsError(false);
     const idempotencyKey =
-      createKeyRef.current || `rep-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-    createKeyRef.current = idempotencyKey;
+      readStoredCreateKey() || `rep-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    writeStoredCreateKey(idempotencyKey);
     try {
       const res = await authedFetch('/api/reports', {
         method: 'POST',
@@ -95,7 +141,7 @@ export function ElectricianReportPanel() {
         setNotice(d.error || 'Eroare la crearea raportului în baza de date.');
         return;
       }
-      createKeyRef.current = null;
+      writeStoredCreateKey(null);
       setActive(d.report);
       setWorkersText('');
       setWhatsappText(d.whatsappText || '');
@@ -217,9 +263,11 @@ export function ElectricianReportPanel() {
       }
       setNoticeIsError(false);
       const sig = `${active.id}:${file.name}:${file.size}:${file.lastModified}`;
+      const existingPhotoMap = { ...readStoredPhotoKeys() };
       const idempotencyKey =
-        photoKeyMapRef.current[sig] || `ph-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-      photoKeyMapRef.current[sig] = idempotencyKey;
+        existingPhotoMap[sig] || `ph-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      existingPhotoMap[sig] = idempotencyKey;
+      writeStoredPhotoKeys(existingPhotoMap);
       try {
         const res = await authedFetch(`/api/reports/${encodeURIComponent(active.id)}/photos`, {
           method: 'POST',
@@ -232,7 +280,9 @@ export function ElectricianReportPanel() {
           setNotice(d.error || 'Eroare la salvarea pozei în baza de date.');
           return;
         }
-        delete photoKeyMapRef.current[sig];
+        const clearedMap = { ...readStoredPhotoKeys() };
+        delete clearedMap[sig];
+        writeStoredPhotoKeys(clearedMap);
         setActive(d.report);
         if (typeof d.whatsappText === 'string') setWhatsappText(d.whatsappText);
         await loadReports();

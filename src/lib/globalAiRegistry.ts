@@ -397,8 +397,10 @@ export function mergeAutoUpdatedAiRoster(params: {
   ];
 
   const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY);
+  const freshlyDiscoveredIds = new Set<string>();
   for (const cand of candidatesToIngest) {
     const providerId = cand.id.startsWith('net:') ? cand.id : `net:${cand.id}`;
+    freshlyDiscoveredIds.add(providerId);
     const existing = byId.get(providerId);
     if (existing) {
       byId.set(providerId, {
@@ -429,16 +431,25 @@ export function mergeAutoUpdatedAiRoster(params: {
     }
   }
 
-  // Keep roster crisp and high-signal (all 12 core families + up to 24 oldest/newest dynamic AIs = up to 36 entries)
+  // Keep roster crisp without churn: preserve core families & freshly discovered models;
+  // expire stale dynamic net: entries from previousRoster older than 30 days.
   const mergedList = Array.from(byId.values());
   const coreEntries = mergedList.filter((m) => !m.id.startsWith('net:'));
+  const ROSTER_EXPIRY_MS = 30 * 24 * 60 * 60 * 1000;
+  const nowMs = Date.parse(nowIso);
   const dynamicEntries = mergedList
-    .filter((m) => m.id.startsWith('net:'))
+    .filter((m) => {
+      if (!m.id.startsWith('net:')) return false;
+      if (freshlyDiscoveredIds.has(m.id)) return true;
+      const seenMs = Date.parse(String(m.lastVerifiedAt || m.firstSeenAt || ''));
+      if (Number.isFinite(seenMs) && nowMs - seenMs > ROSTER_EXPIRY_MS) return false;
+      return true;
+    })
     .sort((a, b) => {
-      // Show newest additions first alongside classic preserved models
       if (a.lifecycle === 'new' && b.lifecycle !== 'new') return -1;
       if (b.lifecycle === 'new' && a.lifecycle !== 'new') return 1;
-      return String(b.lastVerifiedAt || '').localeCompare(String(a.lastVerifiedAt || ''));
+      const cmpTime = String(b.firstSeenAt || b.lastVerifiedAt || '').localeCompare(String(a.firstSeenAt || a.lastVerifiedAt || ''));
+      return cmpTime !== 0 ? cmpTime : a.id.localeCompare(b.id);
     })
     .slice(0, 24);
 

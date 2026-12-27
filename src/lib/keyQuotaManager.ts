@@ -172,7 +172,6 @@ export async function initKeyQuotaManager(): Promise<number> {
     const parsed = JSON.parse(raw);
     const list: Array<[string, QuotaEntry]> = Array.isArray(parsed?.entries) ? parsed.entries : [];
     const now = Date.now();
-    keyQuotaMap.clear();
     for (const pair of list) {
       if (!Array.isArray(pair) || pair.length !== 2) continue;
       const [k, rawEntry] = pair;
@@ -205,7 +204,28 @@ export async function initKeyQuotaManager(): Promise<number> {
       // Prune stale inactive entries older than 7 days to keep DB key compact
       const isStale = entry.reqDay === 0 && entry.tokDay === 0 && entry.cooldownUntil <= now && (now - Number(rawEntry.lastMinReset || now)) > 7 * 86_400_000;
       if (!isStale) {
-        keyQuotaMap.set(String(k), entry);
+        const keyStr = String(k);
+        const existing = keyQuotaMap.get(keyStr);
+        if (existing) {
+          rollWindowsIfNeeded(existing, now);
+          const sameDay = existing.lastDayKey === entry.lastDayKey;
+          keyQuotaMap.set(keyStr, {
+            ...existing,
+            reqMin: Math.max(existing.reqMin, entry.reqMin),
+            reqDay: sameDay ? Math.max(existing.reqDay, entry.reqDay) : existing.reqDay,
+            tokMin: Math.max(existing.tokMin, entry.tokMin),
+            tokDay: sameDay ? Math.max(existing.tokDay, entry.tokDay) : existing.tokDay,
+            limitReqMin: existing.limitReqMin ?? entry.limitReqMin,
+            limitReqDay: existing.limitReqDay ?? entry.limitReqDay,
+            limitTokMin: existing.limitTokMin ?? entry.limitTokMin,
+            cooldownUntil: Math.max(existing.cooldownUntil, entry.cooldownUntil),
+            lastError: existing.lastError || entry.lastError,
+            resetAtIso: existing.resetAtIso || entry.resetAtIso,
+            resetAtLabel: existing.resetAtLabel || entry.resetAtLabel,
+          });
+        } else {
+          keyQuotaMap.set(keyStr, entry);
+        }
       }
     }
     initialized = true;

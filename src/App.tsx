@@ -277,6 +277,98 @@ const LOCAL_FALLBACK_AVATAR_SVG =
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200"><rect width="200" height="200" fill="#0B0E14"/><circle cx="100" cy="78" r="30" fill="#10b981" opacity="0.35"/><path d="M48 168c0-28 23-46 52-46s52 18 52 46" fill="#10b981" opacity="0.25"/></svg>`
   );
 
+function AuthedImg({
+  src,
+  fallbackSrc,
+  proxyFallbackSrc,
+  alt,
+  className,
+  referrerPolicy,
+}: {
+  src: string;
+  fallbackSrc: string;
+  proxyFallbackSrc?: string;
+  alt: string;
+  className?: string;
+  referrerPolicy?: React.HTMLAttributeReferrerPolicy;
+}) {
+  const [resolvedSrc, setResolvedSrc] = useState<string>(() =>
+    src.startsWith('/api/images/') ? LOCAL_FALLBACK_AVATAR_SVG : src
+  );
+  const stageRef = useRef<number>(0);
+
+  useEffect(() => {
+    stageRef.current = 0;
+    let active = true;
+    let objectUrl: string | null = null;
+    if (!src) {
+      setResolvedSrc(fallbackSrc.startsWith('/api/images/') ? LOCAL_FALLBACK_AVATAR_SVG : fallbackSrc);
+      return;
+    }
+    if (!src.startsWith('/api/images/')) {
+      setResolvedSrc(src);
+      return;
+    }
+    (async () => {
+      try {
+        const res = await authedFetch(src);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        if (!active) return;
+        objectUrl = URL.createObjectURL(blob);
+        setResolvedSrc(objectUrl);
+      } catch {
+        if (active) {
+          setResolvedSrc(fallbackSrc.startsWith('/api/images/') ? LOCAL_FALLBACK_AVATAR_SVG : fallbackSrc);
+        }
+      }
+    })();
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [src, fallbackSrc]);
+
+  const loadAuthed = async (url: string) => {
+    try {
+      const res = await authedFetch(url);
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      return URL.createObjectURL(blob);
+    } catch {
+      return null;
+    }
+  };
+
+  return (
+    <img
+      src={resolvedSrc}
+      alt={alt}
+      className={className}
+      referrerPolicy={referrerPolicy}
+      onError={async () => {
+        if (stageRef.current === 0 && proxyFallbackSrc && src.startsWith('http')) {
+          stageRef.current = 1;
+          const obj = await loadAuthed(proxyFallbackSrc);
+          if (obj) {
+            setResolvedSrc(obj);
+            return;
+          }
+        }
+        if (stageRef.current < 2 && fallbackSrc.startsWith('/api/images/')) {
+          stageRef.current = 2;
+          const obj = await loadAuthed(fallbackSrc);
+          if (obj) {
+            setResolvedSrc(obj);
+            return;
+          }
+        }
+        setResolvedSrc(LOCAL_FALLBACK_AVATAR_SVG);
+      }}
+    />
+  );
+}
+
 function normalizePhoneClient(raw?: string | null): string {
   if (!raw) return '';
   let digits = String(raw).replace(/[^0-9]/g, '');
@@ -1262,8 +1354,11 @@ export default function App() {
   const [userSpaceReports, setUserSpaceReports] = useState<string[]>([]);
   const [userSpaceMemory, setUserSpaceMemory] = useState<string[]>([]);
   const [userSpaceQuota, setUserSpaceQuota] = useState<{ usedToday: number; limitPerDay: number }>({ usedToday: 0, limitPerDay: 20 });
+  const [userSpaceCompact, setUserSpaceCompact] = useState<boolean>(false);
+  const [userSpaceLang, setUserSpaceLang] = useState<string>('ro');
   const [userSpaceNotice, setUserSpaceNotice] = useState<string | null>(null);
   const [ownerUsersList, setOwnerUsersList] = useState<Array<{ uid: string; email: string; displayName: string | null; status: string }>>([]);
+  const [ownerQuotaInputs, setOwnerQuotaInputs] = useState<Record<string, string>>({});
   const [showOwnerUsersModal, setShowOwnerUsersModal] = useState(false);
 
   useEffect(() => {
@@ -1280,17 +1375,22 @@ export default function App() {
         if (res.ok && d.role) {
           setAccountRole(d.role);
           if (d.role === 'approved') {
-            const [tRes, rRes, mRes, qRes] = await Promise.all([
+            const [tRes, rRes, mRes, qRes, sRes] = await Promise.all([
               authedFetch('/api/user/space/background_theme').then((r) => r.json()).catch(() => ({})),
               authedFetch('/api/user/space/reports').then((r) => r.json()).catch(() => ({})),
               authedFetch('/api/user/space/memory').then((r) => r.json()).catch(() => ({})),
               authedFetch('/api/user/space/quota').then((r) => r.json()).catch(() => ({})),
+              authedFetch('/api/user/space/settings').then((r) => r.json()).catch(() => ({})),
             ]);
             if (cancelled) return;
             if (tRes?.data?.theme) setUserSpaceTheme(String(tRes.data.theme));
             if (Array.isArray(rRes?.data)) setUserSpaceReports(rRes.data);
             if (Array.isArray(mRes?.data)) setUserSpaceMemory(mRes.data);
             if (qRes?.data && typeof qRes.data.limitPerDay === 'number') setUserSpaceQuota(qRes.data);
+            if (sRes?.data && typeof sRes.data === 'object') {
+              if (typeof sRes.data.compact === 'boolean') setUserSpaceCompact(sRes.data.compact);
+              if (typeof sRes.data.language === 'string' && sRes.data.language) setUserSpaceLang(sRes.data.language);
+            }
           }
         } else {
           setAccountRole('pending');
@@ -2379,6 +2479,36 @@ export default function App() {
                 </div>
               </div>
 
+              <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2">
+                <div className="text-xs font-semibold text-white">Setări personale</div>
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <label className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={userSpaceCompact}
+                      onChange={async (e) => {
+                        const next = e.target.checked;
+                        setUserSpaceCompact(next);
+                        await saveSection('settings', { compact: next, language: userSpaceLang }, 'Setările personale au fost salvate.');
+                      }}
+                    />
+                    Mod compact
+                  </label>
+                  <select
+                    value={userSpaceLang}
+                    onChange={async (e) => {
+                      const next = e.target.value;
+                      setUserSpaceLang(next);
+                      await saveSection('settings', { compact: userSpaceCompact, language: next }, 'Limba personală a fost salvată.');
+                    }}
+                    className="h-8 px-2.5 rounded-lg bg-[#0B0E14] border border-white/[0.12] text-xs text-white"
+                  >
+                    <option value="ro">Română</option>
+                    <option value="en">English</option>
+                  </select>
+                </div>
+              </div>
+
               <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-3">
                 <div className="text-xs font-semibold text-white">Rapoarte &amp; Memorie personală (izolate per cont Google)</div>
                 <div className="flex flex-wrap gap-2">
@@ -2665,7 +2795,31 @@ export default function App() {
                           <div className="font-medium text-white truncate">{u.displayName || u.email}</div>
                           <div className="text-[11px] text-slate-400 truncate">{u.email} · {u.status}</div>
                         </div>
-                        <div className="flex gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <input
+                            type="number"
+                            min={0}
+                            max={10000}
+                            placeholder="cotă"
+                            value={ownerQuotaInputs[u.uid] ?? ''}
+                            onChange={(e) => setOwnerQuotaInputs((prev) => ({ ...prev, [u.uid]: e.target.value }))}
+                            className="w-16 h-7 px-2 rounded bg-[#05070B] border border-white/[0.14] text-[11px] text-white"
+                          />
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const rawVal = Number(ownerQuotaInputs[u.uid] ?? 20);
+                              if (!Number.isFinite(rawVal) || rawVal < 0) return;
+                              await authedFetch(`/api/owner/users/${encodeURIComponent(u.uid)}/quota`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ limitPerDay: Math.floor(rawVal) }),
+                              });
+                            }}
+                            className="h-7 px-2 rounded bg-white/[0.1] hover:bg-white/[0.16] text-white border border-white/[0.14] cursor-pointer"
+                          >
+                            Cotă
+                          </button>
                           <button
                             type="button"
                             onClick={async () => {
@@ -3592,20 +3746,13 @@ export default function App() {
                   </div>
 
                   <div className="relative mx-auto w-48 h-48 sm:w-52 sm:h-52">
-                    <img
+                    <AuthedImg
                       src={currentAvatarUrl}
+                      proxyFallbackSrc={currentAvatarUrl.startsWith('http') ? `/api/images/proxy?url=${encodeURIComponent(currentAvatarUrl)}` : undefined}
+                      fallbackSrc={adminAvatar2027 || LOCAL_FALLBACK_AVATAR_SVG}
                       alt="Avatar WhatsApp"
                       className="w-full h-full rounded-full object-cover border-2 border-emerald-500/60 bg-[#05070B]"
                       referrerPolicy="no-referrer"
-                      onError={(e) => {
-                        const imgEl = e.target as HTMLImageElement;
-                        if (!imgEl.dataset.proxied && currentAvatarUrl.startsWith('http')) {
-                          imgEl.dataset.proxied = '1';
-                          imgEl.src = `/api/images/proxy?url=${encodeURIComponent(currentAvatarUrl)}`;
-                        } else {
-                          imgEl.src = adminAvatar2027 || LOCAL_FALLBACK_AVATAR_SVG;
-                        }
-                      }}
                     />
                     {updatingAvatar && (
                       <div className="absolute inset-0 bg-[#05070B]/80 rounded-full flex flex-col items-center justify-center text-xs gap-2">
@@ -3888,23 +4035,13 @@ export default function App() {
                                   isSelected ? 'border-emerald-400' : 'border-white/[0.08] hover:border-white/[0.3]'
                                 }`}
                               >
-                                <img
+                                <AuthedImg
                                   src={url}
+                                  proxyFallbackSrc={url.startsWith('http') ? `/api/images/proxy?url=${encodeURIComponent(url)}&theme=${encodeURIComponent(activeThemeQuery)}` : undefined}
+                                  fallbackSrc={`/api/images/generated?theme=${encodeURIComponent(activeThemeQuery)}&variant=${i}`}
                                   alt={`Poză ${i + 1}`}
                                   className="w-full h-full object-cover"
                                   referrerPolicy="no-referrer"
-                                  onError={(e) => {
-                                    const imgEl = e.target as HTMLImageElement;
-                                    if (!imgEl.dataset.proxied && url.startsWith('http')) {
-                                      imgEl.dataset.proxied = '1';
-                                      imgEl.src = `/api/images/proxy?url=${encodeURIComponent(url)}&theme=${encodeURIComponent(activeThemeQuery)}`;
-                                    } else if (!imgEl.dataset.createdFallback) {
-                                      imgEl.dataset.createdFallback = '1';
-                                      imgEl.src = `/api/images/generated?theme=${encodeURIComponent(activeThemeQuery)}&variant=${i}`;
-                                    } else {
-                                      imgEl.src = adminAvatar2027 || LOCAL_FALLBACK_AVATAR_SVG;
-                                    }
-                                  }}
                                 />
                                 <div className="absolute top-1.5 left-1.5 bg-[#05070B]/85 px-1.5 py-0.5 rounded text-[10px] font-mono text-slate-200 tabular-nums">
                                   #{i + 1}

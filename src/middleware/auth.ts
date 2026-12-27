@@ -112,7 +112,7 @@ export const requireApprovedUser = async (
   req: AuthRequest,
   res: Response,
   next: NextFunction,
-  tokenVerifier?: (token: string) => Promise<DecodedIdToken>
+  tokenVerifier: (token: string) => Promise<DecodedIdToken> = (t) => adminAuth.verifyIdToken(t)
 ) =>
   verifyUserRequest(
     req,

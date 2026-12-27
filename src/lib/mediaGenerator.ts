@@ -132,13 +132,21 @@ async function generateRawSpeechFile(
   const mp3Parts: Buffer[] = [];
   for (const chunk of chunks) {
     const ttsUrl = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(chunk)}&tl=ro&client=tw-ob`;
-    const res = await fetch(ttsUrl, {
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-      },
-      signal: AbortSignal.timeout(12000),
-    });
+    let res: Response;
+    try {
+      res = await fetch(ttsUrl, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        },
+        signal: AbortSignal.timeout(12000),
+      });
+    } catch (netErr: any) {
+      recordKeyUsage('google-tts', 'translate_tts', 'public', estimateTokensFromStrings(chunk, ''));
+      recordAnswerAudit({ provider: 'google-tts', model: 'translate_tts-ro', durationMs: Date.now() - gT0, statusCode: 503, profile: 'rapid' });
+      const prefix = ttsErrors.length > 0 ? `${ttsErrors.join(', ')}, ` : '';
+      throw new Error(`${prefix}Google TTS eroare rețea (${netErr?.message || 'timeout'})`);
+    }
     if (!res.ok) {
       recordKeyUsage('google-tts', 'translate_tts', 'public', estimateTokensFromStrings(chunk, ''));
       recordAnswerAudit({ provider: 'google-tts', model: 'translate_tts-ro', durationMs: Date.now() - gT0, statusCode: res.status, profile: 'rapid' });

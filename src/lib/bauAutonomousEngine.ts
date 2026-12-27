@@ -142,8 +142,35 @@ const STAGED_CONFIRMATION_TTL_MS = 5 * 60_000;
 
 let bauState: BauAutonomousState = { ...DEFAULT_BAU_STATE };
 let isBauCycleRunning = false;
+let activeCycleAbortController: AbortController | null = null;
 let bauLoopTimer: ReturnType<typeof setTimeout> | null = null;
 let bauLoopGeneration = 0;
+
+function raceWithPauseAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal
+): Promise<{ aborted: true } | { aborted: false; value: T }> {
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.resolve({ aborted: true });
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => resolve({ aborted: true });
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        if (signal.aborted) resolve({ aborted: true });
+        else resolve({ aborted: false, value });
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        if (signal.aborted) resolve({ aborted: true });
+        else reject(err);
+      }
+    );
+  });
+}
 let bauLoopConfig: { restIntervalMs: number; maxBackoffMs: number } = {
   restIntervalMs: BAU_DEFAULT_REST_INTERVAL_MS,
   maxBackoffMs: BAU_MAX_BACKOFF_MS,
@@ -378,6 +405,8 @@ export function getBauStatusSnapshot(): BauAutonomousState {
 
 export function resetBauStateForTest(): void {
   bauLoopGeneration += 1;
+  activeCycleAbortController?.abort();
+  activeCycleAbortController = null;
   if (bauLoopTimer) {
     clearTimeout(bauLoopTimer);
     bauLoopTimer = null;
@@ -499,6 +528,7 @@ export async function startBauAutonomy(actor: string, persistFn?: PersistBauFn):
 
 export async function pauseBauAutonomy(actor: string, persistFn?: PersistBauFn): Promise<{ state: BauAutonomousState; dbOk: boolean }> {
   stopBauContinuousLoopTimer();
+  activeCycleAbortController?.abort();
   const nowIso = new Date().toISOString();
   bauState = {
     ...bauState,
@@ -585,7 +615,7 @@ export interface BauCycleDeps {
   repairDatabasePool: () => Promise<{ ok: boolean; detail: string }>;
   repairTunnel: () => Promise<{ ok: boolean; detail: string }>;
   clearExpiredAiCooldowns: () => number;
-  probeAiWithFailover: (maxBudgetCalls?: number) => Promise<{
+  probeAiWithFailover: (maxBudgetCalls?: number, signal?: AbortSignal) => Promise<{
     ok: boolean;
     modelUsed?: string;
     errorCode?: string;
@@ -594,7 +624,7 @@ export interface BauCycleDeps {
     replyText?: string;
   }>;
   getRecentHealthyAi?: (maxAgeMs: number) => { modelUsed: string; testedAt: string } | null;
-  gatherAiOpinions?: (problemContext: string, maxBudgetCalls?: number) => Promise<{
+  gatherAiOpinions?: (problemContext: string, maxBudgetCalls?: number, signal?: AbortSignal) => Promise<{
     opinions: Array<{ sender: string; role: string; text: string }>;
     attemptedCalls: number;
   }>;
@@ -603,6 +633,7 @@ export interface BauCycleDeps {
     diagnosisSummary: string;
     logsBlob: string;
     maxBudgetCalls?: number;
+    signal?: AbortSignal;
   }) => Promise<BauCodeProposalCandidate | null>;
   checkCommits?: () => Promise<BauCommitCheckReport>;
   getCodeChangeSignature?: () => Promise<string> | string;
@@ -682,6 +713,8 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
 
   isBauCycleRunning = true;
   bauState.isRunningCycle = true;
+  const cycleAbort = new AbortController();
+  activeCycleAbortController = cycleAbort;
   const nowIso = new Date().toISOString();
   const todayKey = deps.getTodayKey();
   if (deps.getBudgetDate() !== todayKey) {
@@ -956,7 +989,16 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
         };
       } else {
         await persistBudgetNow();
-        aiProbeResult = await deps.probeAiWithFailover(Math.min(remainingForProbe, probeResv.reserved));
+        const racedProbe = await raceWithPauseAbort(
+          deps.probeAiWithFailover(Math.min(remainingForProbe, probeResv.reserved), cycleAbort.signal),
+          cycleAbort.signal
+        );
+        if (racedProbe.aborted || !bauState.enabled) {
+          atomicRefund(probeResv.reserved, probeResv.dateKey);
+          await persistBudgetNow();
+          return await abortedResult('testarea AI (apel anulat la Pauză)');
+        }
+        aiProbeResult = racedProbe.value;
         recordFactJournal('Bau', 'probeAiWithFailover', aiProbeResult.ok ? `OK (${aiProbeResult.modelUsed || 'router'})` : `EȘUAT (${aiProbeResult.errorCode || 'AI_INDISPONIBIL'})`);
         const rawCounted = Math.max(0, Number(aiProbeResult.attemptedCalls || 0));
         const actualProbe = Math.min(probeResv.reserved, rawCounted);
@@ -1108,7 +1150,16 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
           if (opResv.ok && bauState.enabled) {
             await persistBudgetNow();
             try {
-              const opRes = await deps.gatherAiOpinions(causeMsg, opResv.reserved);
+              const racedOp = await raceWithPauseAbort(
+                deps.gatherAiOpinions(causeMsg, opResv.reserved, cycleAbort.signal),
+                cycleAbort.signal
+              );
+              if (racedOp.aborted || !bauState.enabled) {
+                atomicRefund(opResv.reserved, opResv.dateKey);
+                await persistBudgetNow();
+                return await abortedResult('opiniile AI (apel anulat la Pauză)');
+              }
+              const opRes = racedOp.value;
               const opActualRaw = Math.max(0, Number(opRes.attemptedCalls || 0));
               const usedNow = Math.min(opResv.reserved, opActualRaw);
               atomicRefund(Math.max(0, opResv.reserved - usedNow), opResv.dateKey);
@@ -1148,12 +1199,22 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
             if (propResv.ok && bauState.enabled) {
               await persistBudgetNow();
               try {
-                codeCandidate = await deps.proposeCodeOrDiagnostic({
-                  problemsFound,
-                  diagnosisSummary: causeMsg,
-                  logsBlob,
-                  maxBudgetCalls: propResv.reserved,
-                });
+                const racedProp = await raceWithPauseAbort(
+                  deps.proposeCodeOrDiagnostic({
+                    problemsFound,
+                    diagnosisSummary: causeMsg,
+                    logsBlob,
+                    maxBudgetCalls: propResv.reserved,
+                    signal: cycleAbort.signal,
+                  }),
+                  cycleAbort.signal
+                );
+                if (racedProp.aborted || !bauState.enabled) {
+                  atomicRefund(propResv.reserved, propResv.dateKey);
+                  await persistBudgetNow();
+                  return await abortedResult('propunerea AI (apel anulat la Pauză)');
+                }
+                codeCandidate = racedProp.value;
                 const propActualRaw =
                   typeof codeCandidate?.attemptedCalls === 'number'
                     ? Math.max(0, codeCandidate.attemptedCalls)
@@ -1335,6 +1396,9 @@ export async function runBauAutonomousCycle(deps: BauCycleDeps): Promise<BauCycl
       proposalCycleId,
     };
   } finally {
+    if (activeCycleAbortController === cycleAbort) {
+      activeCycleAbortController = null;
+    }
     isBauCycleRunning = false;
     bauState.isRunningCycle = false;
   }

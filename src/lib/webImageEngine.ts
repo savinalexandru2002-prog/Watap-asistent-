@@ -2036,7 +2036,17 @@ export async function createCustomFallbackImageJpeg(options: {
   else if (/dragon|foc|lava|vulcan|phoenix/.test(lower)) motif = 'flame';
 
   if (options.aiClient && variant === 0) {
-    const activeGeminiKey = (process.env.GEMINI_API_KEY || '').trim() || 'primary';
+    let activeGeminiKey = (process.env.GEMINI_API_KEY || '').trim();
+    if (!activeGeminiKey) {
+      for (let i = 1; i <= 10; i++) {
+        const k = (process.env[`GEMINI_API_KEY_${i}`] || '').trim();
+        if (k) {
+          activeGeminiKey = k;
+          break;
+        }
+      }
+    }
+    if (!activeGeminiKey) activeGeminiKey = 'primary';
     for (const modelName of ['gemini-3.5-flash-lite', 'gemini-3.8-flash']) {
       if (!isKeyAvailable('gemini', modelName, activeGeminiKey)) continue;
       const motifPrompt = `For artwork theme "${theme}", reply ONLY one JSON object like {"motif":"mountains|cybercity|cosmos|ocean|supercar|flame","accent":"#10B981"}.`;

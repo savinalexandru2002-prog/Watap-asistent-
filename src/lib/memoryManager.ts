@@ -163,6 +163,17 @@ export function addOrUpdateContactFact(
   existing.facts = existing.facts.slice(0, 20);
   existing.lastInteractionAt = new Date().toISOString();
   map.set(key, existing);
+  const MAX_CONTACT_MEMORIES = 500;
+  if (map.size > MAX_CONTACT_MEMORIES) {
+    const entries = Array.from(map.entries()).sort(
+      (a, b) => Date.parse(a[1].lastInteractionAt || '') - Date.parse(b[1].lastInteractionAt || '')
+    );
+    let idx = 0;
+    while (map.size > MAX_CONTACT_MEMORIES && idx < entries.length) {
+      if (entries[idx][0] !== key) map.delete(entries[idx][0]);
+      idx += 1;
+    }
+  }
   return item;
 }
 

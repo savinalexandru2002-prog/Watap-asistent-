@@ -291,6 +291,9 @@ export async function initClassroomExperiment(configuredAis: Array<{ id: string;
   try {
     raw = await getSetting(EXPERIMENT_DB_KEY);
   } catch {
+    raw = null;
+  }
+  if (!raw) {
     const local = loadSafeLocalFallbackSnapshot(process.cwd(), EXPERIMENT_DB_KEY);
     if (local.ok && local.payload) {
       raw = JSON.stringify(local.payload);

@@ -1,6 +1,7 @@
 import { withDbRetry } from './index.ts';
 import { users } from './schema.ts';
 import { getSetting, setSetting } from './settings.ts';
+import { redactSecretsBeforeAi } from '../lib/secretRedactor.ts';
 
 export type UserApprovalStatus = 'pending' | 'approved' | 'blocked';
 
@@ -46,7 +47,7 @@ export async function getOrCreateUser(uid: string, email: string, displayName?: 
 
     return result[0];
   } catch (error) {
-    console.error('Database user upsert error:', error instanceof Error ? error.message : String(error));
+    console.error('Database user upsert error:', redactSecretsBeforeAi(error instanceof Error ? error.message : String(error)));
     throw new Error('Failed to sync user with database', { cause: error });
   }
 }
@@ -163,10 +164,18 @@ export async function getUserSpaceData<T = any>(uid: string, section: string, fa
   }
 }
 
-export async function setUserSpaceData(uid: string, section: string, value: unknown): Promise<boolean> {
+export async function setUserSpaceData(
+  uid: string,
+  section: string,
+  value: unknown,
+  opts?: { allowQuotaWrite?: boolean }
+): Promise<boolean> {
   const safeUid = normalizeSpaceUid(uid);
   if (!safeUid || !SAFE_SECTIONS.has(section)) {
     throw new Error('Spațiu utilizator invalid.');
+  }
+  if (section === 'quota' && !opts?.allowQuotaWrite) {
+    throw new Error('Cota poate fi modificată doar de proprietar.');
   }
   const serialized = JSON.stringify(value);
   if (serialized.length > 250_000) {

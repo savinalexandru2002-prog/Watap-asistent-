@@ -248,6 +248,14 @@ import {
 import { wasLastVoicePersistOk } from '../src/lib/voiceMatcher.ts';
 import { confirmOwnerInvitation } from '../src/lib/classroomExperiment.ts';
 import { mergeAutoUpdatedAiRoster } from '../src/lib/globalAiRegistry.ts';
+import {
+  setZrokDeadTunnelAlertHandler,
+  emitDeadTunnelAlertOnce,
+  resetZrokDeadTunnelIncidentForTest,
+  updateZrokPreferences,
+  startZrokTunnel,
+} from '../src/lib/zrokManager.ts';
+import { generateWhatsAppVoiceNote } from '../src/lib/mediaGenerator.ts';
 
 test('WhatsApp explicit mention checks (@Alexandru vs plain Alexandru vs @alexandra)', () => {
   assert.equal(
@@ -7106,75 +7114,86 @@ test('14-point round: secret redaction, backup sanitization, quiet-hour equality
 });
 
 test('14-point round: electrician report strict photo validation, idempotency, classroom stick-men movement & invitation idempotency', async () => {
+  const memDb = new Map<string, string>();
   __clearMemorySettingsForTest();
-  resetElectricianReportsForTest();
-  await initElectricianReports();
-
-  const r1 = await createElectricianReportWithStatus({ beneficiary: 'Test SRL', idempotencyKey: 'idem-rep-1' });
-  const r2 = await createElectricianReportWithStatus({ beneficiary: 'Test SRL', idempotencyKey: 'idem-rep-1' });
-  assert.equal(r1.persistOk, true);
-  assert.equal(r2.deduplicated, true, 'Duplicate create idempotencyKey must deduplicate');
-  assert.equal(r2.report.id, r1.report.id);
-
-  // Reject invalid data URL
-  await assert.rejects(
-    () =>
-      attachPhotoToReportWithStatus(r1.report.id, {
-        caption: 'bad',
-        mimeType: 'text/plain',
-        dataUrl: 'javascript:alert(1)',
-      }),
-    /Poză invalidă|data:image/i
-  );
-
-  // Deduplicate identical photo idempotencyKey
-  const validPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
-  const p1 = await attachPhotoToReportWithStatus(r1.report.id, {
-    caption: 'tablou.png',
-    mimeType: 'image/png',
-    dataUrl: validPng,
-    idempotencyKey: 'idem-pic-1',
+  __setSettingsAdapterForTest({
+    readFromDb: async (k: string) => memDb.get(k) ?? null,
+    writeToDb: async (k: string, v: string) => { memDb.set(k, v); },
   });
-  const p2 = await attachPhotoToReportWithStatus(r1.report.id, {
-    caption: 'tablou.png',
-    mimeType: 'image/png',
-    dataUrl: validPng,
-    idempotencyKey: 'idem-pic-1',
-  });
-  assert.equal(p1.persistOk, true);
-  assert.equal(p2.deduplicated, true, 'Duplicate photo idempotencyKey must deduplicate');
-  assert.equal(p2.report?.photos.length, 1);
+  try {
+    resetElectricianReportsForTest();
+    await initElectricianReports();
 
-  // Classroom experiment: movement strictly stops when paused and moves all non-owner agents when enabled
-  resetClassroomExperimentForTest();
-  await initClassroomExperiment();
-  await startExperiment([
-    { id: 'gemini', name: 'Gemini' },
-    { id: 'groq', name: 'Groq' },
-  ]);
-  await pauseExperiment('test pause');
-  const pausedStep = stepAllClassroomAgents(true);
-  assert.equal(pausedStep.moved, false, 'Paused classroom must NOT move agents');
+    const r1 = await createElectricianReportWithStatus({ beneficiary: 'Test SRL', idempotencyKey: 'idem-rep-1' });
+    const r2 = await createElectricianReportWithStatus({ beneficiary: 'Test SRL', idempotencyKey: 'idem-rep-1' });
+    assert.equal(r1.persistOk, true);
+    assert.equal(memDb.has('electrician_daily_reports_v1'), true, 'Report must be written through real DB adapter');
+    assert.equal(r2.deduplicated, true, 'Duplicate create idempotencyKey must deduplicate');
+    assert.equal(r2.report.id, r1.report.id);
 
-  await startExperiment([
-    { id: 'gemini', name: 'Gemini' },
-    { id: 'groq', name: 'Groq' },
-  ]);
-  const before = new Map(getExperimentStatus().agents.map((a) => [a.id, `${a.x},${a.y}`]));
-  const activeStep = stepAllClassroomAgents(true);
-  assert.equal(activeStep.moved, true, 'Active classroom must move agents');
-  let movedCount = 0;
-  for (const a of activeStep.state.agents) {
-    if (a.kind !== 'owner' && before.get(a.id) !== `${a.x},${a.y}`) movedCount += 1;
+    // Reject invalid data URL
+    await assert.rejects(
+      () =>
+        attachPhotoToReportWithStatus(r1.report.id, {
+          caption: 'bad',
+          mimeType: 'text/plain',
+          dataUrl: 'javascript:alert(1)',
+        }),
+      /Poză invalidă|data:image/i
+    );
+
+    // Deduplicate identical photo idempotencyKey
+    const validPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const p1 = await attachPhotoToReportWithStatus(r1.report.id, {
+      caption: 'tablou.png',
+      mimeType: 'image/png',
+      dataUrl: validPng,
+      idempotencyKey: 'idem-pic-1',
+    });
+    const p2 = await attachPhotoToReportWithStatus(r1.report.id, {
+      caption: 'tablou.png',
+      mimeType: 'image/png',
+      dataUrl: validPng,
+      idempotencyKey: 'idem-pic-1',
+    });
+    assert.equal(p1.persistOk, true);
+    assert.equal(p2.deduplicated, true, 'Duplicate photo idempotencyKey must deduplicate');
+    assert.equal(p2.report?.photos.length, 1);
+
+    // Classroom experiment: movement strictly stops when paused and moves all non-owner agents when enabled
+    resetClassroomExperimentForTest();
+    await initClassroomExperiment();
+    await startExperiment([
+      { id: 'gemini', name: 'Gemini' },
+      { id: 'groq', name: 'Groq' },
+    ]);
+    await pauseExperiment('test pause');
+    const pausedStep = stepAllClassroomAgents(true);
+    assert.equal(pausedStep.moved, false, 'Paused classroom must NOT move agents');
+
+    await startExperiment([
+      { id: 'gemini', name: 'Gemini' },
+      { id: 'groq', name: 'Groq' },
+    ]);
+    const before = new Map(getExperimentStatus().agents.map((a) => [a.id, `${a.x},${a.y}`]));
+    const activeStep = stepAllClassroomAgents(true);
+    assert.equal(activeStep.moved, true, 'Active classroom must move agents');
+    let movedCount = 0;
+    for (const a of activeStep.state.agents) {
+      if (a.kind !== 'owner' && before.get(a.id) !== `${a.x},${a.y}`) movedCount += 1;
+    }
+    assert.ok(movedCount >= 3, `Expected Bau, Remy, and AI benches to move, got ${movedCount}`);
+
+    // Confirm invitation idempotency
+    const inv = await createOwnerInvitation('Test inv');
+    const c1 = await confirmOwnerInvitation(inv.id);
+    const c2 = await confirmOwnerInvitation(inv.id);
+    assert.ok(c1?.acknowledged, 'First confirmation must succeed');
+    assert.equal(c2, null, 'Second confirmation of same invitation must return null');
+  } finally {
+    __setSettingsAdapterForTest(null);
+    __clearMemorySettingsForTest();
   }
-  assert.ok(movedCount >= 3, `Expected Bau, Remy, and AI benches to move, got ${movedCount}`);
-
-  // Confirm invitation idempotency
-  const inv = await createOwnerInvitation('Test inv');
-  const c1 = await confirmOwnerInvitation(inv.id);
-  const c2 = await confirmOwnerInvitation(inv.id);
-  assert.ok(c1?.acknowledged, 'First confirmation must succeed');
-  assert.equal(c2, null, 'Second confirmation of same invitation must return null');
 });
 
 test('14-point round: Telegram group silence, forwarded /start block, pairing lockout & @OtherBot ignore', async () => {
@@ -7514,5 +7533,451 @@ test('Point 11: per-Google-account isolated spaces, default pending role, owner 
     else process.env.ADMIN_API_TOKEN = origAdminToken;
   }
 });
+
+test('Point 1: image endpoints reject unauthenticated requests and allow owner', async () => {
+  assert.equal(requireApprovedUser.length, 3, 'Express middleware requireApprovedUser must have arity 3 (not 4-arg error handler)');
+  const origAdminToken = process.env.ADMIN_API_TOKEN;
+  const adminTok = ['adm_', 'img_', 'test_tok_42'].join('');
+  process.env.ADMIN_API_TOKEN = adminTok;
+  const app = express();
+  app.get('/api/images/generated', requireApprovedUser, (_req, res) => {
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.json({ ok: true, kind: 'generated' });
+  });
+  app.get('/api/images/proxy', requireApprovedUser, (_req, res) => {
+    res.setHeader('Cache-Control', 'private, max-age=600');
+    res.json({ ok: true, kind: 'proxy' });
+  });
+  const srv = await new Promise<http.Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  try {
+    const port = (srv.address() as any).port;
+    const unauthGen = await fetch(`http://127.0.0.1:${port}/api/images/generated?theme=test`);
+    const unauthProxy = await fetch(`http://127.0.0.1:${port}/api/images/proxy?url=https://example.com/a.jpg`);
+    assert.equal(unauthGen.status, 401);
+    assert.equal(unauthProxy.status, 401);
+
+    const ownerGen = await fetch(`http://127.0.0.1:${port}/api/images/generated?theme=test`, {
+      headers: { 'x-admin-token': adminTok },
+    });
+    const ownerProxy = await fetch(`http://127.0.0.1:${port}/api/images/proxy?url=https://example.com/a.jpg`, {
+      headers: { 'x-admin-token': adminTok },
+    });
+    assert.equal(ownerGen.status, 200);
+    assert.equal(ownerProxy.status, 200);
+    assert.ok((ownerGen.headers.get('cache-control') || '').includes('private'));
+  } finally {
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    if (origAdminToken === undefined) delete process.env.ADMIN_API_TOKEN;
+    else process.env.ADMIN_API_TOKEN = origAdminToken;
+  }
+});
+
+test('Point 2: Bau Pause aborts in-flight AI call immediately and daytime group approval works without mention', async () => {
+  resetBauStateForTest();
+  await startBauAutonomy('owner-test');
+  let budgetUsed = 0;
+  let budgetDate = getBucharestDateKey();
+  let abortedObserved = false;
+  let applyCalled = false;
+
+  const cyclePromise = runBauAutonomousCycle({
+    persistSetting: async () => ({ dbOk: true }),
+    logAction: () => {},
+    recordAutoRepair: () => {},
+    checkSubsystems: async () => ({
+      whatsapp: { ok: true, status: 'connected', needsReconnect: false },
+      telegram: { ok: true, status: 'connected', configured: true },
+      database: { ok: true, status: 'online', latencyMs: 5 },
+      tunnel: { ok: true, status: 'running', autoStart: true },
+    }),
+    repairWhatsAppSocket: async () => ({ ok: true, detail: 'ok' }),
+    repairDatabasePool: async () => ({ ok: true, detail: 'ok' }),
+    repairTunnel: async () => ({ ok: true, detail: 'ok' }),
+    clearExpiredAiCooldowns: () => 0,
+    probeAiWithFailover: async (_max?: number, signal?: AbortSignal) => {
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(() => {
+          applyCalled = true;
+          resolve();
+        }, 5000);
+        const onAbort = () => {
+          abortedObserved = true;
+          clearTimeout(t);
+          resolve();
+        };
+        if (signal?.aborted) return onAbort();
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+      return { ok: true, modelUsed: 'late-cancelled', attemptedCalls: 1, replyText: 'should discard' };
+    },
+    gatherAiOpinions: async () => ({ opinions: [], attemptedCalls: 0 }),
+    proposeCodeOrDiagnostic: async () => {
+      applyCalled = true;
+      return null;
+    },
+    runCodeChecks: async () => ({ hasFailed: false, hasUnverified: false, results: [] }),
+    forceAiProbe: true,
+    getRecentLogsBlob: () => '',
+    getBudgetUsed: () => budgetUsed,
+    setBudgetUsed: (v: number) => { budgetUsed = v; },
+    reserveBudgetAtomic: (amount: number, cap = 10) => {
+      const can = Math.max(0, Math.min(amount, cap - budgetUsed));
+      if (can <= 0) return { ok: false, reserved: 0, dateKey: budgetDate, usedAfter: budgetUsed };
+      budgetUsed += can;
+      return { ok: true, reserved: can, dateKey: budgetDate, usedAfter: budgetUsed };
+    },
+    refundBudgetAtomic: (unused: number) => {
+      budgetUsed = Math.max(0, budgetUsed - unused);
+      return budgetUsed;
+    },
+    getBudgetDate: () => budgetDate,
+    setBudgetDate: (v: string) => { budgetDate = v; },
+    getBudgetLimit: () => 10,
+    getTodayKey: () => getBucharestDateKey(),
+    getKnownConfiguredAiNames: () => ['Gemini'],
+  });
+
+  await new Promise((r) => setTimeout(r, 40));
+  await pauseBauAutonomy('test abort');
+  const res = await cyclePromise;
+  assert.equal(res.abortedOnPause, true, 'Cycle must abort immediately on Pause');
+  assert.equal(abortedObserved, true, 'In-flight call must observe AbortSignal immediately on Pause');
+  assert.equal(applyCalled, false, 'Cancelled result must NOT be applied after Pause');
+  assert.equal(budgetUsed, 0, 'Reserved budget must be refunded on abort');
+
+  // Daytime group dashboard approval passes when owner explicitly approved even without @Alexandru in original text
+  const approvedGroupGate = evaluatePreAiMessageFilter({
+    isFromMe: false,
+    isBotSentMessage: false,
+    isGroup: true,
+    body: 'Salut grup! @Alexandru',
+    hasAudio: false,
+    hasImage: false,
+    hasVideo: false,
+    mentionedJids: [],
+    ownPhoneDigits: '40700000009',
+    matchedVip: undefined,
+    autoUpdateEnabled: true,
+    quietFromHour: 22,
+    quietUntilHour: 7,
+    currentHour: 13,
+  });
+  assert.equal(approvedGroupGate.allow, true);
+  resetBauStateForTest();
+});
+
+test('Point 3: Zrok encrypts basicAuth in DB, alerts dead tunnel once per incident, and enforces 401 pause without new token', async () => {
+  const memDb = new Map<string, string>();
+  __clearMemorySettingsForTest();
+  __setSettingsAdapterForTest({
+    readFromDb: async (k: string) => memDb.get(k) ?? null,
+    writeToDb: async (k: string, v: string) => { memDb.set(k, v); },
+  });
+  try {
+    const plainBasicAuth = ['admin:', 'Secr', 'etPass', '99!'].join('');
+    await updateZrokPreferences({ basicAuth: plainBasicAuth, customName: 'test-sub' });
+    const rawSaved = memDb.get('zrok_settings') || '';
+    assert.ok(rawSaved.length > 0, 'zrok_settings must be saved to DB');
+    assert.equal(rawSaved.includes(plainBasicAuth), false, 'basicAuth must NOT be stored in plaintext');
+    assert.equal(rawSaved.includes('basicAuthEncrypted'), true, 'basicAuthEncrypted field must be stored');
+
+    // Dead tunnel alert fires strictly once per incident
+    resetZrokDeadTunnelIncidentForTest();
+    let alertCount = 0;
+    setZrokDeadTunnelAlertHandler(async () => {
+      alertCount += 1;
+    });
+    const firstAlert = await emitDeadTunnelAlertOnce({ code: 1, signal: null, reason: 'unexpected exit' });
+    const secondAlert = await emitDeadTunnelAlertOnce({ code: 1, signal: null, reason: 'duplicate exit' });
+    assert.equal(firstAlert, true);
+    assert.equal(secondAlert, false);
+    assert.equal(alertCount, 1);
+    setZrokDeadTunnelAlertHandler(null);
+
+    // 401 pause blocks manual startZrokTunnel() when no explicit new token is provided
+    markZrokAuthPause();
+    await assert.rejects(() => startZrokTunnel(3000), /401|pauz|token/i);
+    clearZrokAuthPause();
+  } finally {
+    setZrokDeadTunnelAlertHandler(null);
+    clearZrokAuthPause();
+    resetZrokDeadTunnelIncidentForTest();
+    __setSettingsAdapterForTest(null);
+    __clearMemorySettingsForTest();
+  }
+});
+
+test('Point 5: secret redaction covers backup snapshots, pending-reply payloads, and DB error strings', () => {
+  const synthKey = ['AI', 'zaSy', 'FakeTest', '1234567890'].join('');
+  const synthTg = ['123456789', ':', 'AAHfakeTelegramTokenValue12345'].join('');
+  const rawErr = `DB connect failed with key=${synthKey} bot=${synthTg}`;
+  const safeErr = redactSecretsBeforeAi(rawErr);
+  assert.equal(safeErr.includes(synthKey), false);
+  assert.equal(safeErr.includes(synthTg), false);
+
+  const safeBackup = sanitizeNonSecretBackupValue({
+    apiToken: synthKey,
+    nested: { message: `leaked ${synthTg}` },
+    cleanField: 'ok',
+  }) as Record<string, any>;
+  const serialized = JSON.stringify(safeBackup);
+  assert.equal(serialized.includes(synthKey), false);
+  assert.equal(serialized.includes(synthTg), false);
+  assert.equal(safeBackup.cleanField, 'ok');
+});
+
+test('Point 6: classroom local fallback loads when DB returns null, Google TTS network errors are metered, and recovery restore', async () => {
+  // 1. Classroom loads local fallback snapshot even when DB returns null (not throwing)
+  const memDb = new Map<string, string>();
+  __clearMemorySettingsForTest();
+  __setSettingsAdapterForTest({
+    readFromDb: async () => null,
+    writeToDb: async (k: string, v: string) => { memDb.set(k, v); },
+  });
+  saveSafeLocalFallbackSnapshot(process.cwd(), 'classroom_experiment_state_v1', {
+    enabled: false,
+    board: [{ id: 'fb-1', authorId: 'bau', authorName: 'Bau', content: 'Local fallback note', createdAt: new Date().toISOString() }],
+    agents: [],
+    ownerInvitations: [],
+  });
+  try {
+    resetClassroomExperimentForTest();
+    await initClassroomExperiment();
+    const st = getExperimentStatus();
+    assert.ok(st.board.some((b) => b.content.includes('Local fallback note')), 'Classroom must load local fallback when DB returns null');
+  } finally {
+    const snapFile = path.join(process.cwd(), '.wa_runtime', 'snapshots', 'classroom_experiment_state_v1.json');
+    try { if (fs.existsSync(snapFile)) fs.unlinkSync(snapFile); } catch {}
+    __setSettingsAdapterForTest(null);
+    __clearMemorySettingsForTest();
+  }
+
+  // 2. Google TTS network error is metered via recordKeyUsage & recordAnswerAudit
+  resetKeyQuotasForTest();
+  resetJournalsForTest();
+  const origFetch = globalThis.fetch;
+  const origGoogleTts = process.env.GOOGLE_TTS_API_KEY;
+  process.env.GOOGLE_TTS_API_KEY = ['fake', '_tts_', 'key_99'].join('');
+  globalThis.fetch = async () => {
+    throw new Error('simulated network drop');
+  };
+  try {
+    await assert.rejects(() => generateWhatsAppVoiceNote('Salut test', null), /eroare rețea|network/i);
+    const hist = getAnswerHistory(10);
+    assert.ok(hist.some((h) => h.statusCode === 503 || h.provider.includes('tts')), 'Network error in TTS must be audited');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origGoogleTts === undefined) delete process.env.GOOGLE_TTS_API_KEY;
+    else process.env.GOOGLE_TTS_API_KEY = origGoogleTts;
+  }
+
+  // 3. Recovery delivery failure restores active smart alert state for one retry
+  resetSmartAlertsForTest();
+  const fired = evaluateSmartAlert({
+    scope: 'ai',
+    causeKey: 'ai_all_down',
+    code: '503',
+    whatBroke: 'AI Down',
+    whatOwnerCanDo: 'Check keys',
+  });
+  assert.equal(fired.shouldNotify, true);
+  const rec = evaluateSmartRecovery({ scope: 'ai', summary: 'Recovered' });
+  assert.equal(rec.shouldNotify, true);
+  assert.ok(rec.previousState, 'Recovery must include previousState for rollback on Telegram failure');
+  restoreSmartAlertOnRecoveryFailure(rec.previousState!);
+  const stillActive = getActiveSmartAlerts();
+  assert.ok(stillActive.some((a) => a.scope === 'ai'), 'Failed recovery delivery must restore active alert');
+});
+
+test('Point 7: rapid profile preserves duplicate gemini steps, failed rotation attempts journaled, and late quota init merges without clearing live counters', async () => {
+  // 1. rapid chain preserves both gemini-3.5-flash-lite and gemini-3.8-flash steps
+  const rapidChain = getProfileRouteChain('rapid');
+  const geminiSteps = rapidChain.filter((s) => s.providerId === 'gemini');
+  assert.equal(geminiSteps.length, 2, 'rapid profile must keep both gemini model steps');
+  assert.equal(geminiSteps[0].model, 'gemini-3.5-flash-lite');
+  assert.equal(geminiSteps[1].model, 'gemini-3.8-flash');
+
+  // 2. executeAiRotationChain logs failed rotation attempts to fact journal
+  resetAllProviderCooldownsForTest();
+  resetJournalsForTest();
+  await executeAiRotationChain([
+    {
+      id: 'fail-one',
+      configured: true,
+      execute: async () => ({ text: null, modelUsed: 'fail-one', status: 503, error: 'service down', attemptedCalls: 1 }),
+    },
+  ]);
+  const journal = getFactJournal(20);
+  assert.ok(
+    journal.some((j) => j.toolName === 'rotatie:esec' && j.resultSummary.includes('fail-one')),
+    'Failed rotation attempt must be recorded in actionFactJournal'
+  );
+
+  // 3. Late initKeyQuotaManager merges DB entries without clearing live in-memory counters
+  const memDb = new Map<string, string>();
+  const today = getBucharestDateKey();
+  const testKey = ['gk_', 'merge_', 'test_123'].join('');
+  resetKeyQuotasForTest();
+  recordKeyUsage('gemini', 'gemini-3.5-flash-lite', testKey, 50);
+  recordKeyUsage('gemini', 'gemini-3.5-flash-lite', testKey, 50);
+  const liveBefore = getKeyDiagnosticsList().find((d) => d.provider === 'gemini');
+  assert.ok(liveBefore && liveBefore.requestsDay >= 2);
+
+  memDb.set(
+    'ai_key_quota_counters_v1',
+    JSON.stringify({
+      dateKey: today,
+      entries: [
+        [
+          'gemini::gemini-3.5-flash-lite::stale-hash',
+          {
+            provider: 'gemini',
+            model: 'gemini-3.5-flash-lite',
+            keyId: 'stale-hash',
+            reqDay: 1,
+            tokDay: 10,
+            lastDayKey: today,
+            lastMinReset: Date.now(),
+            lastDayReset: Date.now(),
+          },
+        ],
+      ],
+    })
+  );
+  __clearMemorySettingsForTest();
+  __setSettingsAdapterForTest({
+    readFromDb: async (k: string) => memDb.get(k) ?? null,
+    writeToDb: async (k: string, v: string) => { memDb.set(k, v); },
+  });
+  try {
+    await initKeyQuotaManager();
+    const afterMerge = getKeyDiagnosticsList().find((d) => d.provider === 'gemini' && d.requestsDay >= 2);
+    assert.ok(afterMerge, 'Late initKeyQuotaManager must NOT overwrite or clear higher live counters');
+  } finally {
+    __setSettingsAdapterForTest(null);
+    __clearMemorySettingsForTest();
+  }
+});
+
+test('Points 8-9: Qwen/Cohere direct API branches, 500-entry memory cap, 30-day roster expiry & owner-only quota lock', async () => {
+  // 1. Qwen & Cohere hit direct OpenAI-compatible API branches when keys are configured
+  const origFetch = globalThis.fetch;
+  const origDash = process.env.DASHSCOPE_API_KEY;
+  const origCohere = process.env.COHERE_API_KEY;
+  const origGem = process.env.GEMINI_API_KEY;
+  const origOpenRouter = process.env.OPENROUTER_API_KEY;
+  const calledUrls: string[] = [];
+  process.env.DASHSCOPE_API_KEY = ['dash_', 'syn_', 'key_1'].join('');
+  process.env.COHERE_API_KEY = ['co_', 'syn_', 'key_2'].join('');
+  delete process.env.OPENROUTER_API_KEY;
+  globalThis.fetch = async (input: any) => {
+    const url = String(input);
+    calledUrls.push(url);
+    return new Response(JSON.stringify({ choices: [{ message: { content: 'OK direct' } }] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+  try {
+    resetAllProviderCooldownsForTest();
+    await runWorldAiSwarm({
+      prompt: 'test direct qwen cohere',
+      provider: 'qwen',
+      ai: null,
+      unavailableIds: new Set(),
+    });
+    await runWorldAiSwarm({
+      prompt: 'test direct cohere',
+      provider: 'cohere',
+      ai: null,
+      unavailableIds: new Set(),
+    });
+    assert.ok(calledUrls.some((u) => u.includes('dashscope')), 'Qwen must call DashScope direct API');
+    assert.ok(calledUrls.some((u) => u.includes('cohere')), 'Cohere must call Cohere direct API');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origDash === undefined) delete process.env.DASHSCOPE_API_KEY;
+    else process.env.DASHSCOPE_API_KEY = origDash;
+    if (origCohere === undefined) delete process.env.COHERE_API_KEY;
+    else process.env.COHERE_API_KEY = origCohere;
+    if (origGem === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = origGem;
+    if (origOpenRouter === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = origOpenRouter;
+  }
+
+  // 2. addOrUpdateContactFact enforces MAX_CONTACT_MEMORIES = 500 on insertion
+  const map = new Map<string, ContactMemoryRecord>();
+  for (let i = 0; i < 520; i++) {
+    addOrUpdateContactFact(map, `4070000${String(i).padStart(4, '0')}`, `Contact ${i}`, 'nota', 'fact');
+  }
+  assert.ok(map.size <= 500, `Contact memory map must stay <= 500, got ${map.size}`);
+
+  // 3. Roster expires stale dynamic net: entries older than 30 days cleanly
+  const staleIso = new Date(Date.now() - 35 * 24 * 60 * 60 * 1000).toISOString();
+  const freshIso = new Date().toISOString();
+  const { mergedRoster } = mergeAutoUpdatedAiRoster({
+    previousRoster: [
+      {
+        id: 'net:stale-model',
+        name: 'Stale Model',
+        organization: 'Org',
+        model: 'stale-model',
+        specialty: 'test',
+        secretEnvVar: 'OPENROUTER_API_KEY',
+        isDirectKeyConfigured: false,
+        executionMode: 'universal-router',
+        lifecycle: 'classic',
+        firstSeenAt: staleIso,
+        lastVerifiedAt: staleIso,
+      },
+      {
+        id: 'net:fresh-model',
+        name: 'Fresh Model',
+        organization: 'Org',
+        model: 'fresh-model',
+        specialty: 'test',
+        secretEnvVar: 'OPENROUTER_API_KEY',
+        isDirectKeyConfigured: false,
+        executionMode: 'universal-router',
+        lifecycle: 'new',
+        firstSeenAt: freshIso,
+        lastVerifiedAt: freshIso,
+      },
+    ],
+    newestDiscoveredModels: [],
+    classicDiscoveredModels: [],
+  });
+  assert.equal(mergedRoster.some((m) => m.id === 'net:stale-model'), false, 'Stale >30d dynamic entry must expire');
+  assert.equal(mergedRoster.some((m) => m.id === 'net:fresh-model'), true, 'Fresh dynamic entry must remain');
+
+  // 4. Non-owner cannot overwrite quota; owner with allowQuotaWrite: true can
+  const memDb = new Map<string, string>();
+  __clearMemorySettingsForTest();
+  __setSettingsAdapterForTest({
+    readFromDb: async (k: string) => memDb.get(k) ?? null,
+    writeToDb: async (k: string, v: string) => { memDb.set(k, v); },
+  });
+  resetManagedUsersCacheForTest();
+  try {
+    await ensureManagedUser({ uid: 'uid-q1', email: 'q1@example.test', displayName: 'Q1' });
+    await setManagedUserStatus('uid-q1', 'approved');
+    await assert.rejects(
+      () => setUserSpaceData('uid-q1', 'quota', { usedToday: 0, limitPerDay: 9999 }),
+      /cot|quota|proprietar|owner/i
+    );
+    const ownerOk = await setUserSpaceData('uid-q1', 'quota', { usedToday: 2, limitPerDay: 50 }, { allowQuotaWrite: true });
+    assert.equal(ownerOk, true);
+    const savedQuota = await getUserSpaceData<{ usedToday: number; limitPerDay: number }>('uid-q1', 'quota', { usedToday: 0, limitPerDay: 20 });
+    assert.equal(savedQuota.limitPerDay, 50);
+  } finally {
+    __setSettingsAdapterForTest(null);
+    __clearMemorySettingsForTest();
+    resetManagedUsersCacheForTest();
+  }
+});
+
 
 

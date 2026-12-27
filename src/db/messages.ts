@@ -33,7 +33,7 @@ export async function saveWaMessage(data: {
     );
     return result[0] ?? null;
   } catch (error) {
-    console.error('Database error saving message:', error);
+    console.error('Database error saving message:', redactSecretsBeforeAi(error instanceof Error ? error.message : String(error)));
     // Non-fatal, do not crash message handler
     return null;
   }
@@ -51,7 +51,7 @@ export async function getRecentWaMessages(limit: number = 50) {
       'getRecentWaMessages'
     );
   } catch (error) {
-    console.error('Database error fetching messages:', error);
+    console.error('Database error fetching messages:', redactSecretsBeforeAi(error instanceof Error ? error.message : String(error)));
     return [];
   }
 }
@@ -64,7 +64,7 @@ export async function countWaMessages(): Promise<number> {
     );
     return Number(rows[0]?.count ?? 0);
   } catch (error) {
-    console.error('Database error counting messages:', error);
+    console.error('Database error counting messages:', redactSecretsBeforeAi(error instanceof Error ? error.message : String(error)));
     return 0;
   }
 }

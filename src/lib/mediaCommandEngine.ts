@@ -19,6 +19,7 @@ export interface MediaPhotoResult {
   error?: string;
   alertMessage?: string;
   recoveryMessage?: string;
+  recoveryPreviousState?: any;
 }
 
 export interface MediaVideoResult {
@@ -35,6 +36,7 @@ export interface MediaVideoResult {
   error?: string;
   alertMessage?: string;
   recoveryMessage?: string;
+  recoveryPreviousState?: any;
 }
 
 export interface MediaCommandDeps {
@@ -215,6 +217,7 @@ export async function generateOwnerPhoto(
       statusCode: 200,
       caption: `🖼️ Poză generată (${provider} · ${model}, ${durationMs}ms)\nDescriere: ${safeDesc.slice(0, 180)}`,
       recoveryMessage: recovery.shouldNotify ? recovery.message : undefined,
+      recoveryPreviousState: recovery.shouldNotify ? recovery.previousState : undefined,
     };
   }
 
@@ -293,6 +296,8 @@ export async function generateOwnerVideo(
 
   // 1. Real video provider path (only if explicitly configured or injected)
   let realVideoFailNote = '';
+  let realVideoFailStatus: number | null = null;
+  let realVideoFailProvider: string | null = null;
   if (deps.realVideoGenerator || isRealVideoProviderConfigured()) {
     try {
       const realRes = deps.realVideoGenerator
@@ -317,16 +322,21 @@ export async function generateOwnerVideo(
           statusCode: 200,
           caption: `🎬 Video real generat (${provider} · ${model}, ${durationMs}ms)\nDescriere: ${effectiveDesc.slice(0, 180)}`,
           recoveryMessage: recovery.shouldNotify ? recovery.message : undefined,
+          recoveryPreviousState: recovery.shouldNotify ? recovery.previousState : undefined,
         };
       }
       if (realRes && !realRes.ok) {
         const failCode = realRes.statusCode || 503;
         const provName = realRes.providerId || 'video-gen';
+        realVideoFailStatus = failCode;
+        realVideoFailProvider = provName;
         realVideoFailNote = ` (furnizor video real ${provName} indisponibil: HTTP ${failCode})`;
         recordFactJournal('Media', 'video:real-eroare', `${provName} HTTP ${failCode}: ${redactSecretsBeforeAi(realRes.error || 'indisponibil').slice(0, 160)}`);
       }
     } catch (err: any) {
       const safeErr = redactSecretsBeforeAi(err?.message || 'eroare').slice(0, 160);
+      realVideoFailStatus = 502;
+      realVideoFailProvider = 'video-gen';
       realVideoFailNote = ` (eroare video real: ${safeErr})`;
       recordFactJournal('Media', 'video:real-eroare', `excepție video real: ${safeErr}`);
     }
@@ -337,8 +347,8 @@ export async function generateOwnerVideo(
   const genFn = deps.imageGenerator || routeImageGeneration;
   const framesCollected: Array<{ buffer: Buffer; engine: string }> = [];
   let frameError = '';
-  let lastStatus = 503;
-  let lastProvider = 'poze';
+  let lastStatus = realVideoFailStatus ?? 503;
+  let lastProvider = realVideoFailProvider ?? 'poze';
   let frameAlreadyAudited = false;
 
   if (sourcePhotoBuffer && sourcePhotoBuffer.length > 256) {
@@ -427,6 +437,7 @@ export async function generateOwnerVideo(
         statusCode: 200,
         caption: `🎞️ ${clip.engine} (nu este video AI real${realVideoFailNote}) · cadru: ${framesCollected[0].engine} · ${durationMs}ms\nDescriere: ${effectiveDesc.slice(0, 180)}`,
         recoveryMessage: recovery.shouldNotify ? recovery.message : undefined,
+        recoveryPreviousState: recovery.shouldNotify ? recovery.previousState : undefined,
       };
     }
     throw new Error('ffmpeg/encoder nu a produs buffer video');

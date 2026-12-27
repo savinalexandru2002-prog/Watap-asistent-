@@ -1,6 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 import { redactSecretsBeforeAi } from './secretRedactor.ts';
-import { recordAnswerAudit } from './actionFactJournal.ts';
+import { recordAnswerAudit, recordFactJournal } from './actionFactJournal.ts';
 import {
   isKeyAvailable,
   recordKeyUsage,
@@ -851,6 +851,7 @@ async function discoverValidPollinationsModels(): Promise<{ models: string[]; ca
   let callsMade = 0;
   try {
     callsMade += 1;
+    recordKeyUsage('opensource', 'models-catalog', 'no-key', 1);
     const res = await fetch('https://text.pollinations.ai/models', {
       method: 'GET',
       signal: AbortSignal.timeout(4000),
@@ -1799,6 +1800,42 @@ async function invokeSingleWorldProvider(
       return null;
     }
 
+    if (provider === 'qwen' && process.env.DASHSCOPE_API_KEY) {
+      if (!tryReserveBudgetCall(attemptCounter, 1)) return null;
+      const out = await callOpenAICompatibleDetailed(
+        'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions',
+        process.env.DASHSCOPE_API_KEY,
+        'qwen-plus',
+        prompt,
+        systemInstruction
+      );
+      if (out.text) {
+        markProviderTestResult('qwen', true);
+        return { text: out.text, modelUsed: 'Qwen Plus (DashScope Direct)', direct: true };
+      }
+      const code = out.status ? `HTTP ${out.status}` : sanitizeProviderError(out.error || 'Qwen eșuat');
+      markProviderTestResult('qwen', false, code, code);
+      return null;
+    }
+
+    if (provider === 'cohere' && process.env.COHERE_API_KEY) {
+      if (!tryReserveBudgetCall(attemptCounter, 1)) return null;
+      const out = await callOpenAICompatibleDetailed(
+        'https://api.cohere.ai/compatibility/v1/chat/completions',
+        process.env.COHERE_API_KEY,
+        'command-r-plus',
+        prompt,
+        systemInstruction
+      );
+      if (out.text) {
+        markProviderTestResult('cohere', true);
+        return { text: out.text, modelUsed: 'Cohere Command R+ (Direct)', direct: true };
+      }
+      const code = out.status ? `HTTP ${out.status}` : sanitizeProviderError(out.error || 'Cohere eșuat');
+      markProviderTestResult('cohere', false, code, code);
+      return null;
+    }
+
     if (openRouterKey && provider !== 'gemini' && provider !== 'opensource' && provider !== 'openrouter') {
       const orModelMap: Record<string, string> = {
         claude: 'anthropic/claude-3.5-sonnet',
@@ -2170,6 +2207,7 @@ export async function runWorldAiSwarm(params: {
 export interface RotationCandidate {
   id: string;
   configured: boolean;
+  skipProviderCooldownOn404?: boolean;
   execute: (remainingBudgetCalls?: number) => Promise<{ text: string | null; modelUsed: string; status?: number; error?: string; attemptedCalls?: number }>;
 }
 
@@ -2254,12 +2292,19 @@ export async function executeAiRotationChain(
       const codeNum = out.status;
       const isTimeout = errText.toLowerCase().includes('timeout');
       const explicitCode = codeNum ? `HTTP ${codeNum}` : isTimeout ? 'timeout' : extractErrorCodeFromMessage(errText);
-      const isCooldownCode = codeNum === 429 || codeNum === 401 || codeNum === 403 || codeNum === 404 || (cand.id === 'opensource' && codeNum === 400) || isTimeout;
+      const isCooldownCode =
+        codeNum === 429 ||
+        codeNum === 401 ||
+        codeNum === 403 ||
+        (codeNum === 404 && !cand.skipProviderCooldownOn404) ||
+        (cand.id === 'opensource' && codeNum === 400) ||
+        isTimeout;
       if (isCooldownCode) {
         const blockMs = codeNum === 401 || codeNum === 403 ? 5 * 60_000 : cooldownDurationMs;
         setProviderCooldown(cand.id, explicitCode || 'timeout', errText, blockMs);
       }
       markProviderTestResult(cand.id, false, errText, explicitCode);
+      recordFactJournal('Router AI', 'rotatie:esec', `${cand.id}: ${explicitCode || errText}`.slice(0, 180));
       attemptsLog.push({ providerId: cand.id, status: codeNum, error: errText });
     } catch (err: any) {
       const errCallCount = Math.max(0, Number(err?.attemptedCalls ?? 1));
@@ -2280,6 +2325,7 @@ export async function executeAiRotationChain(
       if (errCallCount > 0) {
         markProviderTestResult(cand.id, false, msg, extractedCode);
       }
+      recordFactJournal('Router AI', 'rotatie:esec', `${cand.id}: ${extractedCode} ${msg}`.slice(0, 180));
       attemptsLog.push({ providerId: cand.id, error: msg });
     }
   }
@@ -2312,11 +2358,11 @@ export async function runSingleAiReply(params: {
   const geminiModelsOrder =
     profile === 'destept' ? ['gemini-3.8-flash', 'gemini-3.5-flash-lite'] : [...GEMINI_TEXT_MODELS];
 
-  const baseCandidates: RotationCandidate[] = [
-    {
-      id: 'gemini',
-      configured: getAllGeminiKeys().length > 0 || Boolean(ai),
-      execute: async (remainingBudget) => {
+  const makeGeminiCandidate = (overrideModels?: string[], skipProviderCooldownOn404?: boolean): RotationCandidate => ({
+    id: 'gemini',
+    configured: getAllGeminiKeys().length > 0 || Boolean(ai),
+    skipProviderCooldownOn404,
+    execute: async (remainingBudget) => {
         if (typeof remainingBudget === 'number' && remainingBudget <= 0) {
           return { text: null, modelUsed: 'gemini', error: 'Buget epuizat', attemptedCalls: 0 };
         }
@@ -2349,7 +2395,7 @@ export async function runSingleAiReply(params: {
           };
         }
 
-        const modelsToTry = geminiModelsOrder;
+        const modelsToTry = overrideModels && overrideModels.length > 0 ? overrideModels : geminiModelsOrder;
         let lastStatus: number | undefined;
         let lastModelFailed = modelsToTry[0];
         let lastError = 'Gemini nu a returnat răspuns cu nicio cheie';
@@ -2436,7 +2482,10 @@ export async function runSingleAiReply(params: {
         }
         return { text: null, modelUsed: lastModelFailed, status: lastStatus, error: lastError, attemptedCalls: gemAttempts };
       },
-    },
+  });
+
+  const baseCandidates: RotationCandidate[] = [
+    makeGeminiCandidate(),
     {
       id: 'github',
       configured: getAllGitHubTokens().length > 0,
@@ -2632,20 +2681,40 @@ export async function runSingleAiReply(params: {
     },
   ];
 
-  // Order candidates according to routing profile (rapid vs destept vs poze),
-  // promoting preferredProviderId first for sticky sessions (~30m continuity).
-  const profileOrder = getProfileProviderOrder(profile);
-  const candidates = [...baseCandidates].sort((a, b) => {
-    if (preferredProviderId) {
-      if (a.id === preferredProviderId && b.id !== preferredProviderId) return -1;
-      if (b.id === preferredProviderId && a.id !== preferredProviderId) return 1;
+  // Preserve EVERY step in the routing profile chain (do not collapse duplicate providers like
+  // gemini-3.5-flash-lite -> groq -> cerebras -> gemini-3.8-flash in 'rapid').
+  const routeChain = getProfileRouteChain(profile);
+  const byId = new Map<string, RotationCandidate>();
+  for (const c of baseCandidates) byId.set(c.id, c);
+  const providerCounts = new Map<string, number>();
+  for (const s of routeChain) {
+    providerCounts.set(s.providerId, (providerCounts.get(s.providerId) || 0) + 1);
+  }
+
+  const orderedFromChain: RotationCandidate[] = [];
+  const emittedIds = new Set<string>();
+  for (const step of routeChain) {
+    const base = byId.get(step.providerId);
+    if (!base) continue;
+    emittedIds.add(step.providerId);
+    if (step.providerId === 'gemini') {
+      const hasLaterGemini = (providerCounts.get('gemini') || 0) > 1;
+      orderedFromChain.push(makeGeminiCandidate([step.model], hasLaterGemini));
+    } else {
+      orderedFromChain.push(base);
     }
-    const idxA = profileOrder.indexOf(a.id);
-    const idxB = profileOrder.indexOf(b.id);
-    const normA = idxA === -1 ? 999 : idxA;
-    const normB = idxB === -1 ? 999 : idxB;
-    return normA - normB;
-  });
+  }
+  for (const c of baseCandidates) {
+    if (!emittedIds.has(c.id)) {
+      orderedFromChain.push(c);
+    }
+  }
+  const candidates = preferredProviderId
+    ? [
+        ...orderedFromChain.filter((c) => c.id === preferredProviderId).slice(0, 1),
+        ...orderedFromChain.filter((c, i) => !(c.id === preferredProviderId && i === orderedFromChain.findIndex((x) => x.id === preferredProviderId))),
+      ]
+    : orderedFromChain;
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -3912,9 +3981,8 @@ export async function routeImageGeneration(params: {
             config: { numberOfImages: 1, outputMimeType: 'image/jpeg' },
           });
           const durationMs = Date.now() - t0;
-          if (key) {
-            recordKeyUsage('gemini', 'imagen-3.0-generate-002', key, estimateTokensFromStrings(params.prompt, 'image'));
-          }
+          const meterKey = key || process.env.GEMINI_API_KEY || 'default-client';
+          recordKeyUsage('gemini', 'imagen-3.0-generate-002', meterKey, estimateTokensFromStrings(params.prompt, 'image'));
           const b64 = out?.generatedImages?.[0]?.image?.imageBytes;
           if (typeof b64 === 'string' && b64.length > 100) {
             const buf = Buffer.from(b64, 'base64');
@@ -3953,8 +4021,9 @@ export async function routeImageGeneration(params: {
         const statusNum =
           Number(err?.status || err?.code || 0) ||
           (msg.includes('429') ? 429 : msg.includes('503') ? 503 : msg.includes('403') ? 403 : msg.includes('401') ? 401 : msg.includes('404') ? 404 : 0);
+        const meterKey = key || process.env.GEMINI_API_KEY || 'default-client';
+        recordKeyUsage('gemini', 'imagen-3.0-generate-002', meterKey, estimateTokensFromStrings(params.prompt, ''));
         if (key) {
-          recordKeyUsage('gemini', 'imagen-3.0-generate-002', key, estimateTokensFromStrings(params.prompt, ''));
           if (statusNum === 429) {
             setGeminiKeyCooldown(key, 60_000);
             recordKeyCooldown('gemini', 'imagen-3.0-generate-002', key, 'HTTP 429', 60);

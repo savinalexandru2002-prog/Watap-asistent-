@@ -2,6 +2,7 @@ import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import fs from 'fs';
 import * as schema from './schema.ts';
+import { redactSecretsBeforeAi } from '../lib/secretRedactor.ts';
 
 declare global {
   var _postgresPool: Pool | undefined;
@@ -47,7 +48,7 @@ export const createPool = () => {
     });
 
     newPool.on('error', (err: any) => {
-      console.warn('Idle SQL pool client reset:', err?.message || err);
+      console.warn('Idle SQL pool client reset:', redactSecretsBeforeAi(String(err?.message || err)));
       if (global._postgresPool === newPool) {
         global._postgresPool = undefined;
         global._drizzleDb = undefined;
@@ -142,7 +143,7 @@ export async function withDbRetry<T>(
     } catch (err: any) {
       if (isTransientDbError(err) && attempt < maxAttempts) {
         const delayMs = attempt === 1 ? 300 : attempt === 2 ? 750 : 1500;
-        const msg = err?.cause?.message || err?.message || String(err);
+        const msg = redactSecretsBeforeAi(String(err?.cause?.message || err?.message || err));
         console.warn(
           `[DB_RETRY] Transient error on ${label} (attempt ${attempt}/${maxAttempts}): ${msg}. Resetting pool and retrying in ${delayMs}ms...`
         );

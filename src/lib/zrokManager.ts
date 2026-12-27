@@ -95,6 +95,39 @@ let zrokRetryAfterMs = 0;
 let authPauseStateVersion = 0;
 let settingsPersistChain: Promise<void> = Promise.resolve();
 const ZROK_AUTH_PAUSE_MS = 6 * 60 * 60 * 1000;
+let deadTunnelAlertHandler: ((info: { code: number | null; signal: string | null; reason: string }) => void | Promise<void>) | null = null;
+let deadTunnelAlertSentForIncident = false;
+let manualTunnelStop = false;
+
+export function setZrokDeadTunnelAlertHandler(
+  handler: ((info: { code: number | null; signal: string | null; reason: string }) => void | Promise<void>) | null
+): void {
+  deadTunnelAlertHandler = handler;
+}
+
+export async function emitDeadTunnelAlertOnce(info: {
+  code: number | null;
+  signal: string | null;
+  reason: string;
+}): Promise<boolean> {
+  if (deadTunnelAlertSentForIncident) return false;
+  deadTunnelAlertSentForIncident = true;
+  if (deadTunnelAlertHandler) {
+    try {
+      await deadTunnelAlertHandler(info);
+      return true;
+    } catch {
+      deadTunnelAlertSentForIncident = false;
+      return false;
+    }
+  }
+  return false;
+}
+
+export function resetZrokDeadTunnelIncidentForTest(): void {
+  deadTunnelAlertSentForIncident = false;
+  manualTunnelStop = false;
+}
 
 function setZrokLastError(msg: string | null): void {
   zrokLastError = msg;
@@ -576,11 +609,14 @@ async function loadZrokSettings(): Promise<ZrokSettings> {
       const decryptedToken = parsed.tokenEncrypted
         ? decryptZrokTokenFromDb(String(parsed.tokenEncrypted))
         : (parsed.token ? decryptZrokTokenFromDb(String(parsed.token)) : '');
+      const decryptedBasicAuth = parsed.basicAuthEncrypted
+        ? decryptZrokTokenFromDb(String(parsed.basicAuthEncrypted))
+        : (parsed.basicAuth ? decryptZrokTokenFromDb(String(parsed.basicAuth)) : '');
       zrokSettingsCache = {
         token: decryptedToken || process.env.ZROK_TOKEN || '',
         customName: parsed.customName || process.env.ZROK_CUSTOM_NAME || '',
         autoStart: typeof parsed.autoStart === 'boolean' ? parsed.autoStart : process.env.ZROK_AUTO_START === 'true',
-        basicAuth: parsed.basicAuth || '',
+        basicAuth: decryptedBasicAuth || '',
         lastPublicUrl: parsed.lastPublicUrl || '',
         authPauseUntilMs: effectiveAuthPauseUntilMs,
       };
@@ -605,12 +641,14 @@ async function saveZrokSettings(partial: Partial<ZrokSettings>): Promise<void> {
     zrokSettingsCache = { ...current, ...partial };
     try {
       const encrypted = encryptZrokTokenForDb(zrokSettingsCache.token);
+      const basicAuthEncrypted = encryptZrokTokenForDb(zrokSettingsCache.basicAuth);
       const dbPayload = {
         tokenEncrypted: encrypted,
         hasTokenStored: Boolean(zrokSettingsCache.token),
         customName: zrokSettingsCache.customName,
         autoStart: zrokSettingsCache.autoStart,
-        basicAuth: zrokSettingsCache.basicAuth,
+        basicAuthEncrypted,
+        hasBasicAuthStored: Boolean(zrokSettingsCache.basicAuth),
         lastPublicUrl: zrokSettingsCache.lastPublicUrl,
         authPauseUntilMs: zrokSettingsCache.authPauseUntilMs || 0,
       };
@@ -623,15 +661,24 @@ async function saveZrokSettings(partial: Partial<ZrokSettings>): Promise<void> {
   return settingsPersistChain;
 }
 
-function execZrok(args: string[], timeoutMs: number = 15000): Promise<{ stdout: string; stderr: string }> {
+function execZrok(
+  args: string[],
+  timeoutMs: number = 15000,
+  extraEnv?: Record<string, string>
+): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    execFile(ZROK_BIN_PATH, args, { env: getZrokEnv(), timeout: timeoutMs }, (err, stdout, stderr) => {
-      if (err) {
-        const msg = (stderr || stdout || err.message || 'zrok command failed').toString().trim();
-        return reject(new Error(msg));
+    execFile(
+      ZROK_BIN_PATH,
+      args,
+      { env: extraEnv ? { ...getZrokEnv(), ...extraEnv } : getZrokEnv(), timeout: timeoutMs },
+      (err, stdout, stderr) => {
+        if (err) {
+          const msg = (stderr || stdout || err.message || 'zrok command failed').toString().trim();
+          return reject(new Error(msg));
+        }
+        resolve({ stdout: stdout.toString(), stderr: stderr.toString() });
       }
-      resolve({ stdout: stdout.toString(), stderr: stderr.toString() });
-    });
+    );
   });
 }
 
@@ -825,6 +872,7 @@ async function cleanupStaleZrokResources(
 }
 
 async function stopTunnelProcessOnly(): Promise<void> {
+  manualTunnelStop = true;
   if (zrokProcess) {
     pushZrokLog('Se oprește tunelul Zrok...');
     const proc = zrokProcess;
@@ -945,7 +993,7 @@ export async function enableZrok(
   description: string = ZROK_ENV_DESC,
   opts?: {
     fallbackPort?: number;
-    execFn?: (args: string[], timeoutMs: number) => Promise<{ stdout: string; stderr: string }>;
+    execFn?: (args: string[], timeoutMs: number, extraEnv?: Record<string, string>) => Promise<{ stdout: string; stderr: string }>;
     isCfConfigured?: () => boolean;
     startCfFallback?: (p: number, reason: string) => Promise<ZrokStatusSnapshot>;
   }
@@ -1016,9 +1064,14 @@ export async function enableZrok(
     wipeLocalZrokEnv();
   }
 
-  pushZrokLog('Se activează mediul Zrok cu noul token...');
+  pushZrokLog('Se activează mediul Zrok cu noul token (via env, nu argument CLI)...');
   try {
-    const { stdout, stderr } = await runExec(['enable', cleanToken, '--headless', '-d', description], 20000);
+    // SECURITY: never pass Zrok token as a CLI argument (visible in process list / ps aux).
+    const { stdout, stderr } = await runExec(
+      ['enable', '--headless', '-d', description],
+      20000,
+      { ZROK_ENABLE_TOKEN: cleanToken }
+    );
     if (stdout) pushZrokLog(stdout, [cleanToken]);
     if (stderr) pushZrokLog(stderr, [cleanToken]);
     if (!opts?.execFn) {
@@ -1112,7 +1165,8 @@ export async function startZrokTunnel(
     }
   }
 
-  if (!opts?.fromWatchdog) {
+  // Only clear 401 pause / backoff when an explicit NEW token is supplied.
+  if (opts?.token && opts.token.trim()) {
     zrokBackoffAttempts = 0;
     zrokRetryAfterMs = 0;
   }
@@ -1131,12 +1185,12 @@ async function startZrokTunnelInternal(
   opts?: { customName?: string; basicAuth?: string; autoStart?: boolean; token?: string; fromWatchdog?: boolean }
 ): Promise<ZrokStatusSnapshot> {
   registerZrokShutdownHooks();
-  await ensureZrokBinary();
   const settings = await loadZrokSettings();
   const pausedUntil = Math.max(zrokRetryAfterMs, Number(settings.authPauseUntilMs || 0));
-  if (!opts?.token && pausedUntil > Date.now() && opts?.fromWatchdog) {
+  if (!opts?.token?.trim() && pausedUntil > Date.now()) {
     throw new Error(zrokLastError || buildZrokAuthPausedMessage());
   }
+  await ensureZrokBinary();
 
   if (opts?.token && opts.token.trim()) {
     const enRes = await enableZrok(opts.token.trim(), ZROK_ENV_DESC, { fallbackPort: port });
@@ -1283,6 +1337,8 @@ async function startZrokTunnelInternal(
         clearTimers();
         zrokBackoffAttempts = 0;
         zrokRetryAfterMs = 0;
+        deadTunnelAlertSentForIncident = false;
+        manualTunnelStop = false;
         setZrokLastError(null);
         zrokFallbackNotice = null;
         activeTunnelProvider = 'zrok';
@@ -1489,6 +1545,12 @@ async function startZrokTunnelInternal(
               zrokLogs[zrokLogs.length - 1] ||
               `Tunelul Zrok s-a oprit neașteptat (cod ${code ?? 'unknown'}).`
           );
+        } else if (!manualTunnelStop) {
+          void emitDeadTunnelAlertOnce({
+            code: code ?? null,
+            signal: signal ?? null,
+            reason: `Tunelul Zrok s-a oprit neașteptat (cod=${code ?? 'null'}, signal=${signal ?? 'none'}).`,
+          });
         }
       });
 

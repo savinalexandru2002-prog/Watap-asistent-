@@ -63,6 +63,7 @@ import {
   runZrokDiagnostics,
   autoStartZrokIfConfigured,
   sanitizeTunnelError,
+  setZrokDeadTunnelAlertHandler,
 } from './src/lib/zrokManager.ts';
 import { generateWhatsAppVoiceNote, generateWhatsAppVideoClip } from './src/lib/mediaGenerator.ts';
 import {
@@ -5819,7 +5820,7 @@ async function startServer() {
 
   app.post('/api/backup/create-auto', requireAdmin, async (req, res) => {
     try {
-      const snap = await createBackupSnapshotObject();
+      const snap = sanitizeNonSecretBackupValue(await createBackupSnapshotObject());
       const persisted = await persistSettingWithLocalFallback('daily_auto_backup', JSON.stringify(snap), snap, 'daily_auto_backup');
       if (!persisted.dbOk) {
         return res.status(503).json({
@@ -5836,7 +5837,7 @@ async function startServer() {
       addWaLog('💾 Backup complet salvat în baza de date și în copie locală sanitarizată.');
       res.json({ success: true, dbSaved: true, localBackupSaved: persisted.localSaved, snapshot: snap });
     } catch (e: any) {
-      res.status(500).json({ success: false, error: e?.message });
+      res.status(500).json({ success: false, error: sanitizeProviderError(e?.message || 'Eroare backup') });
     }
   });
 
@@ -6162,9 +6163,17 @@ async function startServer() {
       }
       item.status = 'rejected';
       addWaLog(`❌ Răspuns propus pentru ${item.senderName} a fost respins de Alexandru.`);
-      res.json({ success: true, rejected: true, item });
+      res.json({
+        success: true,
+        rejected: true,
+        item: {
+          ...item,
+          incomingText: redactSecretsBeforeAi(item.incomingText || ''),
+          proposedReply: redactSecretsBeforeAi(item.proposedReply || ''),
+        },
+      });
     } catch (e: any) {
-      res.status(500).json({ success: false, error: e?.message });
+      res.status(500).json({ success: false, error: sanitizeProviderError(e?.message || 'Eroare respingere') });
     }
   });
 
@@ -8225,7 +8234,7 @@ Text de tradus:
   });
 
   // ==================== 8. IMAGE CONVERSION, PROXY & LOCAL CREATOR FALLBACK ====================
-  app.get('/api/images/generated', async (req, res) => {
+  app.get('/api/images/generated', requireApprovedUser, async (req, res) => {
     try {
       const theme = String(req.query.theme || 'peisaj natura').trim();
       const variant = Number(req.query.variant || 0);
@@ -8237,10 +8246,10 @@ Text de tradus:
         aiClient: ai,
       });
       res.setHeader('Content-Type', 'image/jpeg');
-      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.setHeader('Cache-Control', 'private, max-age=300');
       res.send(buf);
     } catch (e: any) {
-      res.status(500).send(e?.message || 'Generated image error');
+      res.status(500).send(sanitizeProviderError(e?.message || 'Generated image error'));
     }
   });
 
@@ -8261,11 +8270,11 @@ Text de tradus:
         wasFallbackCreated: verified.wasFallbackCreated,
       });
     } catch (e: any) {
-      res.status(500).json({ error: e?.message || 'Conversion error' });
+      res.status(500).json({ error: sanitizeProviderError(e?.message || 'Conversion error') });
     }
   });
 
-  app.get('/api/images/proxy', async (req, res) => {
+  app.get('/api/images/proxy', requireApprovedUser, async (req, res) => {
     try {
       const { url, theme } = req.query;
       if (!url) return res.status(400).send('Missing url');
@@ -8275,7 +8284,7 @@ Text de tradus:
         allowFallbackCreation: true,
       });
       res.setHeader('Content-Type', 'image/jpeg');
-      res.setHeader('Cache-Control', 'public, max-age=600');
+      res.setHeader('Cache-Control', 'private, max-age=600');
       res.send(verified.buffer);
     } catch {
       res.status(500).send('Proxy error');
@@ -8547,7 +8556,10 @@ Text de tradus:
       });
     }
     if (out.recoveryMessage) {
-      void telegramManager.sendOwnerAlert('media_photo-recovery', 'ok', out.recoveryMessage, 0).catch(() => {});
+      const recSent = await telegramManager.sendOwnerAlert('media_photo-recovery', 'ok', out.recoveryMessage, 0).catch(() => false);
+      if (!recSent && out.recoveryPreviousState) {
+        restoreSmartAlertOnRecoveryFailure(out.recoveryPreviousState);
+      }
     }
     res.json({
       success: true,
@@ -8591,7 +8603,10 @@ Text de tradus:
       });
     }
     if (out.recoveryMessage) {
-      void telegramManager.sendOwnerAlert('media_video-recovery', 'ok', out.recoveryMessage, 0).catch(() => {});
+      const recSent = await telegramManager.sendOwnerAlert('media_video-recovery', 'ok', out.recoveryMessage, 0).catch(() => false);
+      if (!recSent && out.recoveryPreviousState) {
+        restoreSmartAlertOnRecoveryFailure(out.recoveryPreviousState);
+      }
     }
     res.json({
       success: true,
@@ -8841,14 +8856,31 @@ Text de tradus:
     }
   });
 
+  app.post('/api/owner/users/:uid/quota', requireAdmin, async (req, res) => {
+    try {
+      const targetUid = String(req.params.uid || '').trim();
+      const limitPerDay = Math.max(0, Math.min(10000, Math.floor(Number(req.body?.limitPerDay ?? 20))));
+      const current = await getUserSpaceData<{ usedToday?: number; limitPerDay?: number }>(targetUid, 'quota', { usedToday: 0, limitPerDay: 20 });
+      const next = { usedToday: Math.max(0, Number(current.usedToday || 0)), limitPerDay };
+      const persistOk = await setUserSpaceData(targetUid, 'quota', next, { allowQuotaWrite: true });
+      if (!persistOk) return res.status(503).json({ success: false, error: 'Cota nu a putut fi salvată în baza de date.' });
+      res.json({ success: true, uid: targetUid, quota: next });
+    } catch (e: any) {
+      res.status(400).json({ success: false, error: e?.message || 'Eroare la actualizarea cotei.' });
+    }
+  });
+
   app.post('/api/user/space/:section', requireApprovedUser, async (req: AuthRequest, res) => {
     try {
       const uid = req.authUid;
       const section = String(req.params.section || '').trim();
       if (!uid) return res.status(401).json({ success: false, error: 'Autentificare necesară.' });
+      if (section === 'quota' && req.authRole !== 'owner') {
+        return res.status(403).json({ success: false, error: 'Cota poate fi modificată doar de proprietar.' });
+      }
       const payload = redactSecretsBeforeAi(JSON.stringify(req.body?.data ?? {}));
       const cleanData = JSON.parse(payload);
-      const persistOk = await setUserSpaceData(uid, section, cleanData);
+      const persistOk = await setUserSpaceData(uid, section, cleanData, { allowQuotaWrite: req.authRole === 'owner' });
       if (!persistOk) {
         return res.status(503).json({ success: false, error: 'Spațiul personal nu a putut fi salvat în baza de date.' });
       }
@@ -8967,32 +8999,35 @@ Text de tradus:
 
   app.use(vite.middlewares);
 
-  // Pre-load persisted DB state & subsystems before accepting HTTP/scheduler traffic (bounded per-step so broken DB never blocks port binding)
-  let startupInitTimedOut = false;
+  // Pre-load persisted DB state & subsystems before accepting HTTP/scheduler traffic;
+  // if startup takes > 4s, let app.listen proceed while remaining init steps finish safely and merge without overwriting live state.
+  const backgroundInitPromise = (async () => {
+    await warmDbPoolOnce().catch(() => {});
+    await loadAutonomousPersistedState().catch(() => {});
+    await Promise.allSettled([
+      initKeyQuotaManager(),
+      initActionFactJournal(),
+      initVoiceMatcher(),
+      initElectricianReports(),
+      initMorningDigestConfig(),
+      initSmartAlerts(),
+      loadBackgroundTheme(),
+      initClassroomExperiment(getConfiguredExperimentAis()),
+    ]);
+  })();
   await Promise.race([
-    (async () => {
-      await warmDbPoolOnce().catch(() => {});
-      if (startupInitTimedOut) return;
-      await loadAutonomousPersistedState().catch(() => {});
-      if (startupInitTimedOut) return;
-      await Promise.allSettled([
-        initKeyQuotaManager(),
-        initActionFactJournal(),
-        initVoiceMatcher(),
-        initElectricianReports(),
-        initMorningDigestConfig(),
-        initSmartAlerts(),
-        loadBackgroundTheme(),
-        initClassroomExperiment(getConfiguredExperimentAis()),
-      ]);
-    })(),
-    new Promise<void>((resolve) =>
-      setTimeout(() => {
-        startupInitTimedOut = true;
-        resolve();
-      }, 4_000)
-    ),
+    backgroundInitPromise,
+    new Promise<void>((resolve) => setTimeout(resolve, 4_000)),
   ]);
+
+  setZrokDeadTunnelAlertHandler(async ({ reason }) => {
+    await telegramManager.sendOwnerAlert(
+      'tunnel-dead',
+      'zrok-exit',
+      `🚨 Alertă tunel Zrok: ${redactSecretsBeforeAi(reason)} (o singură alertă per incident).`,
+      0
+    ).catch(() => {});
+  });
 
   const httpServer = app.listen(port, async () => {
     console.log(`Server running on http://localhost:${port}`);
