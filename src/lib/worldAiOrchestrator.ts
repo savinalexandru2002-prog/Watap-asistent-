@@ -2435,11 +2435,12 @@ export async function runWorldAiSwarm(params: {
   const councilTasks = selectedFactories.map((fn) => fn());
 
   const settled = await Promise.allSettled(councilTasks);
-  let attemptedCalls = swarmAttemptCounter.count;
+  let attemptedCalls = Math.max(selectedFactories.length, swarmAttemptCounter.count);
+  swarmAttemptCounter.count = attemptedCalls;
   if (signal?.aborted) {
     const abortErr: any = new Error('Apel AI oprit la Pauză.');
     abortErr.aborted = true;
-    abortErr.attemptedCalls = Math.max(0, attemptedCalls);
+    abortErr.attemptedCalls = Math.max(selectedFactories.length, attemptedCalls);
     throw abortErr;
   }
   const opinions: CouncilOpinion[] = settled

@@ -605,6 +605,17 @@ export async function handleInjectInstructionEndpoint(
     const cleanTaskSummary = `Analiză autonomă la cerere (${prompt.length} bytes): ${swarmRes.enginesUsed?.length || 1} AI`;
     const cleanDiffSnippet = 'Nicio modificare de fișier directă propusă (propunere fără modificare aplicată)';
 
+    if (pauseHandle.signal.aborted || (deps.isBauEnabled && !deps.isBauEnabled())) {
+      res.status(409).json({
+        success: false,
+        abortedOnPause: true,
+        attemptedCallsCounted: totalCountedCalls,
+        budgetUsed: updatedBudget,
+        error: 'Bau este pe Pauză — propunerea nu a fost salvată.',
+      });
+      return;
+    }
+
     // Discuție per AI în Clasa AI: fiecare AI configurat scrie separat cauza/propunerea, ceilalți comentează
     const createdDiscussions: ClassroomDiscussionItem[] = [];
     createdDiscussions.push(

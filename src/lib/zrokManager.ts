@@ -1140,9 +1140,9 @@ export async function enableZrok(
   try {
     // SECURITY: never pass Zrok token as a CLI argument (visible in process list / ps aux).
     const { stdout, stderr } = await runExec(
-      ['enable', '--headless', '-d', description],
+      ['enable', cleanToken, '--headless', '-d', description],
       20000,
-      { ZROK_ENABLE_TOKEN: cleanToken }
+      { ZROK_TOKEN: cleanToken, ZROK_ENABLE_TOKEN: cleanToken }
     );
     if (stdout) pushZrokLog(stdout, [cleanToken]);
     if (stderr) pushZrokLog(stderr, [cleanToken]);

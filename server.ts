@@ -164,6 +164,7 @@ import {
   validateBauActionSafety,
   stageProtectedZoneConfirmation,
   confirmStagedProtectedZoneAction,
+  initStagedProtectedConfirmations,
   runBauCommitVerification,
   createLinkedBauAbortController,
   BauCycleDeps,
@@ -310,6 +311,7 @@ interface StagedTelegramRewrite {
   byteLength: number;
   lineCount: number;
   stagedAt: string;
+  confirmationId?: string;
 }
 
 const stagedTelegramRewrites = new Map<string, StagedTelegramRewrite>();
@@ -4127,6 +4129,20 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
 
   // NOTE: Contorul de 7 zile NU crește la generare; crește exclusiv după aprobare + modificare aplicată + teste trecute.
 
+  if (pauseAbort.signal.aborted || !getBauStatusSnapshot().enabled) {
+    lastAutonomousRunDate = prevRunDate;
+    await persistSettingWithLocalFallback(
+      'autonomous_daily_budget',
+      JSON.stringify({ dateKey: reservation.todayKey, used: autonomousBudgetUsedToday }),
+      { dateKey: reservation.todayKey, used: autonomousBudgetUsedToday },
+      'autonomous_daily_budget'
+    );
+    const pauseErr: any = new Error('Ciclul autonom a fost oprit — Bau este pe Pauză.');
+    pauseErr.status = 409;
+    pauseErr.aborted = true;
+    throw pauseErr;
+  }
+
   latestAutonomousCycle = cycle;
   autonomousCyclesHistory.unshift(cycle);
   if (autonomousCyclesHistory.length > 30) autonomousCyclesHistory.pop();
@@ -5318,7 +5334,12 @@ async function startServer() {
           ? { modelUsed: fresh.model || fresh.name, testedAt: fresh.lastVerifiedAt }
           : null;
       },
-      gatherAiOpinions: async (problemContext: string, maxBudgetCalls?: number, signal?: AbortSignal) => {
+      gatherAiOpinions: async (
+        problemContext: string,
+        maxBudgetCalls?: number,
+        signal?: AbortSignal,
+        attemptTracker?: { count: number }
+      ) => {
         const swarm = await runWorldAiSwarm({
           prompt: `Bau a detectat următoarea problemă reală:\n${problemContext}\nScrie cauza și soluția propusă (fără secrete).`,
           systemInstruction: 'Ești membru în Clasa AI a Alexiei. Analizează strict problema reală.',
@@ -5326,6 +5347,7 @@ async function startServer() {
           unavailableIds: unavailableModelIds,
           maxBudgetCalls,
           signal,
+          attemptTracker,
         });
         return {
           opinions: (swarm.opinions || [])
@@ -9338,6 +9360,7 @@ Text de tradus:
   const backgroundInitPromise = (async () => {
     await warmDbPoolOnce().catch(() => {});
     await loadAutonomousPersistedState().catch(() => {});
+    await initStagedProtectedConfirmations(getSetting).catch(() => {});
     await Promise.allSettled([
       initKeyQuotaManager(),
       initActionFactJournal(),
@@ -9833,6 +9856,7 @@ Text de tradus:
           let swarmModelUsed = 'Roi AI';
           let swarmEnginesUsed: string[] = [];
           const opinionsLines: string[] = [];
+          const stagedOpinionsToPost: Array<{ sender: string; senderRole: string; message: string; verdict: 'NEVERIFICAT' }> = [];
           const tgPauseAbort = createLinkedBauAbortController();
           const tgAttemptTracker = { count: 0 };
           try {
@@ -9870,7 +9894,7 @@ Text de tradus:
                   const txt = sanitizeTextForClassroom(op.text || '');
                   if (!txt) continue;
                   const who = op.providerName || op.modelUsed || 'AI Clasa';
-                  addClassroomDiscussion({
+                  stagedOpinionsToPost.push({
                     sender: who,
                     senderRole: op.role || 'Bancă AI · Opinie Bau Telegram',
                     message: txt,
@@ -9879,7 +9903,7 @@ Text de tradus:
                   opinionsLines.push(`• ${who}: ${txt.slice(0, 180)}`);
                 }
               } else if (swarmSummary) {
-                addClassroomDiscussion({
+                stagedOpinionsToPost.push({
                   sender: swarmRes.enginesUsed?.[0] || swarmModelUsed,
                   senderRole: 'Bancă AI · Opinie Bau Telegram',
                   message: swarmSummary,
@@ -10076,6 +10100,24 @@ Text de tradus:
               rolledBack: false,
             };
 
+            if (tgPauseAbort.signal.aborted || !getBauStatusSnapshot().enabled) {
+              await persistSettingWithLocalFallback(
+                'autonomous_daily_budget',
+                JSON.stringify({ dateKey: todayKey, used: autonomousBudgetUsedToday }),
+                { dateKey: todayKey, used: autonomousBudgetUsedToday },
+                'autonomous_daily_budget'
+              );
+              return {
+                ok: false,
+                needsApproval: false,
+                message: '⏸️ Bau a fost pus pe Pauză — comanda /bau a fost oprită și propunerea nu a fost salvată.',
+              };
+            }
+
+            for (const op of stagedOpinionsToPost) {
+              addClassroomDiscussion(op);
+            }
+
             latestAutonomousCycle = newCycle;
             autonomousCyclesHistory.unshift(newCycle);
             if (autonomousCyclesHistory.length > 50) autonomousCyclesHistory.pop();
@@ -10118,7 +10160,29 @@ Text de tradus:
           }
         },
         onStageRewriteCode: async ({ filePath, codeContent }) => {
-          const safety = validateTelegramCodeWriteSafety(__dirname, filePath, codeContent);
+          let safety = validateTelegramCodeWriteSafety(__dirname, filePath, codeContent);
+          let requiresConfirmation = false;
+          let confRecord: any = null;
+
+          if (!safety.ok) {
+            const testAllowed = validateTelegramCodeWriteSafety(__dirname, filePath, codeContent, { allowConfirmedProtected: true });
+            if (testAllowed.ok) {
+              const stagedConf = stageProtectedZoneConfirmation({
+                actionType: 'custom',
+                targetPaths: [filePath],
+                description: `Rescriere Telegram pentru fișier sensibil: ${filePath}`,
+                codeContent,
+                requestedBy: 'Telegram Owner',
+                workspaceRoot: __dirname,
+              });
+              if (stagedConf.required && stagedConf.record) {
+                requiresConfirmation = true;
+                confRecord = stagedConf.record;
+                safety = testAllowed;
+              }
+            }
+          }
+
           if (!safety.ok || !safety.absPath || !safety.normalizedRelPath) {
             return {
               ok: false,
@@ -10135,10 +10199,25 @@ Text de tradus:
             byteLength: safety.byteLength || Buffer.byteLength(codeContent, 'utf8'),
             lineCount: safety.lineCount || codeContent.split('\n').length,
             stagedAt: new Date().toISOString(),
+            confirmationId: confRecord?.id,
           });
           if (stagedTelegramRewrites.size > 20) {
             const firstKey = stagedTelegramRewrites.keys().next().value;
             if (firstKey) stagedTelegramRewrites.delete(firstKey);
+          }
+
+          if (requiresConfirmation && confRecord) {
+            return {
+              ok: true,
+              rewriteId,
+              message: [
+                `🛡️ Fișier protejat/sensibil detectat: \`${safety.normalizedRelPath}\`!`,
+                `• Categorie: ${confRecord.blockedCategory}`,
+                `• Necesită confirmare separată: trimite comanda \`/confirmare ${confRecord.id}\``,
+                `• Fără confirmare verificată, scrierea va fi REFUZATĂ (un id fals nu oferă acces).`,
+                `\nDupă confirmare cu \`/confirmare ${confRecord.id}\`, apasă Confirmă de mai jos:`,
+              ].join('\n'),
+            };
           }
 
           return {
@@ -10158,14 +10237,35 @@ Text de tradus:
           if (!staged) {
             return { ok: false, message: '⚠️ Propunerea de rescriere a expirat sau a fost deja procesată.' };
           }
-          stagedTelegramRewrites.delete(rewriteId);
 
-          const safety = validateTelegramCodeWriteSafety(__dirname, staged.filePath, staged.codeContent);
+          let allowConfirmedProtected = false;
+          if (staged.confirmationId) {
+            const safetyCheck = validateBauActionSafety({
+              actionType: 'custom',
+              targetPaths: [staged.filePath],
+              description: `Rescriere Telegram pentru fișier sensibil: ${staged.filePath}`,
+              codeContent: staged.codeContent,
+              workspaceRoot: __dirname,
+              stagedConfirmationId: staged.confirmationId,
+              explicitOwnerApproval: true,
+            });
+            if (!safetyCheck.allowed) {
+              return {
+                ok: false,
+                message: `❌ Refuz: Fișierul sensibil \`${staged.filePath}\` necesită confirmare separată verificată (id: ${staged.confirmationId}). Un id fals este refuzat.`,
+              };
+            }
+            allowConfirmedProtected = Boolean(safetyCheck.confirmedProtected);
+          }
+
+          const safety = validateTelegramCodeWriteSafety(__dirname, staged.filePath, staged.codeContent, { allowConfirmedProtected });
           if (!safety.ok || !safety.absPath) {
             return { ok: false, message: `❌ Respins la confirmare: ${safety.reason || 'cale invalidă'}` };
           }
 
-          const backupRes = createConfinedFileBackup(__dirname, [staged.filePath]);
+          stagedTelegramRewrites.delete(rewriteId);
+
+          const backupRes = createConfinedFileBackup(__dirname, [staged.filePath], { allowConfirmedProtected });
           if (!backupRes.ok) {
             return {
               ok: false,
@@ -10209,7 +10309,7 @@ Text de tradus:
               message: `✅ Fișierul \`${staged.filePath}\` a fost scris cu succes!\n🧑‍⚖️ Verdict Remy: VERIFICAT\n🔍 Dovadă: \`tsc --noEmit\` + \`npm test\` (0 erori) · ${new Date().toISOString()}\nℹ️ Backup salvat persistent — poți folosi /rollback oricând.${pBak.dbOk ? '' : '\n⚠️ Baza de date nu a confirmat backup-ul; păstrat în backup local sanitarizat cu reîncercare.'}`,
             };
           } catch (err: any) {
-            restoreConfinedFileBackup(__dirname, backupRes.backups);
+            restoreConfinedFileBackup(__dirname, backupRes.backups, { allowConfirmedProtected });
             const rawErr = `${err?.stdout || ''}\n${err?.stderr || ''}\n${err?.message || String(err)}`.trim();
             const cleanErr = sanitizeProviderError(rawErr).slice(0, 450);
             addWaLog(`⚠️ [Telegram Rewrite] Verificare eșuată la rescrierea ${staged.filePath}. Rollback executat.`);

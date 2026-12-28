@@ -10,9 +10,10 @@ import {
   getClassroomDiscussions,
   sanitizeTextForClassroom,
 } from './autonomousInjectionEngine.ts';
-import { isConfinedSafeWorkspaceFile } from './memoryManager.ts';
+import { isConfinedSafeWorkspaceFile, saveSafeLocalFallbackSnapshot, loadSafeLocalFallbackSnapshot } from './memoryManager.ts';
 import { extractErrorCodeFromMessage, sanitizeProviderError } from './worldAiOrchestrator.ts';
 import { recordFactJournal } from './actionFactJournal.ts';
+import { getSetting, setSetting } from '../db/settings.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -222,6 +223,15 @@ let cachedHeavyCodeChecks: {
 } | null = null;
 
 const stagedProtectedConfirmations = new Map<string, StagedProtectedConfirmationRecord>();
+const BAU_PROTECTED_CONFIRMATIONS_KEY = 'bau_protected_confirmations_v1';
+
+async function persistStagedProtectedConfirmations(): Promise<void> {
+  try {
+    const list = Array.from(stagedProtectedConfirmations.values()).filter((r) => r.expiresAtMs > Date.now());
+    await setSetting(BAU_PROTECTED_CONFIRMATIONS_KEY, JSON.stringify(list)).catch(() => {});
+    saveSafeLocalFallbackSnapshot(process.cwd(), BAU_PROTECTED_CONFIRMATIONS_KEY, list);
+  } catch {}
+}
 
 function normalizeProblemSignature(problems: string[]): string {
   return [...problems]
@@ -402,6 +412,7 @@ export function stageProtectedZoneConfirmation(params: {
     expiresAtMs: now + STAGED_CONFIRMATION_TTL_MS,
   };
   stagedProtectedConfirmations.set(id, record);
+  void persistStagedProtectedConfirmations();
   return { required: true, record, reason: violation.reason };
 }
 
@@ -415,6 +426,7 @@ export function confirmStagedProtectedZoneAction(params: {
   }
   if (rec.expiresAtMs <= Date.now()) {
     stagedProtectedConfirmations.delete(rec.id);
+    void persistStagedProtectedConfirmations();
     return { ok: false, error: 'Confirmarea separată a expirat. Solicită un rezumat nou.' };
   }
   if (params.expectedSummary !== undefined && String(params.expectedSummary).trim() !== rec.summary) {
@@ -422,6 +434,7 @@ export function confirmStagedProtectedZoneAction(params: {
   }
   rec.confirmedByOwner = true;
   rec.confirmedAt = new Date().toISOString();
+  void persistStagedProtectedConfirmations();
   return { ok: true, record: { ...rec } };
 }
 
@@ -613,6 +626,7 @@ export function validateBauActionSafety(input: BauSafetyValidationInput): BauSaf
     if (rec && rec.confirmedByOwner && rec.expiresAtMs > Date.now() && rec.fingerprint === expectedFp) {
       if (input.consumeStagedConfirmation !== false) {
         stagedProtectedConfirmations.delete(confId);
+        void persistStagedProtectedConfirmations();
       }
       return { allowed: true, confirmedProtected: true };
     }
@@ -629,11 +643,23 @@ export function validateBauActionSafety(input: BauSafetyValidationInput): BauSaf
 export async function initStagedProtectedConfirmations(
   readFn?: (key: string) => Promise<string | null>
 ): Promise<void> {
-  if (!readFn) return;
   try {
-    const raw = await readFn('bau_protected_confirmations_v1');
-    if (!raw) return;
-    const parsed = JSON.parse(raw);
+    let raw: string | null = null;
+    if (readFn) {
+      raw = await readFn(BAU_PROTECTED_CONFIRMATIONS_KEY).catch(() => null);
+    }
+    if (!raw) {
+      raw = await getSetting(BAU_PROTECTED_CONFIRMATIONS_KEY).catch(() => null);
+    }
+    let parsed: any = null;
+    if (raw) {
+      try {
+        parsed = JSON.parse(raw);
+      } catch {}
+    }
+    if (!parsed || !Array.isArray(parsed)) {
+      parsed = loadSafeLocalFallbackSnapshot<any[]>(process.cwd(), BAU_PROTECTED_CONFIRMATIONS_KEY);
+    }
     if (Array.isArray(parsed)) {
       const now = Date.now();
       for (const item of parsed) {

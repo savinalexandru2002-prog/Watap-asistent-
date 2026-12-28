@@ -6046,10 +6046,26 @@ export default function App() {
                         type="text"
                         value={zrokBasicAuthInput}
                         onChange={(e) => setZrokBasicAuthInput(e.target.value)}
-                        placeholder="Protecție acces (opțional)"
-                        className="h-10 px-3.5 bg-[#05070B] border border-white/[0.1] rounded-xl text-xs text-white"
+                        placeholder="user:parola (Basic Auth opțional)"
+                        className={`h-10 px-3.5 bg-[#05070B] border rounded-xl text-xs text-white ${
+                          zrokBasicAuthInput.trim().length > 0 &&
+                          (!zrokBasicAuthInput.includes(':') ||
+                            zrokBasicAuthInput.trim().startsWith(':') ||
+                            zrokBasicAuthInput.trim().endsWith(':'))
+                            ? 'border-amber-500/60 focus:border-amber-400'
+                            : 'border-white/[0.1]'
+                        }`}
                       />
                     </div>
+                    {zrokBasicAuthInput.trim().length > 0 &&
+                      (!zrokBasicAuthInput.includes(':') ||
+                        zrokBasicAuthInput.trim().startsWith(':') ||
+                        zrokBasicAuthInput.trim().endsWith(':')) && (
+                        <div className="text-[11px] text-amber-300 font-medium flex items-center gap-1.5 px-2.5 py-1.5 bg-amber-500/10 border border-amber-500/25 rounded-lg">
+                          <span>⚠️</span>
+                          <span>Format necesar: <strong>utilizator:parolă</strong> (exemplu: <code>admin:Secret123</code>). Fără două puncte, Basic Auth nu se va activa.</span>
+                        </div>
+                    )}
                     <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
                       <input
                         type="checkbox"

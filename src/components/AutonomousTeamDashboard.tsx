@@ -996,56 +996,28 @@ export function AutonomousTeamDashboard() {
                 </button>
                 <button
                   type="button"
-                  onClick={async () => {
-                    if (!cycle) return;
-                    setLoading(true);
-                    try {
-                      const res = await authedFetch('/api/autonomous/approve-proposal', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ cycleId: cycle.id }),
-                      }).then(r => r.json());
-                      if (res.success) {
-                        setActionNotice(`✅ Propunere aprobată de la catedră! ${res.message || ''}`);
-                        fetchAllTeamData();
-                      } else {
-                        setActionNotice(`❌ Eroare la aprobare: ${res.error || 'eșuat'}`);
-                      }
-                    } catch (e: any) {
-                      setActionNotice(`❌ Eroare: ${e?.message || 'rețea'}`);
-                    } finally {
-                      setLoading(false);
-                    }
-                  }}
+                  onClick={() => void handleApproveProposal()}
                   disabled={loading || !cycle || cycle.applied}
                   className="h-9 px-4 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 text-xs font-bold rounded-xl flex items-center gap-1.5 cursor-pointer shadow"
                 >
                   <span>✅</span>
                   <span>Aprobă Propunerea la Catedră</span>
                 </button>
+                {pendingProtectedConfirm && (
+                  <button
+                    type="button"
+                    onClick={() => void handleConfirmProtected()}
+                    disabled={loading}
+                    className="h-9 px-4 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 text-xs font-bold rounded-xl flex items-center gap-1.5 cursor-pointer shadow animate-pulse"
+                    title={pendingProtectedConfirm.reason}
+                  >
+                    <span>🛡️</span>
+                    <span>Confirmă Zonă Protejată</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={async () => {
-                    if (!cycle) return;
-                    setLoading(true);
-                    try {
-                      const res = await authedFetch('/api/autonomous/reject-proposal', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ cycleId: cycle.id, reason: 'Respins de Alexandru de la catedră.' }),
-                      }).then(r => r.json());
-                      if (res.success) {
-                        setActionNotice('❌ Propunere respinsă de la catedră.');
-                        fetchAllTeamData();
-                      } else {
-                        setActionNotice(`❌ Eroare la respingere: ${res.error || 'eșuat'}`);
-                      }
-                    } catch (e: any) {
-                      setActionNotice(`❌ Eroare: ${e?.message || 'rețea'}`);
-                    } finally {
-                      setLoading(false);
-                    }
-                  }}
+                  onClick={handleRejectProposal}
                   disabled={loading || !cycle}
                   className="h-9 px-4 bg-red-500/20 hover:bg-red-500/30 text-red-300 text-xs font-bold rounded-xl border border-red-500/40 flex items-center gap-1.5 cursor-pointer"
                 >
