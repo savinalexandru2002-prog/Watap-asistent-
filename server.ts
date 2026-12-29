@@ -98,6 +98,7 @@ import {
   setUserSpaceData,
 } from './src/db/users.ts';
 import { telegramManager } from './src/lib/telegramManager.ts';
+import { searchOfficialMusic } from './src/lib/musicService.ts';
 import { searchSocialProfiles } from './src/lib/socialAvatarService.ts';
 import {
   normalizePhoneClient,
@@ -1995,6 +1996,28 @@ async function initWhatsAppSocket() {
             });
             continue;
           }
+        }
+
+        // Point 10: Official Music Search on WhatsApp (respects daytime @Alexandru in groups and night 22-07 VIP rules)
+        if (lowerBody.startsWith('/muzica') || lowerBody.startsWith('/muzică')) {
+          const mQuery = body.replace(/^\/muzi[cceă]\s*/i, '').trim();
+          const mRes = searchOfficialMusic(mQuery);
+          const sentMusic = await sock.sendMessage(remoteJid, { text: mRes.message });
+          trackBotMessageId(sentMusic?.key?.id, mRes.message);
+          addWaLog(`🎵 Muzică căutată pe WhatsApp pentru ${senderName}: "${mQuery}".`);
+          addDetailedWaLog({
+            timestamp: new Date().toISOString(),
+            senderPhone,
+            senderName,
+            isGroup,
+            incomingText: redactSecretsBeforeAi(body),
+            action: 'replied',
+            replyText: mRes.message,
+            modelUsed: 'Music Service (YouTube / YouTube Music)',
+            durationMs: 0,
+            mediaType,
+          });
+          continue;
         }
 
         // Safe public link inspection (SSRF-guarded) when the message contains http(s):// URL(s)

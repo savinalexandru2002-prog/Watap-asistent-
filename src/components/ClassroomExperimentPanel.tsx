@@ -42,6 +42,7 @@ interface ExperimentAgent {
   x: number;
   y: number;
   lastLine?: string;
+  thoughtBubble?: string;
   journal: Array<{ at: string; text: string }>;
 }
 
@@ -114,6 +115,7 @@ export function ClassroomExperimentPanel() {
   const [fiicaAudioUrl, setFiicaAudioUrl] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [walkPhase, setWalkPhase] = useState(0);
+  const [voiceEnabled, setVoiceEnabled] = useState(true);
 
   // Point 6: Media generator in Clasa AI (supports optional owner photo for video)
   const [mediaDesc, setMediaDesc] = useState('');
@@ -818,9 +820,23 @@ export function ClassroomExperimentPanel() {
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-1 text-xs text-slate-300">
               <span className="font-semibold">Harta „Nunta Clasei” — Stick Men (săgeți / WASD)</span>
-              <span className="text-[10px] text-slate-400">
-                {exp?.enabled ? `Toți se mișcă · ${exp.agents.length} personaje` : `${exp?.agents.length ?? 0} personaje (pauză)`}
-              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setVoiceEnabled((v) => !v)}
+                  className={`px-2 py-0.5 rounded text-[10px] font-medium border transition-colors ${
+                    voiceEnabled
+                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                      : 'bg-slate-800 text-slate-400 border-white/10'
+                  }`}
+                  title={voiceEnabled ? 'Voce activă în clasă (se oprește la Bau pauză)' : 'Voce oprită (mute)'}
+                >
+                  {voiceEnabled ? '🔊 Voce' : '🔇 Mute'}
+                </button>
+                <span className="text-[10px] text-slate-400">
+                  {exp?.enabled ? `Toți se mișcă · ${exp.agents.length} personaje` : `${exp?.agents.length ?? 0} personaje (pauză)`}
+                </span>
+              </div>
             </div>
             <div
               tabIndex={0}
@@ -842,7 +858,7 @@ export function ClassroomExperimentPanel() {
                         ? 'bg-emerald-950/20 border-emerald-500/20'
                         : 'bg-white/[0.03] border-white/[0.05]'
                     }`}
-                    title={here.map((a) => `${a.name} (${a.role}): ${a.lastLine || 'pregătit'}`).join(' | ')}
+                    title={here.map((a) => `${a.name} (${a.role}): ${a.thoughtBubble || a.lastLine || 'pregătit'}`).join(' | ')}
                   >
                     {here.length > 0 && (
                       <div className="flex items-end justify-center gap-0.5 w-full h-full py-0.5">
@@ -862,9 +878,17 @@ export function ClassroomExperimentPanel() {
                           return (
                             <div
                               key={a.id}
-                              className="flex flex-col items-center justify-end leading-none min-w-0 transition-transform duration-300"
+                              className="flex flex-col items-center justify-end leading-none min-w-0 transition-transform duration-300 relative"
                               style={{ transform: `translateY(${bob}px)` }}
                             >
+                              {Boolean(a.thoughtBubble || a.lastLine) && (
+                                <div
+                                  className="absolute -top-3.5 left-1/2 -translate-x-1/2 bg-slate-900/95 text-[6.5px] text-slate-200 px-1 py-0.2 rounded border border-white/20 whitespace-nowrap shadow-sm pointer-events-none z-10 max-w-[65px] truncate"
+                                  title={a.thoughtBubble || a.lastLine}
+                                >
+                                  💭 {(a.thoughtBubble || a.lastLine)?.slice(0, 14)}
+                                </div>
+                              )}
                               <svg
                                 viewBox="0 0 24 28"
                                 className={here.length > 1 ? 'w-4 h-5' : 'w-6 h-7'}

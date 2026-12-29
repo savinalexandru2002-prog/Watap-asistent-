@@ -11,7 +11,14 @@ import {
   sanitizeTextForClassroom,
 } from './autonomousInjectionEngine.ts';
 import { isConfinedSafeWorkspaceFile, saveSafeLocalFallbackSnapshot, loadSafeLocalFallbackSnapshot } from './memoryManager.ts';
-import { extractErrorCodeFromMessage, sanitizeProviderError } from './worldAiOrchestrator.ts';
+import { redactSecretsBeforeAi } from './secretRedactor.ts';
+import {
+  extractErrorCodeFromMessage,
+  sanitizeProviderError,
+  TeamNotebookStatus,
+  TeamNotebookEntry,
+  AgentThoughtBubble,
+} from './worldAiOrchestrator.ts';
 import { recordFactJournal } from './actionFactJournal.ts';
 import { getSetting, setSetting } from '../db/settings.ts';
 
@@ -1754,4 +1761,312 @@ export async function runBauCommitVerification(deps: {
   };
   await persistBauState(deps.persistSetting);
   return report;
+}
+
+// Point 9: Caietul echipei, Bule de gândire, Voce toggle, Scanare securitate & Lucrul colaborativ
+let teamNotebookEntries: TeamNotebookEntry[] = [];
+const agentThoughtBubbles = new Map<string, AgentThoughtBubble>();
+let classroomVoiceEnabled: boolean = true;
+
+export function getTeamNotebook(): TeamNotebookEntry[] {
+  return [...teamNotebookEntries];
+}
+
+export function clearTeamNotebookForTest(): void {
+  teamNotebookEntries = [];
+  agentThoughtBubbles.clear();
+  classroomVoiceEnabled = true;
+}
+
+export function isClassroomVoiceEnabled(): boolean {
+  return classroomVoiceEnabled;
+}
+
+export function setClassroomVoiceEnabled(enabled: boolean): void {
+  classroomVoiceEnabled = Boolean(enabled);
+}
+
+export function isClassroomVoiceActive(): boolean {
+  return classroomVoiceEnabled && bauState.status !== 'paused';
+}
+
+export function getAgentThoughtBubbles(): AgentThoughtBubble[] {
+  return Array.from(agentThoughtBubbles.values());
+}
+
+export function setAgentThoughtBubble(agentId: string, agentName: string, thought: string): AgentThoughtBubble {
+  const sanitizedThought = sanitizeTextForClassroom(redactSecretsBeforeAi(thought || ''));
+  const bubble: AgentThoughtBubble = {
+    agentId,
+    agentName,
+    thought: sanitizedThought,
+    updatedAt: new Date().toISOString(),
+  };
+  agentThoughtBubbles.set(agentId, bubble);
+  return bubble;
+}
+
+export function clearAgentThoughtBubbles(): void {
+  agentThoughtBubbles.clear();
+}
+
+export function addTeamNotebookEntry(params: {
+  problem: string;
+  evidence: string;
+  discoveredBy: string;
+  status?: TeamNotebookStatus;
+  proposedSolution?: string;
+}): TeamNotebookEntry {
+  const id = `nb-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+  const now = new Date().toISOString();
+  const entry: TeamNotebookEntry = {
+    id,
+    problem: sanitizeTextForClassroom(redactSecretsBeforeAi(params.problem || '')),
+    evidence: sanitizeTextForClassroom(redactSecretsBeforeAi(params.evidence || '')),
+    discoveredBy: sanitizeTextForClassroom(params.discoveredBy || 'Necunoscut'),
+    status: params.status || 'nouă',
+    proposedSolution: params.proposedSolution ? sanitizeTextForClassroom(redactSecretsBeforeAi(params.proposedSolution)) : undefined,
+    createdAt: now,
+    updatedAt: now,
+  };
+  teamNotebookEntries.unshift(entry);
+  if (teamNotebookEntries.length > 100) {
+    teamNotebookEntries = teamNotebookEntries.slice(0, 100);
+  }
+  return entry;
+}
+
+export function updateTeamNotebookStatus(
+  id: string,
+  status: TeamNotebookStatus,
+  extra?: {
+    proposedSolution?: string;
+    verifiedBy?: string;
+    approvedBy?: string;
+  }
+): TeamNotebookEntry | null {
+  const idx = teamNotebookEntries.findIndex((e) => e.id === id);
+  if (idx === -1) return null;
+  const current = teamNotebookEntries[idx];
+  const updated: TeamNotebookEntry = {
+    ...current,
+    status,
+    proposedSolution: extra?.proposedSolution !== undefined
+      ? sanitizeTextForClassroom(redactSecretsBeforeAi(extra.proposedSolution))
+      : current.proposedSolution,
+    verifiedBy: extra?.verifiedBy ? sanitizeTextForClassroom(extra.verifiedBy) : current.verifiedBy,
+    approvedBy: extra?.approvedBy ? sanitizeTextForClassroom(extra.approvedBy) : current.approvedBy,
+    updatedAt: new Date().toISOString(),
+  };
+  teamNotebookEntries[idx] = updated;
+  return updated;
+}
+
+export async function persistTeamNotebook(
+  persistSettingFn?: ((key: string, val: string, payload: unknown, tag: string) => Promise<{ dbOk: boolean }>) | ((key: string, val: string) => Promise<boolean>),
+  workspaceRoot: string = process.cwd()
+): Promise<boolean> {
+  const payload = teamNotebookEntries.slice(0, 50);
+  const jsonStr = JSON.stringify(payload);
+  saveSafeLocalFallbackSnapshot(workspaceRoot, 'bau_team_notebook_v1', payload);
+  if (persistSettingFn) {
+    try {
+      const res = await (persistSettingFn as any)('bau_team_notebook_v1', jsonStr, payload, 'caiet_echipa');
+      return typeof res === 'object' ? Boolean(res.dbOk) : Boolean(res);
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+export async function initTeamNotebook(
+  loadSettingFn?: (key: string) => Promise<string | null>,
+  workspaceRoot: string = process.cwd()
+): Promise<void> {
+  let loaded: any = null;
+  if (loadSettingFn) {
+    try {
+      const raw = await loadSettingFn('bau_team_notebook_v1');
+      if (raw) {
+        loaded = JSON.parse(raw);
+      }
+    } catch {}
+  }
+  if (!Array.isArray(loaded)) {
+    const snap = loadSafeLocalFallbackSnapshot<TeamNotebookEntry[]>(workspaceRoot, 'bau_team_notebook_v1');
+    if (snap.ok && Array.isArray(snap.payload) && snap.payload.length > 0) {
+      loaded = snap.payload;
+    }
+  }
+  if (Array.isArray(loaded)) {
+    teamNotebookEntries = loaded.filter(
+      (e) => e && typeof e === 'object' && typeof e.id === 'string' && typeof e.problem === 'string'
+    );
+  }
+}
+
+export async function runSelfSecurityScan(workspaceRoot?: string): Promise<{
+  ok: boolean;
+  issues: string[];
+  scannedFiles: number;
+  summary: string;
+}> {
+  const wsRoot = workspaceRoot || process.cwd();
+  const issues: string[] = [];
+  let scannedFiles = 0;
+
+  const sensitiveSecretPatterns = [
+    /AIza[0-9A-Za-z-_]{35}/,
+    /sk-[a-zA-Z0-9]{20,}/,
+    /ghp_[a-zA-Z0-9]{20,}/,
+    /xox[baprs]-[0-9a-zA-Z]{10,}/,
+    /bearer\s+[A-Za-z0-9_\-\.]{25,}/i,
+  ];
+
+  function scanFileContent(filePath: string) {
+    try {
+      if (!fs.existsSync(filePath)) return;
+      const stat = fs.statSync(filePath);
+      if (stat.size > 1_500_000) return; // skip huge files
+      scannedFiles++;
+      const content = fs.readFileSync(filePath, 'utf8');
+
+      for (const pattern of sensitiveSecretPatterns) {
+        if (pattern.test(content)) {
+          const relPath = path.relative(wsRoot, filePath);
+          issues.push(`Secret potențial găsit în ${relPath} (pattern mascat).`);
+          break;
+        }
+      }
+    } catch {}
+  }
+
+  function walkDir(dirPath: string) {
+    try {
+      if (!fs.existsSync(dirPath)) return;
+      const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+      for (const ent of entries) {
+        if (ent.name === 'node_modules' || ent.name === 'dist' || ent.name === '.git') continue;
+        const full = path.join(dirPath, ent.name);
+        if (ent.isDirectory()) {
+          walkDir(full);
+        } else if (ent.isFile() && /\.(ts|tsx|js|jsx|json)$/.test(ent.name)) {
+          scanFileContent(full);
+        }
+      }
+    } catch {}
+  }
+
+  const srcDir = path.join(wsRoot, 'src');
+  if (fs.existsSync(srcDir)) walkDir(srcDir);
+  const serverPath = path.join(wsRoot, 'server.ts');
+  if (fs.existsSync(serverPath)) scanFileContent(serverPath);
+
+  // If issues found, record in team notebook
+  if (issues.length > 0) {
+    for (const issue of issues) {
+      addTeamNotebookEntry({
+        problem: 'Problemă de securitate detectată la scanare',
+        evidence: issue,
+        discoveredBy: 'Remy (Scanare Securitate)',
+        status: 'nouă',
+      });
+    }
+  }
+
+  const summary =
+    issues.length === 0
+      ? `Scanare securitate trecută: ${scannedFiles} fișiere verificate, 0 secrete găsite.`
+      : `Scanare securitate: ${issues.length} probleme detectate în ${scannedFiles} fișiere.`;
+
+  return {
+    ok: issues.length === 0,
+    issues,
+    scannedFiles,
+    summary,
+  };
+}
+
+export async function runTeamCollaborativeCycle(deps: {
+  fastAiInvestigate: () => Promise<{ problem: string; evidence: string; agentId: string; agentName: string }>;
+  heavyAiPropose: (problem: string, evidence: string) => Promise<{ proposal: string; agentId: string; agentName: string }>;
+  remyVerify: (proposal: string) => Promise<{ ok: boolean; reason: string }>;
+  persistSetting?: PersistBauFn | ((key: string, val: string) => Promise<boolean>);
+  workspaceRoot?: string;
+}): Promise<{
+  ok: boolean;
+  entry: TeamNotebookEntry | null;
+  message: string;
+}> {
+  if (bauState.status === 'paused') {
+    return {
+      ok: false,
+      entry: null,
+      message: 'Bau este pe pauză. Nicio acțiune de echipă nu a fost executată.',
+    };
+  }
+
+  // Step 1: Bau plans & coordinates
+  setAgentThoughtBubble('bau', 'Bau (Șef Echipă)', 'Coordonez echipa: deleg investigația către AI-ul rapid.');
+
+  // Step 2: Fast/cheap AI investigates
+  const investigation = await deps.fastAiInvestigate();
+  setAgentThoughtBubble(
+    investigation.agentId,
+    investigation.agentName,
+    `Am investigat: ${investigation.problem.slice(0, 50)}...`
+  );
+
+  const entry = addTeamNotebookEntry({
+    problem: investigation.problem,
+    evidence: investigation.evidence,
+    discoveredBy: investigation.agentName,
+    status: 'nouă',
+  });
+
+  // Bau confirms the finding
+  updateTeamNotebookStatus(entry.id, 'confirmată');
+  setAgentThoughtBubble('bau', 'Bau (Șef Echipă)', `Problemă confirmată în caiet (${entry.id}). Cer propunere de la AI-ul puternic.`);
+
+  // Step 3: Heavy/powerful AI drafts proposal
+  const proposalRes = await deps.heavyAiPropose(entry.problem, entry.evidence);
+  setAgentThoughtBubble(
+    proposalRes.agentId,
+    proposalRes.agentName,
+    `Am pregătit propunerea: ${proposalRes.proposal.slice(0, 50)}...`
+  );
+
+  updateTeamNotebookStatus(entry.id, 'propusă', {
+    proposedSolution: proposalRes.proposal,
+  });
+
+  // Step 4: Remy verifies
+  setAgentThoughtBubble('remy', 'Remy (Verificator)', 'Verific determinist propunerea înainte de catedră.');
+  const remyVerdict = await deps.remyVerify(proposalRes.proposal);
+
+  if (!remyVerdict.ok) {
+    updateTeamNotebookStatus(entry.id, 'respinsă', {
+      verifiedBy: `Remy (Respins: ${remyVerdict.reason})`,
+    });
+    setAgentThoughtBubble('remy', 'Remy (Verificator)', `Propunere respinsă: ${remyVerdict.reason}`);
+    await persistTeamNotebook(deps.persistSetting);
+    return {
+      ok: false,
+      entry: teamNotebookEntries.find((e) => e.id === entry.id) || entry,
+      message: `Propunere respinsă de Remy: ${remyVerdict.reason}`,
+    };
+  }
+
+  updateTeamNotebookStatus(entry.id, 'confirmată', {
+    verifiedBy: 'Remy (Verificat conform)',
+  });
+  setAgentThoughtBubble('remy', 'Remy (Verificator)', 'Verificare trecută. Așteaptă decizia lui Alexandru la catedră.');
+
+  await persistTeamNotebook(deps.persistSetting);
+  return {
+    ok: true,
+    entry: teamNotebookEntries.find((e) => e.id === entry.id) || entry,
+    message: `Propunere pregătită și verificată în caietul echipei (${entry.id}).`,
+  };
 }

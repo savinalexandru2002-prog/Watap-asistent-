@@ -57,6 +57,27 @@ export interface WorldProviderDescriptor {
   catalogModelId?: string;
   sourceUrl?: string;
 }
+export type TeamNotebookStatus = 'nouă' | 'confirmată' | 'propusă' | 'aprobată' | 'reparată' | 'respinsă';
+
+export interface TeamNotebookEntry {
+  id: string;
+  problem: string;
+  evidence: string;
+  discoveredBy: string;
+  status: TeamNotebookStatus;
+  proposedSolution?: string;
+  verifiedBy?: string;
+  approvedBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AgentThoughtBubble {
+  agentId: string;
+  agentName: string;
+  thought: string;
+  updatedAt: string;
+}
 
 export const GEMINI_TEXT_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'] as const;
 

@@ -8,6 +8,13 @@ import {
   redactSecretForLog,
 } from './militaryAlphabet.ts';
 import { redactSecretsBeforeAi } from './secretRedactor.ts';
+import {
+  searchOfficialMusic,
+  getMusicFavorites,
+  addMusicFavorite,
+  removeMusicFavorite,
+  formatFavoritesForTelegram,
+} from './musicService.ts';
 
 export type TelegramConnectionState = 'unconfigured' | 'connected' | 'stopped' | 'error';
 
@@ -190,6 +197,10 @@ const TELEGRAM_COMMANDS_LIST = [
   { command: '/rescrie', description: 'Rescrie un fișier de cod (sinonim)', ownerOnly: true },
   { command: '/rollback', description: 'Restaurează versiunea anterioară de cod', ownerOnly: true },
   { command: '/restaureaza', description: 'Restaurează versiunea anterioară de cod', ownerOnly: true },
+  { command: '/muzica', description: 'Caută melodie oficială YouTube / YouTube Music: /muzica <melodie>', ownerOnly: true },
+  { command: '/favorite', description: 'Afișează melodiile favorite salvate', ownerOnly: true },
+  { command: '/adauga_favorita', description: 'Adaugă o melodie la favorite: /adauga_favorita <melodie>', ownerOnly: true },
+  { command: '/scoate_favorita', description: 'Scoate o melodie din favorite: /scoate_favorita <titlu>', ownerOnly: true },
 ];
 
 export function isTelegramForwardedMessage(msg: any): boolean {
@@ -269,7 +280,7 @@ function maskChatId(chatId: string | null): string | null {
   return `${s.slice(0, 2)}***${s.slice(-3)}`;
 }
 
-class TelegramManager {
+export class TelegramManager {
   private hooks: TelegramHooks | null = null;
   private enabledByAdmin: boolean = true;
   private persistedOwnerChatId: string | null = null;
@@ -1401,6 +1412,13 @@ class TelegramManager {
         '/rescrie',
         '/rollback',
         '/restaureaza',
+        '/muzica',
+        '/muzică',
+        '/favorite',
+        '/adauga_favorita',
+        '/adaugă_favorită',
+        '/scoate_favorita',
+        '/scoate_favorită',
       ];
       if (controlCommands.includes(normalizedCmd)) {
         if (!isOwner) {
@@ -1780,6 +1798,39 @@ class TelegramManager {
             reply = rbRes.message;
           } else {
             reply = 'Funcția de rollback nu este disponibilă în server.';
+          }
+        } else if (normalizedCmd === '/muzica' || normalizedCmd === '/muzică') {
+          const query = text.replace(/^\/muzi[cceă](?:@[A-Za-z0-9_]+)?\s*/i, '').trim();
+          logIncomingText = `[/muzica — ${query.slice(0, 30) || 'gol'}]`;
+          if (!query) {
+            reply = 'Folosește: /muzica <melodie sau artist> (ex: /muzica Samsara x MetaBoy - Tiki Taka).';
+          } else {
+            const res = searchOfficialMusic(query);
+            reply = res.message;
+          }
+        } else if (normalizedCmd === '/favorite') {
+          const ownerId = this.persistedOwnerChatId || chatId || 'owner';
+          const favs = await getMusicFavorites(ownerId);
+          reply = formatFavoritesForTelegram(favs);
+        } else if (normalizedCmd === '/adauga_favorita' || normalizedCmd === '/adaugă_favorită') {
+          const trackQuery = text.replace(/^\/adaug[aă]_favorit[aă](?:@[A-Za-z0-9_]+)?\s*/i, '').trim();
+          logIncomingText = `[/adauga_favorita — ${trackQuery.slice(0, 30) || 'gol'}]`;
+          if (!trackQuery) {
+            reply = 'Folosește: /adauga_favorita <nume melodie> (ex: /adauga_favorita Samsara x MetaBoy - Tiki Taka).';
+          } else {
+            const ownerId = this.persistedOwnerChatId || chatId || 'owner';
+            const addRes = await addMusicFavorite(ownerId, trackQuery);
+            reply = addRes.message;
+          }
+        } else if (normalizedCmd === '/scoate_favorita' || normalizedCmd === '/scoate_favorită') {
+          const trackQuery = text.replace(/^\/scoate_favorit[aă](?:@[A-Za-z0-9_]+)?\s*/i, '').trim();
+          logIncomingText = `[/scoate_favorita — ${trackQuery.slice(0, 30) || 'gol'}]`;
+          if (!trackQuery) {
+            reply = 'Folosește: /scoate_favorita <titlu sau ID> (vezi lista în /favorite).';
+          } else {
+            const ownerId = this.persistedOwnerChatId || chatId || 'owner';
+            const remRes = await removeMusicFavorite(ownerId, trackQuery);
+            reply = remRes.message;
           }
         }
 

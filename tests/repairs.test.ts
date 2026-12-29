@@ -150,6 +150,7 @@ import { discoverGlobalAiCatalog } from '../src/lib/globalAiRegistry.ts';
 import { requireAdmin, verifyAdminRequest } from '../src/middleware/auth.ts';
 import {
   telegramManager,
+  TelegramManager,
   parseTelegramCodeRewrite,
   isTelegramForwardedMessage,
   isLongBauPrompt,
@@ -188,7 +189,28 @@ import {
   BAU_AI_FRESHNESS_WINDOW_MS,
   BAU_PROBLEM_DEDUP_WINDOW_MS,
   createLinkedBauAbortController,
+  getTeamNotebook,
+  clearTeamNotebookForTest,
+  addTeamNotebookEntry,
+  updateTeamNotebookStatus,
+  persistTeamNotebook,
+  initTeamNotebook,
+  isClassroomVoiceEnabled,
+  setClassroomVoiceEnabled,
+  isClassroomVoiceActive,
+  getAgentThoughtBubbles,
+  setAgentThoughtBubble,
+  clearAgentThoughtBubbles,
+  runSelfSecurityScan,
+  runTeamCollaborativeCycle,
 } from '../src/lib/bauAutonomousEngine.ts';
+import {
+  searchOfficialMusic,
+  getMusicFavorites,
+  addMusicFavorite,
+  removeMusicFavorite,
+  formatFavoritesForTelegram,
+} from '../src/lib/musicService.ts';
 import {
   registerBauAndStatusRoutes,
   resumeBauLoopOnStartupIfEnabled,
@@ -9000,4 +9022,328 @@ test('Point 9 integration: maskPendingWaReply masks senderPhone/remoteJid/secret
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test('Point 9: Lucrul în echipă ca un șef cu specialiști — Caietul echipei, bule de gândire, voce toggle & scanare de securitate fără secrete', async () => {
+  clearTeamNotebookForTest();
+  clearAgentThoughtBubbles();
+
+  // 1. Initial empty state
+  assert.equal(getTeamNotebook().length, 0);
+
+  // 2. Add entry with secret scrubbing
+  const secretKey = ['AIza', 'SyTestNotebookSecret1234567890123'].join('');
+  const entry1 = addTeamNotebookEntry({
+    problem: `Problema cu cheia ${secretKey} în auth`,
+    evidence: `Eroare găsită de agent cu numărul +40712345678`,
+    discoveredBy: 'Groq Specialist',
+    status: 'nouă',
+  });
+
+  assert.ok(entry1.id.startsWith('nb-'));
+  assert.equal(entry1.status, 'nouă');
+  assert.equal(entry1.problem.includes('AIzaSyTestNotebookSecret'), false, 'Notebook problem must scrub secrets');
+  assert.equal(entry1.evidence.includes('40712345678'), false, 'Notebook evidence must scrub phone numbers');
+
+  // 3. Status transitions lifecycle: nouă -> confirmată -> propusă -> aprobată -> reparată
+  const confirmed = updateTeamNotebookStatus(entry1.id, 'confirmată');
+  assert.equal(confirmed?.status, 'confirmată');
+
+  const proposed = updateTeamNotebookStatus(entry1.id, 'propusă', {
+    proposedSolution: 'Soluție propusă de Gemini Flash',
+  });
+  assert.equal(proposed?.status, 'propusă');
+  assert.equal(proposed?.proposedSolution, 'Soluție propusă de Gemini Flash');
+
+  const approved = updateTeamNotebookStatus(entry1.id, 'aprobată', {
+    approvedBy: 'Alexandru (Catedră)',
+  });
+  assert.equal(approved?.status, 'aprobată');
+  assert.equal(approved?.approvedBy, 'Alexandru (Catedră)');
+
+  const repaired = updateTeamNotebookStatus(entry1.id, 'reparată');
+  assert.equal(repaired?.status, 'reparată');
+
+  // 4. Persistence & restore across init
+  const memStore = new Map<string, string>();
+  const mockPersist = async (key: string, val: string) => {
+    memStore.set(key, val);
+    return true;
+  };
+  const mockLoad = async (key: string) => memStore.get(key) || null;
+
+  await persistTeamNotebook(mockPersist);
+  assert.ok(memStore.has('bau_team_notebook_v1'));
+
+  clearTeamNotebookForTest();
+  assert.equal(getTeamNotebook().length, 0);
+
+  await initTeamNotebook(mockLoad);
+  const reloaded = getTeamNotebook();
+  assert.equal(reloaded.length, 1);
+  assert.equal(reloaded[0].id, entry1.id);
+  assert.equal(reloaded[0].status, 'reparată');
+
+  // 5. Thought bubbles with secret redaction
+  const b1 = setAgentThoughtBubble('deepseek', 'DeepSeek Coder', `Verific cheia ${secretKey}`);
+  assert.equal(b1.thought.includes('AIzaSyTestNotebookSecret'), false, 'Thought bubble must redact secrets');
+  const allBubbles = getAgentThoughtBubbles();
+  assert.equal(allBubbles.length, 1);
+  assert.equal(allBubbles[0].agentId, 'deepseek');
+
+  clearAgentThoughtBubbles();
+  assert.equal(getAgentThoughtBubbles().length, 0);
+
+  // 6. Voice toggle and Bau Pause interdependence
+  setClassroomVoiceEnabled(true);
+  assert.equal(isClassroomVoiceEnabled(), true);
+
+  // When Bau is paused, voice is inactive
+  await pauseBauAutonomy('Alexandru');
+  assert.equal(isClassroomVoiceActive(), false, 'Classroom voice MUST pause when Bau is paused');
+
+  // When Bau is started, voice becomes active
+  await startBauAutonomy('Alexandru');
+  assert.equal(isClassroomVoiceActive(), true, 'Classroom voice activates when Bau is running and voice is enabled');
+
+  // If voice is explicitly muted, it stays inactive even when Bau is running
+  setClassroomVoiceEnabled(false);
+  assert.equal(isClassroomVoiceActive(), false, 'Classroom voice is inactive when muted');
+  setClassroomVoiceEnabled(true);
+
+  // 7. Security scan
+  const scanRes = await runSelfSecurityScan();
+  assert.ok(typeof scanRes.ok === 'boolean');
+  assert.ok(scanRes.scannedFiles > 0, 'Security scan should verify project files');
+  assert.ok(scanRes.summary.length > 0);
+
+  // 8. Collaborative team cycle aborts on Bau Pause
+  await pauseBauAutonomy('Alexandru');
+  let fastAiCalled = false;
+  const cyclePaused = await runTeamCollaborativeCycle({
+    fastAiInvestigate: async () => {
+      fastAiCalled = true;
+      return { problem: 'Probă', evidence: 'Dovadă', agentId: 'fast', agentName: 'Fast AI' };
+    },
+    heavyAiPropose: async () => ({ proposal: 'Propunere', agentId: 'heavy', agentName: 'Heavy AI' }),
+    remyVerify: async () => ({ ok: true, reason: 'Verificat' }),
+  });
+  assert.equal(cyclePaused.ok, false);
+  assert.equal(fastAiCalled, false, 'No AI calls should be made when Bau is paused');
+
+  // Collaborative team cycle succeeds when Bau is active
+  await startBauAutonomy('Alexandru');
+  const cycleActive = await runTeamCollaborativeCycle({
+    fastAiInvestigate: async () => {
+      fastAiCalled = true;
+      return { problem: 'Verificare rutare', evidence: 'Header lipsă', agentId: 'groq', agentName: 'Groq Specialist' };
+    },
+    heavyAiPropose: async (prob) => ({
+      proposal: `Soluție sigură pentru ${prob}`,
+      agentId: 'gemini',
+      agentName: 'Gemini Pro',
+    }),
+    remyVerify: async () => ({ ok: true, reason: 'Toate cerințele sunt conforme' }),
+    persistSetting: mockPersist,
+  });
+  assert.equal(cycleActive.ok, true);
+  assert.equal(fastAiCalled, true);
+  assert.ok(cycleActive.entry);
+  assert.equal(cycleActive.entry?.status, 'confirmată');
+  assert.ok(cycleActive.entry?.verifiedBy?.includes('Remy'));
+
+  clearTeamNotebookForTest();
+  clearAgentThoughtBubbles();
+});
+
+test('Point 10: Muzica — Căutare oficială YouTube / YouTube Music, favorite persistente pe utilizator și comenzi Telegram/WhatsApp', async () => {
+  // 1. searchOfficialMusic
+  const tikiSearch = searchOfficialMusic('Samsara x MetaBoy - Tiki Taka');
+  assert.equal(tikiSearch.found, true);
+  assert.equal(tikiSearch.title, 'Tiki Taka');
+  assert.equal(tikiSearch.artist, 'Samsara x MetaBoy');
+  assert.ok(tikiSearch.officialUrl.includes('youtube.com/watch?v=y6120QOlsfU'));
+  assert.ok(tikiSearch.musicUrl.includes('music.youtube.com/watch?v=y6120QOlsfU'));
+  assert.ok(tikiSearch.alternatives && tikiSearch.alternatives.length > 0);
+
+  const customSearch = searchOfficialMusic('Queen - Bohemian Rhapsody');
+  assert.equal(customSearch.found, true);
+  assert.equal(customSearch.artist, 'Queen');
+  assert.equal(customSearch.title, 'Bohemian Rhapsody');
+  assert.ok(customSearch.officialUrl.includes('youtube.com/results?search_query='));
+
+  const emptySearch = searchOfficialMusic('');
+  assert.equal(emptySearch.found, false);
+  assert.ok(emptySearch.message.includes('/muzica'));
+
+  // 2. Favorites persistence with user isolation
+  const user1 = 'alexandru_owner';
+  const user2 = 'other_user';
+
+  const add1 = await addMusicFavorite(user1, 'Samsara x MetaBoy - Tiki Taka');
+  assert.equal(add1.ok, true);
+  assert.equal(add1.item.title, 'Tiki Taka');
+
+  // Deduplication
+  const addDup = await addMusicFavorite(user1, 'Samsara x MetaBoy - Tiki Taka');
+  assert.equal(addDup.ok, true);
+  assert.ok(addDup.message.includes('deja în favorite'));
+
+  // Multi-user isolation
+  const favsUser2 = await getMusicFavorites(user2);
+  assert.equal(favsUser2.length, 0, 'Favorites of user 1 must NOT bleed into user 2');
+
+  const add2 = await addMusicFavorite(user1, {
+    title: 'Radioactive',
+    artist: 'Imagine Dragons',
+    url: 'https://www.youtube.com/watch?v=ktvTqknDobU',
+  });
+  assert.equal(add2.ok, true);
+
+  const favsUser1 = await getMusicFavorites(user1);
+  assert.equal(favsUser1.length, 2);
+
+  const formatted = formatFavoritesForTelegram(favsUser1);
+  assert.ok(formatted.includes('Tiki Taka'));
+  assert.ok(formatted.includes('Radioactive'));
+
+  // Removal
+  const rem = await removeMusicFavorite(user1, 'Radioactive');
+  assert.equal(rem.ok, true);
+  const favsAfterRem = await getMusicFavorites(user1);
+  assert.equal(favsAfterRem.length, 1);
+  assert.equal(favsAfterRem[0].title, 'Tiki Taka');
+
+  // 3. Telegram manager music commands for owner
+  const tg = new TelegramManager();
+  (tg as any).hooks = {} as any;
+  (tg as any).persistedOwnerChatId = '123456';
+
+  let sentText = '';
+  (tg as any).sendTextMessage = async (_cid: string, text: string) => {
+    sentText = text;
+    return true;
+  };
+
+  // /muzica owner in private
+  await tg.handleIncomingUpdateForTest({
+    update_id: 1,
+    message: {
+      message_id: 101,
+      date: Math.floor(Date.now() / 1000),
+      chat: { id: 123456, type: 'private' },
+      from: { id: 123456, first_name: 'Alexandru', is_bot: false },
+      text: '/muzica Tiki Taka',
+    },
+  });
+  assert.ok(sentText.includes('Tiki Taka'));
+  assert.ok(sentText.includes('youtube.com'));
+
+  // /favorite owner
+  await tg.handleIncomingUpdateForTest({
+    update_id: 2,
+    message: {
+      message_id: 102,
+      date: Math.floor(Date.now() / 1000),
+      chat: { id: 123456, type: 'private' },
+      from: { id: 123456, first_name: 'Alexandru', is_bot: false },
+      text: '/favorite',
+    },
+  });
+  assert.ok(sentText.includes('Tiki Taka') || sentText.includes('favorite'));
+
+  // /muzica denied for non-owner
+  let nonOwnerSent = '';
+  (tg as any).sendTextMessage = async (_cid: string, text: string) => {
+    nonOwnerSent = text;
+    return true;
+  };
+  await tg.handleIncomingUpdateForTest({
+    update_id: 3,
+    message: {
+      message_id: 103,
+      date: Math.floor(Date.now() / 1000),
+      chat: { id: 999999, type: 'private' },
+      from: { id: 999999, first_name: 'Stranger', is_bot: false },
+      text: '/muzica Tiki Taka',
+    },
+  });
+  assert.ok(nonOwnerSent.includes('proprietarului'), 'Non-owner must be denied control commands');
+
+  // 4. WhatsApp message evaluation gate rules:
+  // Daytime in group: only explicit @Alexandru mention
+  const dayGroupNoMention = evaluatePreAiMessageFilter({
+    isFromMe: false,
+    isBotSentMessage: false,
+    isGroup: true,
+    body: '/muzica Tiki Taka',
+    hasAudio: false,
+    hasImage: false,
+    hasVideo: false,
+    mentionedJids: [],
+    ownPhoneDigits: '40700000000',
+    matchedVip: undefined,
+    autoUpdateEnabled: true,
+    quietFromHour: 22,
+    quietUntilHour: 7,
+    currentHour: 14,
+  });
+  assert.equal(dayGroupNoMention.allow, false, 'Group daytime message without @Alexandru mention must be ignored');
+
+  // Daytime in group WITH @Alexandru mention is allowed
+  const dayGroupWithMention = evaluatePreAiMessageFilter({
+    isFromMe: false,
+    isBotSentMessage: false,
+    isGroup: true,
+    body: '@Alexandru /muzica Tiki Taka',
+    hasAudio: false,
+    hasImage: false,
+    hasVideo: false,
+    mentionedJids: ['alexandru_jid@s.whatsapp.net'],
+    ownPhoneDigits: '40700000000',
+    matchedVip: undefined,
+    autoUpdateEnabled: true,
+    quietFromHour: 22,
+    quietUntilHour: 7,
+    currentHour: 14,
+  });
+  assert.equal(dayGroupWithMention.allow, true, 'Group daytime message with @Alexandru mention must be allowed');
+
+  // Nighttime (23:00) non-VIP is ignored
+  const nightNonVip = evaluatePreAiMessageFilter({
+    isFromMe: false,
+    isBotSentMessage: false,
+    isGroup: false,
+    body: '/muzica Tiki Taka',
+    hasAudio: false,
+    hasImage: false,
+    hasVideo: false,
+    mentionedJids: [],
+    ownPhoneDigits: '40700000000',
+    matchedVip: undefined,
+    autoUpdateEnabled: true,
+    quietFromHour: 22,
+    quietUntilHour: 7,
+    currentHour: 23,
+  });
+  assert.equal(nightNonVip.allow, false, 'Nighttime non-VIP must be ignored');
+
+  // Nighttime (23:00) VIP is allowed
+  const nightVip = evaluatePreAiMessageFilter({
+    isFromMe: false,
+    isBotSentMessage: false,
+    isGroup: false,
+    body: '/muzica Tiki Taka',
+    hasAudio: false,
+    hasImage: false,
+    hasVideo: false,
+    mentionedJids: [],
+    ownPhoneDigits: '40700000000',
+    matchedVip: { phone: '0712345678', name: 'VIP Friend', active: true },
+    autoUpdateEnabled: true,
+    quietFromHour: 22,
+    quietUntilHour: 7,
+    currentHour: 23,
+  });
+  assert.equal(nightVip.allow, true, 'Nighttime VIP message must be allowed');
 });
