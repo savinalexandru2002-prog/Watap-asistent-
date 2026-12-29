@@ -98,7 +98,7 @@ import {
   setUserSpaceData,
 } from './src/db/users.ts';
 import { telegramManager } from './src/lib/telegramManager.ts';
-import { searchOfficialMusic } from './src/lib/musicService.ts';
+import { searchOfficialMusicAsync } from './src/lib/musicService.ts';
 import { searchSocialProfiles } from './src/lib/socialAvatarService.ts';
 import {
   normalizePhoneClient,
@@ -170,6 +170,20 @@ import {
   initStagedProtectedConfirmations,
   runBauCommitVerification,
   createLinkedBauAbortController,
+  getTeamPlan,
+  createTeamPlan,
+  approveTeamPlan,
+  rejectTeamPlan,
+  getTeamNotebook,
+  getAgentThoughtBubbles,
+  isClassroomVoiceEnabled,
+  isClassroomVoiceActive,
+  setClassroomVoiceEnabled,
+  persistTeamNotebook,
+  initTeamNotebook,
+  persistTeamGovernanceState,
+  initTeamGovernanceState,
+  runSelfSecurityScan,
   BauCycleDeps,
 } from './src/lib/bauAutonomousEngine.ts';
 import {
@@ -2069,9 +2083,13 @@ async function initWhatsAppSocket() {
         }
 
         // Point 10: Official Music Search on WhatsApp (respects daytime @Alexandru in groups and night 22-07 VIP rules)
-        if (lowerBody.startsWith('/muzica') || lowerBody.startsWith('/muzică')) {
-          const mQuery = body.replace(/^\/muzi[cceă]\s*/i, '').trim();
-          const mRes = searchOfficialMusic(mQuery);
+        const normalizedMusicTrigger = lowerBody.replace(/^@alexandru\s+/i, '').trim();
+        if (normalizedMusicTrigger.startsWith('/muzica') || normalizedMusicTrigger.startsWith('/muzică')) {
+          const mQuery = body
+            .replace(/^@alexandru\s+/i, '')
+            .replace(/^\/muzi[cceă]\s*/i, '')
+            .trim();
+          const mRes = await searchOfficialMusicAsync(mQuery);
           const sentMusic = await sock.sendMessage(remoteJid, { text: mRes.message });
           trackBotMessageId(sentMusic?.key?.id, mRes.message);
           addWaLog(`🎵 Muzică căutată pe WhatsApp pentru ${senderName}: "${mQuery}".`);
@@ -5933,6 +5951,226 @@ export function registerAutonomousApprovalAndBackupRoutes(
   });
 }
 
+export function registerTeamNotebookRoutes(
+  app: express.Express,
+  adminMiddleware: express.RequestHandler
+) {
+  app.get('/api/autonomous/team/state', adminMiddleware, (_req, res) => {
+    const bauSnap = getBauStatusSnapshot();
+    res.json({
+      success: true,
+      bauPaused: bauSnap.status === 'paused',
+      plan: getTeamPlan(),
+      notebook: getTeamNotebook(),
+      bubbles: getAgentThoughtBubbles(),
+      voiceEnabled: isClassroomVoiceEnabled(),
+      voiceActive: isClassroomVoiceActive(),
+    });
+  });
+
+  app.post('/api/autonomous/team/plan', adminMiddleware, async (req, res) => {
+    const title = String(req.body?.title || 'Plan echipă AI').trim();
+    const budgetMaxCalls = Number(req.body?.budgetMaxCalls ?? 4);
+    const allowedActions = Array.isArray(req.body?.allowedActions) ? req.body.allowedActions.map(String) : undefined;
+    const stopConditions = Array.isArray(req.body?.stopConditions) ? req.body.stopConditions.map(String) : undefined;
+    const plan = createTeamPlan({ title, budgetMaxCalls, allowedActions, stopConditions });
+    await persistTeamGovernanceState(persistSettingWithLocalFallback);
+    res.json({ success: true, plan });
+  });
+
+  app.post('/api/autonomous/team/plan/approve', adminMiddleware, async (_req, res) => {
+    const plan = approveTeamPlan('Alexandru (Catedră)');
+    if (!plan) return res.status(404).json({ success: false, error: 'Nu există un draft de plan Bau de aprobat.' });
+    await persistTeamGovernanceState(persistSettingWithLocalFallback);
+    res.json({ success: true, plan });
+  });
+
+  app.post('/api/autonomous/team/plan/reject', adminMiddleware, async (req, res) => {
+    const plan = rejectTeamPlan(String(req.body?.reason || 'Respins de proprietar'));
+    if (!plan) return res.status(404).json({ success: false, error: 'Nu există un plan Bau de respins.' });
+    await persistTeamGovernanceState(persistSettingWithLocalFallback);
+    res.json({ success: true, plan });
+  });
+
+  app.post('/api/autonomous/team/voice', adminMiddleware, async (req, res) => {
+    setClassroomVoiceEnabled(Boolean(req.body?.enabled));
+    await persistTeamGovernanceState(persistSettingWithLocalFallback);
+    res.json({
+      success: true,
+      voiceEnabled: isClassroomVoiceEnabled(),
+      voiceActive: isClassroomVoiceActive(),
+    });
+  });
+
+  app.post('/api/autonomous/team/security-scan', adminMiddleware, async (_req, res) => {
+    const result = await runSelfSecurityScan(__dirname);
+    await persistTeamNotebook(persistSettingWithLocalFallback, __dirname);
+    res.json({ success: true, ...result });
+  });
+}
+
+export function registerOwnerAccountApprovalRoutes(
+  app: express.Express,
+  adminMiddleware: express.RequestHandler,
+  approvedUserMiddleware: express.RequestHandler
+) {
+  const formatRoTimestamp = (iso?: string): string => {
+    try {
+      const d = iso ? new Date(iso) : new Date();
+      return d.toLocaleString('ro-RO', {
+        timeZone: 'Europe/Bucharest',
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      });
+    } catch {
+      return iso || new Date().toISOString();
+    }
+  };
+
+  const maskUidForJournal = (uid: string): string => {
+    const clean = String(uid || '').trim();
+    if (clean.length <= 6) return '***';
+    return `${clean.slice(0, 3)}***${clean.slice(-3)}`;
+  };
+
+  app.get('/api/owner/users', adminMiddleware, async (_req, res) => {
+    const users = await listManagedUsers();
+    const safeUsers = users.map((u) => ({
+      uid: u.uid,
+      email: u.email,
+      displayName: u.displayName,
+      photoUrl: u.photoUrl,
+      status: u.status,
+      createdAt: u.createdAt,
+      updatedAt: u.updatedAt,
+      requestedAtRo: formatRoTimestamp(u.createdAt),
+    }));
+    const pendingCount = safeUsers.filter((u) => u.status === 'pending').length;
+    res.json({ success: true, pendingCount, users: safeUsers });
+  });
+
+  app.get('/api/owner/users/:uid/space', adminMiddleware, async (req, res) => {
+    try {
+      const targetUid = String(req.params.uid || '').trim();
+      const [quota, settings, reports, memory, backgroundTheme] = await Promise.all([
+        getUserSpaceData<{ usedToday?: number; limitPerDay?: number; dateKey?: string }>(targetUid, 'quota', { usedToday: 0, limitPerDay: 20 }),
+        getUserSpaceData<Record<string, any>>(targetUid, 'settings', {}),
+        getUserSpaceData<any[]>(targetUid, 'reports', []),
+        getUserSpaceData<any[]>(targetUid, 'memory', []),
+        getUserSpaceData<{ theme?: string }>(targetUid, 'background_theme', { theme: 'default' }),
+      ]);
+      res.json({
+        success: true,
+        uid: targetUid,
+        space: {
+          quota,
+          settings,
+          reportsCount: Array.isArray(reports) ? reports.length : 0,
+          memoryCount: Array.isArray(memory) ? memory.length : 0,
+          backgroundTheme,
+        },
+      });
+    } catch (e: any) {
+      res.status(400).json({ success: false, error: e?.message || 'Eroare la citirea spațiului utilizatorului.' });
+    }
+  });
+
+  app.post('/api/owner/users/:uid/status', adminMiddleware, async (req, res) => {
+    const targetUid = String(req.params.uid || '').trim();
+    const rawStatus = String(req.body?.status || '').trim().toLowerCase();
+    const normalizedStatus = (rawStatus === 'rejected' ? 'blocked' : rawStatus) as 'pending' | 'approved' | 'blocked';
+    if (!targetUid || !['pending', 'approved', 'blocked'].includes(normalizedStatus)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Parametri invalizi (status permis: pending, approved, blocked, rejected).',
+      });
+    }
+    const out = await setManagedUserStatus(targetUid, normalizedStatus);
+    if (!out.ok) {
+      return res.status(out.error === 'Utilizator negăsit.' ? 404 : 400).json({ success: false, error: out.error });
+    }
+    if (out.persistOk === false) {
+      return res.status(503).json({ success: false, error: 'Statusul contului nu a putut fi salvat persistent.' });
+    }
+    const roNow = formatRoTimestamp();
+    const label = normalizedStatus === 'approved' ? 'aprobat' : normalizedStatus === 'blocked' ? 'respins/blocat' : 'în așteptare';
+    recordFactJournal('Proprietar', 'users:status', `Cont ${maskUidForJournal(targetUid)} -> ${label} (${roNow} România)`);
+    res.json({
+      success: true,
+      user: out.user,
+      persistOk: Boolean(out.persistOk),
+      loggedAtRo: roNow,
+    });
+  });
+
+  app.get('/api/user/space/:section', approvedUserMiddleware, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.authUid;
+      const section = String(req.params.section || '').trim();
+      if (!uid) return res.status(401).json({ success: false, error: 'Autentificare necesară.' });
+      const fallback =
+        section === 'reports' || section === 'memory'
+          ? []
+          : section === 'background_theme'
+          ? { theme: 'default' }
+          : section === 'quota'
+          ? { usedToday: 0, limitPerDay: 20 }
+          : {};
+      const data = await getUserSpaceData(uid, section, fallback);
+      res.json({ success: true, section, data });
+    } catch (e: any) {
+      res.status(400).json({ success: false, error: e?.message || 'Secțiune spațiu invalidă.' });
+    }
+  });
+
+  app.post('/api/owner/users/:uid/quota', adminMiddleware, async (req, res) => {
+    try {
+      const targetUid = String(req.params.uid || '').trim();
+      const limitPerDay = Math.max(0, Math.min(10000, Math.floor(Number(req.body?.limitPerDay ?? 20))));
+      const current = await getUserSpaceData<{ usedToday?: number; limitPerDay?: number; dateKey?: string }>(
+        targetUid,
+        'quota',
+        { usedToday: 0, limitPerDay: 20 }
+      );
+      const next = {
+        usedToday: Math.max(0, Number(current.usedToday || 0)),
+        limitPerDay,
+        ...(current.dateKey ? { dateKey: current.dateKey } : {}),
+      };
+      const persistOk = await setUserSpaceData(targetUid, 'quota', next, { allowQuotaWrite: true });
+      if (!persistOk) return res.status(503).json({ success: false, error: 'Cota nu a putut fi salvată în baza de date.' });
+      res.json({ success: true, uid: targetUid, quota: next });
+    } catch (e: any) {
+      res.status(400).json({ success: false, error: e?.message || 'Eroare la actualizarea cotei.' });
+    }
+  });
+
+  app.post('/api/user/space/:section', approvedUserMiddleware, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.authUid;
+      const section = String(req.params.section || '').trim();
+      if (!uid) return res.status(401).json({ success: false, error: 'Autentificare necesară.' });
+      if (section === 'quota' && req.authRole !== 'owner') {
+        return res.status(403).json({ success: false, error: 'Cota poate fi modificată doar de proprietar.' });
+      }
+      const payload = redactSecretsBeforeAi(JSON.stringify(req.body?.data ?? {}));
+      const cleanData = JSON.parse(payload);
+      const persistOk = await setUserSpaceData(uid, section, cleanData, { allowQuotaWrite: req.authRole === 'owner' });
+      if (!persistOk) {
+        return res.status(503).json({ success: false, error: 'Spațiul personal nu a putut fi salvat în baza de date.' });
+      }
+      res.json({ success: true, section, data: cleanData });
+    } catch (e: any) {
+      res.status(400).json({ success: false, error: e?.message || 'Date invalide pentru spațiul personal.' });
+    }
+  });
+}
+
 export function registerBackupRoutes(
   app: express.Express,
   authMiddleware: express.RequestHandler
@@ -6972,6 +7210,7 @@ async function startServer() {
   });
 
   registerAutonomousApprovalAndBackupRoutes(app, requireAdmin);
+  registerTeamNotebookRoutes(app, requireAdmin);
 
   // Reminders (WhatsApp & Telegram, Europe/Bucharest)
   app.get('/api/reminders', requireAdmin, async (req, res) => {
@@ -9741,100 +9980,7 @@ Text de tradus:
     });
   });
 
-  app.get('/api/owner/users', requireAdmin, async (_req, res) => {
-    const users = await listManagedUsers();
-    res.json({ success: true, users });
-  });
-
-  app.get('/api/owner/users/:uid/space', requireAdmin, async (req, res) => {
-    try {
-      const targetUid = String(req.params.uid || '').trim();
-      const [quota, settings, reports, memory, backgroundTheme] = await Promise.all([
-        getUserSpaceData<{ usedToday?: number; limitPerDay?: number; dateKey?: string }>(targetUid, 'quota', { usedToday: 0, limitPerDay: 20 }),
-        getUserSpaceData<Record<string, any>>(targetUid, 'settings', {}),
-        getUserSpaceData<any[]>(targetUid, 'reports', []),
-        getUserSpaceData<any[]>(targetUid, 'memory', []),
-        getUserSpaceData<{ theme?: string }>(targetUid, 'background_theme', { theme: 'default' }),
-      ]);
-      res.json({
-        success: true,
-        uid: targetUid,
-        space: {
-          quota,
-          settings,
-          reportsCount: Array.isArray(reports) ? reports.length : 0,
-          memoryCount: Array.isArray(memory) ? memory.length : 0,
-          backgroundTheme,
-        },
-      });
-    } catch (e: any) {
-      res.status(400).json({ success: false, error: e?.message || 'Eroare la citirea spațiului utilizatorului.' });
-    }
-  });
-
-  app.post('/api/owner/users/:uid/status', requireAdmin, async (req, res) => {
-    const status = String(req.body?.status || '').trim() as 'pending' | 'approved' | 'blocked';
-    const out = await setManagedUserStatus(req.params.uid, status);
-    if (!out.ok) {
-      return res.status(out.error === 'Utilizator negăsit.' ? 404 : 400).json({ success: false, error: out.error });
-    }
-    recordFactJournal('Proprietar', 'users:status', `Utilizator ${req.params.uid} -> ${status}`);
-    res.json({ success: true, user: out.user, persistOk: out.persistOk });
-  });
-
-  app.get('/api/user/space/:section', requireApprovedUser, async (req: AuthRequest, res) => {
-    try {
-      const uid = req.authUid;
-      const section = String(req.params.section || '').trim();
-      if (!uid) return res.status(401).json({ success: false, error: 'Autentificare necesară.' });
-      const fallback =
-        section === 'reports' || section === 'memory'
-          ? []
-          : section === 'background_theme'
-          ? { theme: 'default' }
-          : section === 'quota'
-          ? { usedToday: 0, limitPerDay: 20 }
-          : {};
-      const data = await getUserSpaceData(uid, section, fallback);
-      res.json({ success: true, section, data });
-    } catch (e: any) {
-      res.status(400).json({ success: false, error: e?.message || 'Secțiune spațiu invalidă.' });
-    }
-  });
-
-  app.post('/api/owner/users/:uid/quota', requireAdmin, async (req, res) => {
-    try {
-      const targetUid = String(req.params.uid || '').trim();
-      const limitPerDay = Math.max(0, Math.min(10000, Math.floor(Number(req.body?.limitPerDay ?? 20))));
-      const current = await getUserSpaceData<{ usedToday?: number; limitPerDay?: number }>(targetUid, 'quota', { usedToday: 0, limitPerDay: 20 });
-      const next = { usedToday: Math.max(0, Number(current.usedToday || 0)), limitPerDay };
-      const persistOk = await setUserSpaceData(targetUid, 'quota', next, { allowQuotaWrite: true });
-      if (!persistOk) return res.status(503).json({ success: false, error: 'Cota nu a putut fi salvată în baza de date.' });
-      res.json({ success: true, uid: targetUid, quota: next });
-    } catch (e: any) {
-      res.status(400).json({ success: false, error: e?.message || 'Eroare la actualizarea cotei.' });
-    }
-  });
-
-  app.post('/api/user/space/:section', requireApprovedUser, async (req: AuthRequest, res) => {
-    try {
-      const uid = req.authUid;
-      const section = String(req.params.section || '').trim();
-      if (!uid) return res.status(401).json({ success: false, error: 'Autentificare necesară.' });
-      if (section === 'quota' && req.authRole !== 'owner') {
-        return res.status(403).json({ success: false, error: 'Cota poate fi modificată doar de proprietar.' });
-      }
-      const payload = redactSecretsBeforeAi(JSON.stringify(req.body?.data ?? {}));
-      const cleanData = JSON.parse(payload);
-      const persistOk = await setUserSpaceData(uid, section, cleanData, { allowQuotaWrite: req.authRole === 'owner' });
-      if (!persistOk) {
-        return res.status(503).json({ success: false, error: 'Spațiul personal nu a putut fi salvat în baza de date.' });
-      }
-      res.json({ success: true, section, data: cleanData });
-    } catch (e: any) {
-      res.status(400).json({ success: false, error: e?.message || 'Date invalide pentru spațiul personal.' });
-    }
-  });
+  registerOwnerAccountApprovalRoutes(app, requireAdmin, requireApprovedUser);
 
   // Point 8: Smart active alerts (read-only)
   app.get('/api/alerts/active', requireAdmin, (_req, res) => {
@@ -9916,6 +10062,8 @@ Text de tradus:
     await loadAutonomousPersistedState().catch(() => {});
     await initStagedProtectedConfirmations(getSetting).catch(() => {});
     await Promise.allSettled([
+      initTeamNotebook(getSetting, __dirname),
+      initTeamGovernanceState(getSetting, __dirname),
       initKeyQuotaManager(),
       initActionFactJournal(),
       initVoiceMatcher(),

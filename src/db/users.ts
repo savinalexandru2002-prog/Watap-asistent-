@@ -125,10 +125,11 @@ export async function listManagedUsers(): Promise<ManagedUserRecord[]> {
 
 export async function setManagedUserStatus(
   uid: string,
-  status: UserApprovalStatus
+  status: UserApprovalStatus | 'rejected'
 ): Promise<{ ok: boolean; user?: ManagedUserRecord; persistOk?: boolean; error?: string }> {
   const cleanUid = String(uid || '').trim();
-  if (!cleanUid || !['pending', 'approved', 'blocked'].includes(status)) {
+  const normalized = status === 'rejected' ? 'blocked' : status;
+  if (!cleanUid || !['pending', 'approved', 'blocked'].includes(normalized)) {
     return { ok: false, error: 'Parametri invalizi (status permis: pending, approved, blocked).' };
   }
   const map = await loadUserRolesMap();
@@ -138,7 +139,7 @@ export async function setManagedUserStatus(
   }
   const updated: ManagedUserRecord = {
     ...existing,
-    status,
+    status: normalized,
     updatedAt: new Date().toISOString(),
   };
   map[cleanUid] = updated;

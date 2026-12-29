@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { authedFetch } from '../lib/authedFetch.ts';
 import { ClassroomExperimentPanel } from './ClassroomExperimentPanel.tsx';
+import { TeamGovernanceCard } from './TeamGovernanceCard.tsx';
 
 export interface SubsystemLight {
   light?: 'green' | 'yellow' | 'red';
@@ -1474,6 +1475,8 @@ export function AutonomousTeamDashboard() {
               </div>
             </div>
           </div>
+
+          <TeamGovernanceCard />
 
           {/* GITHUB UPDATE APPROVAL CARD */}
           <div className="bg-[#05070B] p-4 rounded-xl border border-white/[0.08] space-y-3">

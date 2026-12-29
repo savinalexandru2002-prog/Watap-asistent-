@@ -31,6 +31,7 @@ import {
   Plus,
   X,
   UserPlus,
+  UserCheck,
   Search,
   Shield,
   Eye,
@@ -54,6 +55,7 @@ import { SmartMessagingPanel } from './components/SmartMessagingPanel.tsx';
 import { TelegramPanel } from './components/TelegramPanel.tsx';
 import { GoogleTasksPanel } from './components/GoogleTasksPanel.tsx';
 import { SocialAvatarLookup } from './components/SocialAvatarLookup.tsx';
+import { AccountApprovalsPanel } from './components/AccountApprovalsPanel.tsx';
 import adminAvatar2027 from './assets/images/admin_avatar_2027_1797006931562.jpg';
 
 export interface AppUser {
@@ -188,7 +190,7 @@ export interface SystemVerificationReportData {
 }
 
 type DailySyncPageId = 'connect' | 'avatar' | 'ai' | 'scp' | 'cd' | 'zrok';
-type AppPageId = DailySyncPageId | 'alphabet' | 'autonomous' | 'telegram' | 'tasks';
+type AppPageId = DailySyncPageId | 'alphabet' | 'autonomous' | 'telegram' | 'tasks' | 'approvals';
 
 interface DailyGlobalSyncData {
   dateKey: string;
@@ -2769,6 +2771,13 @@ export default function App() {
     { id: 'alphabet', label: 'Alfabet Militar (/secret)', mobileLabel: 'Secret', hint: '/secret', icon: Radio },
     { id: 'cd', label: 'Terminal cd OS', mobileLabel: 'Term cd', hint: 'v3.8', icon: Terminal },
     { id: 'zrok', label: 'Tunel Zrok & QR', mobileLabel: 'Zrok', hint: zrokStatus?.isRunning ? 'Live' : 'Tunel', icon: Globe },
+    {
+      id: 'approvals',
+      label: 'Aprobări conturi',
+      mobileLabel: 'Aprobări',
+      hint: 'Proprietar',
+      icon: UserCheck,
+    },
     {
       id: 'tasks',
       label: 'Sarcini Locale',
@@ -6265,7 +6274,14 @@ export default function App() {
             </div>
           )}
 
-          {/* ==================== TAB 9: GOOGLE TASKS WORKSPACE ==================== */}
+          {/* ==================== TAB 9: APROBĂRI CONTURI (DOAR PROPRIETAR) ==================== */}
+          {activeTab === 'approvals' && (
+            <div className="space-y-6 animate-fadeIn">
+              <AccountApprovalsPanel />
+            </div>
+          )}
+
+          {/* ==================== TAB 10: GOOGLE TASKS WORKSPACE ==================== */}
           {activeTab === 'tasks' && (
             <div className="space-y-6 animate-fadeIn">
               <GoogleTasksPanel />

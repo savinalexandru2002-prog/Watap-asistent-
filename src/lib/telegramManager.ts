@@ -10,7 +10,7 @@ import {
 import { redactSecretsBeforeAi } from './secretRedactor.ts';
 import { loadSafeLocalFallbackSnapshot, saveSafeLocalFallbackSnapshot } from './memoryManager.ts';
 import {
-  searchOfficialMusic,
+  searchOfficialMusicAsync,
   getMusicFavorites,
   addMusicFavorite,
   removeMusicFavorite,
@@ -467,6 +467,20 @@ export class TelegramManager {
     return this.pendingMediaRecovery.length;
   }
 
+  private persistMediaQueueSnapshot(): void {
+    try {
+      const meta = this.pendingMediaRecovery.slice(0, 10).map((it) => ({
+        key: it.key,
+        kind: it.kind,
+        chatId: maskChatId(it.chatId) || 'owner',
+        captionLen: it.caption.length,
+        queuedAt: it.queuedAt,
+        byteLength: it.buffer.length,
+      }));
+      saveSafeLocalFallbackSnapshot(process.cwd(), 'telegram_media_queue_v1', meta);
+    } catch {}
+  }
+
   private enqueueFailedMedia(params: {
     kind: 'photo' | 'video';
     chatId: string;
@@ -491,34 +505,53 @@ export class TelegramManager {
       caption: params.caption.slice(0, 900),
       queuedAt: now,
     });
+    this.persistMediaQueueSnapshot();
     return true;
   }
 
-  public async flushRecoveryQueues(): Promise<{ mediaSent: number }> {
+  public async flushRecoveryQueues(): Promise<{ mediaSent: number; remaining: number }> {
     if (this.isFlushingRecovery || this.isShuttingDown) {
-      return { mediaSent: 0 };
+      return { mediaSent: 0, remaining: this.pendingMediaRecovery.length };
     }
     this.isFlushingRecovery = true;
     let mediaSent = 0;
+    const retryItems: typeof this.pendingMediaRecovery = [];
     try {
       if (this.hooks?.onTelegramRecovery) {
         await Promise.resolve(this.hooks.onTelegramRecovery()).catch(() => {});
       }
       const batch = this.pendingMediaRecovery.splice(0, this.pendingMediaRecovery.length);
-      for (const item of batch) {
-        if (this.isShuttingDown) break;
+      for (let i = 0; i < batch.length; i++) {
+        const item = batch[i];
+        if (this.isShuttingDown) {
+          retryItems.push(...batch.slice(i));
+          break;
+        }
         const ok =
           item.kind === 'photo'
             ? await this.sendPhotoMessage(item.chatId, item.buffer, item.caption)
             : await this.sendVideoMessage(item.chatId, item.buffer, item.caption);
         if (ok) {
           mediaSent += 1;
+        } else if (!this.pendingMediaRecovery.some((x) => x.key === item.key)) {
+          retryItems.push(item);
         }
       }
+      if (retryItems.length > 0) {
+        for (const r of retryItems) {
+          if (!this.pendingMediaRecovery.some((x) => x.key === r.key)) {
+            this.pendingMediaRecovery.push(r);
+          }
+        }
+        if (this.pendingMediaRecovery.length > 10) {
+          this.pendingMediaRecovery = this.pendingMediaRecovery.slice(-10);
+        }
+      }
+      this.persistMediaQueueSnapshot();
     } finally {
       this.isFlushingRecovery = false;
     }
-    return { mediaSent };
+    return { mediaSent, remaining: this.pendingMediaRecovery.length };
   }
 
   public async handleIncomingUpdateForTest(upd: any): Promise<void> {
@@ -2188,7 +2221,7 @@ export class TelegramManager {
           if (!query) {
             reply = 'Folosește: /muzica <melodie sau artist> (ex: /muzica Samsara x MetaBoy - Tiki Taka).';
           } else {
-            const res = searchOfficialMusic(query);
+            const res = await searchOfficialMusicAsync(query);
             reply = res.message;
           }
         } else if (normalizedCmd === '/favorite') {

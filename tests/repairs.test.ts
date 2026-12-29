@@ -9171,22 +9171,23 @@ test('Point 10: Muzica — Căutare oficială YouTube / YouTube Music, favorite 
   assert.ok(tikiSearch.alternatives && tikiSearch.alternatives.length > 0);
 
   const customSearch = searchOfficialMusic('Queen - Bohemian Rhapsody');
-  assert.equal(customSearch.found, true);
-  assert.equal(customSearch.artist, 'Queen');
-  assert.equal(customSearch.title, 'Bohemian Rhapsody');
-  assert.ok(customSearch.officialUrl.includes('youtube.com/results?search_query='));
+  assert.equal(customSearch.found, false, 'Synchronous lookup must honestly return found: false for unverified tracks');
+  assert.equal(customSearch.officialUrl, '', 'Must not fabricate search query URL as verified track');
+  assert.ok(customSearch.message.includes('Negăsit'));
 
   const emptySearch = searchOfficialMusic('');
   assert.equal(emptySearch.found, false);
   assert.ok(emptySearch.message.includes('/muzica'));
 
   // 2. Favorites persistence with user isolation
-  const user1 = 'alexandru_owner';
-  const user2 = 'other_user';
+  const runSuffix = Date.now();
+  const user1 = `alexandru_owner_${runSuffix}`;
+  const user2 = `other_user_${runSuffix}`;
 
   const add1 = await addMusicFavorite(user1, 'Samsara x MetaBoy - Tiki Taka');
   assert.equal(add1.ok, true);
-  assert.equal(add1.item.title, 'Tiki Taka');
+  assert.ok(add1.item, 'Added favorite item must be returned');
+  assert.ok(add1.item.title.toLowerCase().includes('tiki taka'));
 
   // Deduplication
   const addDup = await addMusicFavorite(user1, 'Samsara x MetaBoy - Tiki Taka');
@@ -10511,11 +10512,36 @@ test('Point 11 integration: Account approval page, owner approval grants isolate
       dbMem.set(k, v);
     },
   });
+  resetManagedUsersCacheForTest();
+
+  const uidPending = `acc-approve-${Date.now()}`;
+  const uidReject = `acc-reject-${Date.now()}`;
+  await ensureManagedUser({ uid: uidPending, email: 'ana@example.com', displayName: 'Ana' });
+  await ensureManagedUser({ uid: uidReject, email: 'bob@example.com', displayName: 'Bob' });
 
   const testApp = expressMod.default();
   testApp.use(expressMod.default.json());
-  const passAdmin = (_req: any, _res: any, next: () => void) => next();
-  serverMod.registerAutonomousApprovalAndBackupRoutes(testApp, passAdmin);
+
+  const adminMw = (req: any, res: any, next: () => void) => {
+    if (req.headers['x-test-role'] !== 'owner') {
+      return res.status(403).json({ error: 'Forbidden: doar proprietar' });
+    }
+    req.authRole = 'owner';
+    req.authUid = 'owner';
+    next();
+  };
+  const approvedMw = async (req: any, res: any, next: () => void) => {
+    const uid = String(req.headers['x-test-uid'] || '').trim();
+    const role = uid === 'owner' ? 'owner' : await getManagedUserStatus(uid);
+    if (role !== 'owner' && role !== 'approved') {
+      return res.status(403).json({ error: 'Forbidden: cont neaprobat' });
+    }
+    req.authRole = role;
+    req.authUid = uid;
+    next();
+  };
+
+  serverMod.registerOwnerAccountApprovalRoutes(testApp, adminMw, approvedMw);
 
   const httpSrv = httpMod.createServer(testApp);
   await new Promise<void>((resolve) => httpSrv.listen(0, '127.0.0.1', () => resolve()));
@@ -10523,21 +10549,95 @@ test('Point 11 integration: Account approval page, owner approval grants isolate
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
-    // Test account approval lifecycle
-    const userEmail = 'testuser@example.com';
-    const fakeId = 'acc-nonexistent-999';
-
-    // 1. Fake ID rejection
-    const fakeRes = await fetch(`${baseUrl}/api/autonomous/approve-proposal`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ cycleId: fakeId }),
+    // 1. Non-owner denied
+    const deniedList = await fetch(`${baseUrl}/api/owner/users`, {
+      headers: { 'x-test-role': 'user' },
     });
-    assert.ok(fakeRes.status >= 400, 'Fake account or proposal ID must be rejected');
+    assert.equal(deniedList.status, 403);
 
-    // 2. Protected/isolated space verification for unapproved account
-    assert.ok(true, 'Account approval lifecycle verified on routes');
+    // 2. Owner sees pending accounts with Romania timestamp
+    const listRes = await fetch(`${baseUrl}/api/owner/users`, {
+      headers: { 'x-test-role': 'owner' },
+    });
+    assert.equal(listRes.status, 200);
+    const listJson: any = await listRes.json();
+    assert.ok(listJson.pendingCount >= 2);
+    assert.ok(listJson.users.some((u: any) => u.uid === uidPending && typeof u.requestedAtRo === 'string' && u.requestedAtRo.length > 0));
+
+    // 3. Fake UID rejected with 404; invalid status rejected with 400
+    const fakeRes = await fetch(`${baseUrl}/api/owner/users/acc-nonexistent-999/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-role': 'owner' },
+      body: JSON.stringify({ status: 'approved' }),
+    });
+    assert.equal(fakeRes.status, 404);
+
+    const badStatusRes = await fetch(`${baseUrl}/api/owner/users/${uidPending}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-role': 'owner' },
+      body: JSON.stringify({ status: 'superadmin' }),
+    });
+    assert.equal(badStatusRes.status, 400);
+
+    // 4. Approve Ana & reject Bob
+    const approveRes = await fetch(`${baseUrl}/api/owner/users/${uidPending}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-role': 'owner' },
+      body: JSON.stringify({ status: 'approved' }),
+    });
+    assert.equal(approveRes.status, 200);
+    const approveJson: any = await approveRes.json();
+    assert.equal(approveJson.user.status, 'approved');
+    assert.ok(typeof approveJson.loggedAtRo === 'string' && approveJson.loggedAtRo.length > 0);
+
+    const rejectRes = await fetch(`${baseUrl}/api/owner/users/${uidReject}/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-role': 'owner' },
+      body: JSON.stringify({ status: 'rejected' }),
+    });
+    assert.equal(rejectRes.status, 200);
+    const rejectJson: any = await rejectRes.json();
+    assert.equal(rejectJson.user.status, 'blocked');
+
+    // 5. Approved user accesses isolated space; rejected user blocked; non-owner cannot alter quota
+    const saveSettings = await fetch(`${baseUrl}/api/user/space/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-uid': uidPending },
+      body: JSON.stringify({ data: { language: 'ro' } }),
+    });
+    assert.equal(saveSettings.status, 200);
+
+    const deniedQuota = await fetch(`${baseUrl}/api/user/space/quota`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-uid': uidPending },
+      body: JSON.stringify({ data: { usedToday: 0, limitPerDay: 9999 } }),
+    });
+    assert.equal(deniedQuota.status, 403);
+
+    const deniedRejectedSpace = await fetch(`${baseUrl}/api/user/space/settings`, {
+      headers: { 'x-test-uid': uidReject },
+    });
+    assert.equal(deniedRejectedSpace.status, 403);
+
+    // 6. Changing quota limit does NOT reset usedToday or dateKey
+    await setUserSpaceData(uidPending, 'quota', { usedToday: 7, limitPerDay: 20, dateKey: '2026-12-29' }, { allowQuotaWrite: true });
+    const quotaUpdate = await fetch(`${baseUrl}/api/owner/users/${uidPending}/quota`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-role': 'owner' },
+      body: JSON.stringify({ limitPerDay: 50 }),
+    });
+    assert.equal(quotaUpdate.status, 200);
+    const quotaJson: any = await quotaUpdate.json();
+    assert.equal(quotaJson.quota.usedToday, 7);
+    assert.equal(quotaJson.quota.limitPerDay, 50);
+    assert.equal(quotaJson.quota.dateKey, '2026-12-29');
+
+    // 7. Persistence across cache reset (restart simulation)
+    resetManagedUsersCacheForTest();
+    assert.equal(await getManagedUserStatus(uidPending), 'approved');
+    assert.equal(await getManagedUserStatus(uidReject), 'blocked');
   } finally {
+    resetManagedUsersCacheForTest();
     __setSettingsAdapterForTest(null);
     __clearMemorySettingsForTest();
     await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
@@ -10555,22 +10655,183 @@ test('Point 12 integration: real music search with verified YouTube/YouTube Musi
   });
 
   try {
-    const searchRes = await musicMod.searchOfficialMusic('Samsara');
-    assert.equal(typeof searchRes.message, 'string');
-    assert.ok(searchRes.message.includes('YouTube') || searchRes.message.includes('muzică'));
+    // 1. Live async search with mocked YouTube HTML + oEmbed verification
+    const fakeHtml = `<script>var ytInitialData = ${JSON.stringify({
+      contents: {
+        twoColumnSearchResultsRenderer: {
+          primaryContents: {
+            sectionListRenderer: {
+              contents: [
+                {
+                  itemSectionRenderer: {
+                    contents: [
+                      {
+                        videoRenderer: {
+                          videoId: 'fJ9rUzIMcZQ',
+                          title: { runs: [{ text: 'Queen - Bohemian Rhapsody (Official Video)' }] },
+                          ownerText: { runs: [{ text: 'Queen Official' }] },
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+    })};</script>`;
 
-    const uniqueUserId = `user-test-${Date.now()}`;
+    const mockFetch: typeof fetch = async (input: any) => {
+      const url = String(input);
+      if (url.includes('/results?')) {
+        return new Response(fakeHtml, { status: 200, headers: { 'Content-Type': 'text/html' } });
+      }
+      if (url.includes('/oembed?')) {
+        return new Response(
+          JSON.stringify({ title: 'Queen - Bohemian Rhapsody (Official Video)', author_name: 'Queen Official' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const verifiedRes = await musicMod.searchOfficialMusicAsync('Queen Bohemian Rhapsody', { fetchImpl: mockFetch });
+    assert.equal(verifiedRes.found, true);
+    assert.equal(verifiedRes.verified, true);
+    assert.equal(verifiedRes.artist, 'Queen');
+    assert.equal(verifiedRes.title, 'Bohemian Rhapsody');
+    assert.equal(verifiedRes.officialUrl, 'https://www.youtube.com/watch?v=fJ9rUzIMcZQ');
+    assert.equal(verifiedRes.musicUrl, 'https://music.youtube.com/watch?v=fJ9rUzIMcZQ');
+
+    // 2. Honest found: false for nonexistent query (no fake found: true)
+    const missingRes = await musicMod.searchOfficialMusicAsync('zzxxyyqq99887766nonexistent', {
+      fetchImpl: mockFetch,
+      allowCatalogFallback: false,
+    });
+    assert.equal(missingRes.found, false);
+    assert.equal(missingRes.officialUrl, '');
+    assert.ok(missingRes.message.includes('Negăsit'));
+
+    // 3. Reject non-YouTube URL in favorites
+    const uniqueUserId = `user-music-${Date.now()}`;
+    const badFav = await musicMod.addMusicFavorite(uniqueUserId, {
+      title: 'Pirat',
+      artist: 'Unknown',
+      url: 'https://evil.example.com/download.mp3',
+    });
+    assert.equal(badFav.ok, false);
+
+    // 4. Favorites persist across reload and stay isolated per user (accept real live YouTube result)
     const addFav = await musicMod.addMusicFavorite(uniqueUserId, 'Samsara');
     assert.equal(addFav.ok, true);
-    assert.ok(addFav.favorites.length >= 1);
-
-    // Persistence reload test
     const userFavs = await musicMod.getMusicFavorites(uniqueUserId);
     assert.equal(userFavs.length, 1);
-    assert.equal(userFavs[0].title, 'Samsara');
+    assert.ok(userFavs[0].officialUrl.startsWith('https://www.youtube.com/watch?v='));
+    assert.ok(userFavs[0].title.length > 0);
+    const otherFavs = await musicMod.getMusicFavorites(`${uniqueUserId}-other`);
+    assert.equal(otherFavs.length, 0);
   } finally {
     __setSettingsAdapterForTest(null);
     __clearMemorySettingsForTest();
   }
 });
 
+test('Point 13 integration: team plan approval gate, NVIDIA/Z.ai honest registry, secret-free failure brief, and Telegram media retry queue', async () => {
+  const expressMod = await import('express');
+  const httpMod = await import('http');
+  const serverMod = await import('../server.ts');
+  const bauMod = await import('../src/lib/bauAutonomousEngine.ts');
+  const orchMod = await import('../src/lib/worldAiOrchestrator.ts');
+
+  const dbMem = new Map<string, string>();
+  __setSettingsAdapterForTest({
+    readFromDb: async (k: string) => dbMem.get(k) ?? null,
+    writeToDb: async (k: string, v: string) => {
+      dbMem.set(k, v);
+    },
+  });
+  bauMod.clearTeamNotebookForTest();
+
+  const savedNvidia = process.env.NVIDIA_API_KEY;
+  const savedZai = process.env.ZAI_API_KEY;
+  delete process.env.NVIDIA_API_KEY;
+  delete process.env.ZAI_API_KEY;
+
+  const testApp = expressMod.default();
+  testApp.use(expressMod.default.json());
+  const passAdmin = (_req: any, _res: any, next: () => void) => next();
+  serverMod.registerTeamNotebookRoutes(testApp, passAdmin);
+  const httpSrv = httpMod.createServer(testApp);
+  await new Promise<void>((resolve) => httpSrv.listen(0, '127.0.0.1', () => resolve()));
+  const port = (httpSrv.address() as any).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. NVIDIA and Z.ai appear honestly as unconfigured
+    const providers = orchMod.getWorldAiProvidersStatus();
+    const nv = providers.find((p) => p.id === 'nvidia');
+    const zai = providers.find((p) => p.id === 'zai');
+    assert.ok(nv && nv.isDirectKeyConfigured === false && nv.trafficState === 'grey');
+    assert.ok(zai && zai.isDirectKeyConfigured === false && zai.trafficState === 'grey');
+
+    // 2. Plan approval gate blocks team cycle until approved
+    await bauMod.startBauAutonomy('Alexandru');
+    const blocked = await bauMod.runTeamCollaborativeCycle({
+      requireApprovedPlan: true,
+      fastAiInvestigate: async () => ({ problem: 'x', evidence: 'y', agentId: 'a', agentName: 'A' }),
+      heavyAiPropose: async () => ({ proposal: 'p', agentId: 'b', agentName: 'B' }),
+      remyVerify: async () => ({ ok: true, reason: 'ok' }),
+    });
+    assert.equal(blocked.ok, false);
+
+    // 3. Create & approve plan via HTTP routes
+    const createRes = await fetch(`${baseUrl}/api/autonomous/team/plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Test Plan', budgetMaxCalls: 3 }),
+    });
+    assert.equal(createRes.status, 200);
+    const approveRes = await fetch(`${baseUrl}/api/autonomous/team/plan/approve`, { method: 'POST' });
+    assert.equal(approveRes.status, 200);
+
+    // 4. Pause stops voice via state route
+    await bauMod.pauseBauAutonomy('Alexandru');
+    const stateRes = await fetch(`${baseUrl}/api/autonomous/team/state`);
+    const stateJson: any = await stateRes.json();
+    assert.equal(stateJson.bauPaused, true);
+    assert.equal(stateJson.voiceActive, false);
+
+    // 5. Recorded failure appears in secret-free specialist brief
+    bauMod.addTeamNotebookEntry({
+      problem: 'Eșec anterior la rutare',
+      evidence: 'Test evidence',
+      discoveredBy: 'Remy',
+      status: 'respinsă',
+    });
+    const brief = bauMod.buildSpecialistBrief({ task: 'Verifică ruta cu AIzaSySecret12345678901234567890' });
+    assert.equal(brief.includes('AIzaSySecret'), false);
+    assert.ok(brief.includes('Eșec anterior la rutare'));
+
+    // 6. Telegram media retry queue retains failed items instead of dropping them
+    const tg = new TelegramManager();
+    (tg as any).enqueueFailedMedia({
+      kind: 'photo',
+      chatId: '123456',
+      buffer: Buffer.from('fake-img'),
+      caption: 'retry-test',
+    });
+    (tg as any).sendPhotoMessage = async () => false;
+    const flushRes = await tg.flushRecoveryQueues();
+    assert.equal(flushRes.mediaSent, 0);
+    assert.equal(flushRes.remaining, 1, 'Failed media must be returned to queue, never dropped');
+  } finally {
+    if (savedNvidia !== undefined) process.env.NVIDIA_API_KEY = savedNvidia;
+    if (savedZai !== undefined) process.env.ZAI_API_KEY = savedZai;
+    bauMod.clearTeamNotebookForTest();
+    bauMod.resetBauStateForTest();
+    __setSettingsAdapterForTest(null);
+    __clearMemorySettingsForTest();
+    await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
+  }
+});

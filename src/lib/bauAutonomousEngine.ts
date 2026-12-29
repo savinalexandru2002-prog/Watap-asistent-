@@ -1795,10 +1795,102 @@ export async function runBauCommitVerification(deps: {
   return report;
 }
 
-// Point 9: Caietul echipei, Bule de gândire, Voce toggle, Scanare securitate & Lucrul colaborativ
+// Point 9: Caietul echipei, Plan Bau aprobat, Bule de gândire, Voce toggle, Scanare securitate & Lucrul colaborativ
+export interface TeamPlan {
+  id: string;
+  title: string;
+  allowedActions: string[];
+  budgetMaxCalls: number;
+  stopConditions: string[];
+  status: 'draft' | 'approved' | 'rejected';
+  createdAt: string;
+  updatedAt: string;
+  approvedBy?: string;
+  approvedAt?: string;
+  rejectReason?: string;
+}
+
 let teamNotebookEntries: TeamNotebookEntry[] = [];
+let currentTeamPlan: TeamPlan | null = null;
 const agentThoughtBubbles = new Map<string, AgentThoughtBubble>();
 let classroomVoiceEnabled: boolean = true;
+
+export function getTeamPlan(): TeamPlan | null {
+  return currentTeamPlan ? { ...currentTeamPlan } : null;
+}
+
+export function createTeamPlan(params: {
+  title: string;
+  allowedActions?: string[];
+  budgetMaxCalls?: number;
+  stopConditions?: string[];
+}): TeamPlan {
+  const now = new Date().toISOString();
+  currentTeamPlan = {
+    id: `plan-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+    title: sanitizeTextForClassroom(redactSecretsBeforeAi(params.title || 'Plan echipă AI')).slice(0, 140),
+    allowedActions: (params.allowedActions && params.allowedActions.length > 0
+      ? params.allowedActions
+      : ['investigație', 'propunere patch fără aplicare', 'verificare Remy', 'scanare cod propriu']
+    ).map((a) => sanitizeTextForClassroom(redactSecretsBeforeAi(a)).slice(0, 80)),
+    budgetMaxCalls: Math.max(1, Math.min(20, Math.floor(Number(params.budgetMaxCalls ?? 4)))),
+    stopConditions: (params.stopConditions && params.stopConditions.length > 0
+      ? params.stopConditions
+      : ['Bau pe Pauză', 'epuizare buget', 'eroare securitate', 'respingere Remy']
+    ).map((s) => sanitizeTextForClassroom(redactSecretsBeforeAi(s)).slice(0, 80)),
+    status: 'draft',
+    createdAt: now,
+    updatedAt: now,
+  };
+  return { ...currentTeamPlan };
+}
+
+export function approveTeamPlan(approver: string = 'Alexandru (Catedră)'): TeamPlan | null {
+  if (!currentTeamPlan) return null;
+  const now = new Date().toISOString();
+  currentTeamPlan = {
+    ...currentTeamPlan,
+    status: 'approved',
+    approvedBy: sanitizeTextForClassroom(approver),
+    approvedAt: now,
+    updatedAt: now,
+    rejectReason: undefined,
+  };
+  return { ...currentTeamPlan };
+}
+
+export function rejectTeamPlan(reason: string = 'Respins de proprietar'): TeamPlan | null {
+  if (!currentTeamPlan) return null;
+  currentTeamPlan = {
+    ...currentTeamPlan,
+    status: 'rejected',
+    rejectReason: sanitizeTextForClassroom(redactSecretsBeforeAi(reason)).slice(0, 160),
+    updatedAt: new Date().toISOString(),
+  };
+  return { ...currentTeamPlan };
+}
+
+export function buildSpecialistBrief(params: {
+  task: string;
+  previousFinding?: string;
+  limits?: string;
+  budgetCalls?: number;
+}): string {
+  const recentFailures = teamNotebookEntries
+    .filter((e) => e.status === 'respinsă')
+    .slice(0, 3)
+    .map((e) => `- ${e.problem} (${e.verifiedBy || 'respins anterior'})`);
+  const parts = [
+    `Sarcină mică: ${sanitizeTextForClassroom(redactSecretsBeforeAi(params.task)).slice(0, 180)}`,
+    params.previousFinding
+      ? `Constatare anterioară: ${sanitizeTextForClassroom(redactSecretsBeforeAi(params.previousFinding)).slice(0, 180)}`
+      : null,
+    `Limite: ${sanitizeTextForClassroom(redactSecretsBeforeAi(params.limits || 'Fără secrete, fără ștergeri, fără aplicare automată.')).slice(0, 140)}`,
+    `Buget: max ${Math.max(1, Math.min(10, Number(params.budgetCalls ?? 1)))} apel(uri) AI`,
+    recentFailures.length > 0 ? `Eșecuri anterioare de evitat:\n${recentFailures.join('\n')}` : null,
+  ].filter(Boolean);
+  return parts.join('\n');
+}
 
 export function getTeamNotebook(): TeamNotebookEntry[] {
   return [...teamNotebookEntries];
@@ -1806,6 +1898,7 @@ export function getTeamNotebook(): TeamNotebookEntry[] {
 
 export function clearTeamNotebookForTest(): void {
   teamNotebookEntries = [];
+  currentTeamPlan = null;
   agentThoughtBubbles.clear();
   classroomVoiceEnabled = true;
 }
@@ -1938,6 +2031,49 @@ export async function initTeamNotebook(
   }
 }
 
+export async function persistTeamGovernanceState(
+  persistSettingFn?: PersistBauFn | ((key: string, val: string) => Promise<boolean>),
+  workspaceRoot: string = process.cwd()
+): Promise<boolean> {
+  const payload = { plan: currentTeamPlan, voiceEnabled: classroomVoiceEnabled };
+  saveSafeLocalFallbackSnapshot(workspaceRoot, 'bau_team_governance_v1', payload);
+  if (persistSettingFn) {
+    try {
+      const res = await (persistSettingFn as any)('bau_team_governance_v1', JSON.stringify(payload), payload, 'team_governance');
+      return typeof res === 'object' ? Boolean(res.dbOk) : Boolean(res);
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+export async function initTeamGovernanceState(
+  loadSettingFn?: (key: string) => Promise<string | null>,
+  workspaceRoot: string = process.cwd()
+): Promise<void> {
+  let parsed: any = null;
+  if (loadSettingFn) {
+    try {
+      const raw = await loadSettingFn('bau_team_governance_v1');
+      if (raw) parsed = JSON.parse(raw);
+    } catch {}
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    const snap = loadSafeLocalFallbackSnapshot<{ plan?: TeamPlan | null; voiceEnabled?: boolean }>(
+      workspaceRoot,
+      'bau_team_governance_v1'
+    );
+    if (snap.ok && snap.payload) parsed = snap.payload;
+  }
+  if (parsed && typeof parsed === 'object') {
+    if (typeof parsed.voiceEnabled === 'boolean') classroomVoiceEnabled = parsed.voiceEnabled;
+    if (parsed.plan && typeof parsed.plan === 'object' && typeof parsed.plan.id === 'string') {
+      currentTeamPlan = parsed.plan;
+    }
+  }
+}
+
 export async function runSelfSecurityScan(workspaceRoot?: string): Promise<{
   ok: boolean;
   issues: string[];
@@ -2026,6 +2162,7 @@ export async function runTeamCollaborativeCycle(deps: {
   remyVerify: (proposal: string) => Promise<{ ok: boolean; reason: string }>;
   persistSetting?: PersistBauFn | ((key: string, val: string) => Promise<boolean>);
   workspaceRoot?: string;
+  requireApprovedPlan?: boolean;
 }): Promise<{
   ok: boolean;
   entry: TeamNotebookEntry | null;
@@ -2036,6 +2173,13 @@ export async function runTeamCollaborativeCycle(deps: {
       ok: false,
       entry: null,
       message: 'Bau este pe pauză. Nicio acțiune de echipă nu a fost executată.',
+    };
+  }
+  if (deps.requireApprovedPlan && currentTeamPlan?.status !== 'approved') {
+    return {
+      ok: false,
+      entry: null,
+      message: 'Echipa nu poate porni fără un plan Bau aprobat de Alexandru la catedră.',
     };
   }
 

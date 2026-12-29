@@ -214,6 +214,8 @@ export function sanitizeProviderError(raw: string): string {
     process.env.PERPLEXITY_API_KEY,
     process.env.DASHSCOPE_API_KEY,
     process.env.COHERE_API_KEY,
+    process.env.NVIDIA_API_KEY,
+    process.env.ZAI_API_KEY,
     process.env.MUSE_API_KEY,
     process.env.META_MUSE_TOKEN,
     process.env.TELEGRAM_BOT_TOKEN,
@@ -224,7 +226,7 @@ export function sanitizeProviderError(raw: string): string {
     }
   }
   return safe.replace(
-    /(AIza[A-Za-z0-9_-]{20,}|AQ\.?[A-Za-z0-9_\.-]{12,}|ghp_[A-Za-z0-9]{15,}|gho_[A-Za-z0-9]{15,}|github_pat_[A-Za-z0-9_]{15,}|sk-[A-Za-z0-9_-]{15,}|gsk_[A-Za-z0-9]{15,}|csk-[A-Za-z0-9_-]{15,}|hf_[A-Za-z0-9]{15,})/g,
+    /(AIza[A-Za-z0-9_-]{20,}|AQ\.?[A-Za-z0-9_\.-]{12,}|ghp_[A-Za-z0-9]{15,}|gho_[A-Za-z0-9]{15,}|github_pat_[A-Za-z0-9_]{15,}|sk-[A-Za-z0-9_-]{15,}|gsk_[A-Za-z0-9]{15,}|csk-[A-Za-z0-9_-]{15,}|hf_[A-Za-z0-9]{15,}|nvapi-[A-Za-z0-9_-]{15,})/g,
     '[SECRET_ASCUNS]'
   );
 }
@@ -387,6 +389,8 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
   const hasPerplexity = Boolean(process.env.PERPLEXITY_API_KEY);
   const hasQwen = Boolean(process.env.DASHSCOPE_API_KEY);
   const hasCohere = Boolean(process.env.COHERE_API_KEY);
+  const hasNvidia = Boolean(process.env.NVIDIA_API_KEY);
+  const hasZai = Boolean(process.env.ZAI_API_KEY);
   const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY);
   const hasMuse = Boolean(process.env.MUSE_API_KEY || process.env.META_MUSE_TOKEN);
   const hasOllama = Boolean(process.env.OLLAMA_HOST && process.env.OLLAMA_HOST.trim());
@@ -586,6 +590,30 @@ export function getWorldAiProvidersStatus(): WorldProviderDescriptor[] {
       isDirectKeyConfigured: hasCohere || hasOpenRouter,
       executionMode: hasCohere ? 'direct-api' : hasOpenRouter ? 'open-gateway' : 'universal-router',
       lifecycle: 'classic',
+    },
+    {
+      id: 'nvidia',
+      name: 'NVIDIA NIM',
+      organization: 'NVIDIA',
+      model: 'meta/llama-3.3-70b-instruct',
+      specialty: 'Inferență gratuită / NIM prin NVIDIA_API_KEY',
+      capabilities: ['text'],
+      secretEnvVar: 'NVIDIA_API_KEY',
+      isDirectKeyConfigured: hasNvidia,
+      executionMode: hasNvidia ? 'direct-api' : 'universal-router',
+      lifecycle: 'new',
+    },
+    {
+      id: 'zai',
+      name: 'Z.ai (Zhipu GLM)',
+      organization: 'Z.ai / Zhipu',
+      model: 'glm-4.5-flash',
+      specialty: 'Raționament rapid și sarcini ușoare prin ZAI_API_KEY',
+      capabilities: ['text'],
+      secretEnvVar: 'ZAI_API_KEY',
+      isDirectKeyConfigured: hasZai,
+      executionMode: hasZai ? 'direct-api' : 'universal-router',
+      lifecycle: 'new',
     },
     {
       id: 'opensource',
@@ -3098,6 +3126,42 @@ export async function runSingleAiReply(params: {
           onCallStart
         );
         return { text: out.text, modelUsed: 'xAI Grok 3 Mini', status: out.status, error: out.error, attemptedCalls: out.attemptedCalls ?? 1 };
+      },
+    },
+    {
+      id: 'nvidia',
+      configured: Boolean(process.env.NVIDIA_API_KEY),
+      execute: async () => {
+        const out = await callOpenAICompatibleDetailed(
+          'https://integrate.api.nvidia.com/v1/chat/completions',
+          process.env.NVIDIA_API_KEY,
+          'meta/llama-3.3-70b-instruct',
+          cleanPrompt,
+          cleanSys,
+          undefined,
+          undefined,
+          signal,
+          onCallStart
+        );
+        return { text: out.text, modelUsed: 'NVIDIA NIM (Llama 3.3 70B)', status: out.status, error: out.error, attemptedCalls: out.attemptedCalls ?? 1 };
+      },
+    },
+    {
+      id: 'zai',
+      configured: Boolean(process.env.ZAI_API_KEY),
+      execute: async () => {
+        const out = await callOpenAICompatibleDetailed(
+          'https://api.z.ai/api/paas/v4/chat/completions',
+          process.env.ZAI_API_KEY,
+          'glm-4.5-flash',
+          cleanPrompt,
+          cleanSys,
+          undefined,
+          undefined,
+          signal,
+          onCallStart
+        );
+        return { text: out.text, modelUsed: 'Z.ai (GLM-4.5-Flash)', status: out.status, error: out.error, attemptedCalls: out.attemptedCalls ?? 1 };
       },
     },
     {
