@@ -10064,6 +10064,7 @@ Text de tradus:
     await Promise.allSettled([
       initTeamNotebook(getSetting, __dirname),
       initTeamGovernanceState(getSetting, __dirname),
+      telegramManager.initMediaRecoveryQueue(getSetting),
       initKeyQuotaManager(),
       initActionFactJournal(),
       initVoiceMatcher(),

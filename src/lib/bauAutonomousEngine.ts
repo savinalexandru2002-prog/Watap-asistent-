@@ -2187,7 +2187,26 @@ export async function runTeamCollaborativeCycle(deps: {
   setAgentThoughtBubble('bau', 'Bau (Șef Echipă)', 'Coordonez echipa: deleg investigația către AI-ul rapid.');
 
   // Step 2: Fast/cheap AI investigates
-  const investigation = await deps.fastAiInvestigate();
+  let investigation: { problem: string; evidence: string; agentId: string; agentName: string };
+  try {
+    investigation = await deps.fastAiInvestigate();
+  } catch (err: any) {
+    const errMsg = sanitizeTextForClassroom(redactSecretsBeforeAi(err?.message || 'Eroare investigație AI rapid'));
+    const failEntry = addTeamNotebookEntry({
+      problem: 'Eșec investigație AI rapid',
+      evidence: errMsg,
+      discoveredBy: 'Bau (Eșec înregistrat)',
+      status: 'respinsă',
+    });
+    updateTeamNotebookStatus(failEntry.id, 'respinsă', { verifiedBy: `Eșec salvat: ${errMsg.slice(0, 80)}` });
+    setAgentThoughtBubble('bau', 'Bau (Șef Echipă)', `Investigația a eșuat; am notat eșecul în caiet ca să nu-l repetăm.`);
+    await persistTeamNotebook(deps.persistSetting, deps.workspaceRoot);
+    return {
+      ok: false,
+      entry: teamNotebookEntries.find((e) => e.id === failEntry.id) || failEntry,
+      message: `Investigație eșuată și înregistrată în caiet: ${errMsg}`,
+    };
+  }
   setAgentThoughtBubble(
     investigation.agentId,
     investigation.agentName,
@@ -2206,7 +2225,20 @@ export async function runTeamCollaborativeCycle(deps: {
   setAgentThoughtBubble('bau', 'Bau (Șef Echipă)', `Problemă confirmată în caiet (${entry.id}). Cer propunere de la AI-ul puternic.`);
 
   // Step 3: Heavy/powerful AI drafts proposal
-  const proposalRes = await deps.heavyAiPropose(entry.problem, entry.evidence);
+  let proposalRes: { proposal: string; agentId: string; agentName: string };
+  try {
+    proposalRes = await deps.heavyAiPropose(entry.problem, entry.evidence);
+  } catch (err: any) {
+    const errMsg = sanitizeTextForClassroom(redactSecretsBeforeAi(err?.message || 'Eroare propunere AI puternic'));
+    updateTeamNotebookStatus(entry.id, 'respinsă', { verifiedBy: `Eșec propunere: ${errMsg.slice(0, 80)}` });
+    setAgentThoughtBubble('bau', 'Bau (Șef Echipă)', `Propunerea a eșuat; eșec salvat în caiet.`);
+    await persistTeamNotebook(deps.persistSetting, deps.workspaceRoot);
+    return {
+      ok: false,
+      entry: teamNotebookEntries.find((e) => e.id === entry.id) || entry,
+      message: `Propunere eșuată și înregistrată în caiet: ${errMsg}`,
+    };
+  }
   setAgentThoughtBubble(
     proposalRes.agentId,
     proposalRes.agentName,

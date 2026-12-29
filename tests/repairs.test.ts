@@ -10813,18 +10813,36 @@ test('Point 13 integration: team plan approval gate, NVIDIA/Z.ai honest registry
     assert.equal(brief.includes('AIzaSySecret'), false);
     assert.ok(brief.includes('Eșec anterior la rutare'));
 
-    // 6. Telegram media retry queue retains failed items instead of dropping them
+    // 6. Telegram media retry queue retains failed items AND restores across simulated restart
     const tg = new TelegramManager();
     (tg as any).enqueueFailedMedia({
       kind: 'photo',
       chatId: '123456',
-      buffer: Buffer.from('fake-img'),
+      buffer: Buffer.from('fake-img-persist'),
       caption: 'retry-test',
     });
     (tg as any).sendPhotoMessage = async () => false;
     const flushRes = await tg.flushRecoveryQueues();
     assert.equal(flushRes.mediaSent, 0);
     assert.equal(flushRes.remaining, 1, 'Failed media must be returned to queue, never dropped');
+
+    const tgRestarted = new TelegramManager();
+    const restoredCount = await tgRestarted.initMediaRecoveryQueue();
+    assert.ok(restoredCount >= 1, 'Media queue must restore across restart from safe snapshot');
+
+    // 7. Cycle failure is recorded in notebook so team learns from it
+    await bauMod.startBauAutonomy('Alexandru');
+    const failedCycle = await bauMod.runTeamCollaborativeCycle({
+      requireApprovedPlan: true,
+      fastAiInvestigate: async () => {
+        throw new Error('Timeout furnizor AI rapid');
+      },
+      heavyAiPropose: async () => ({ proposal: 'never', agentId: 'b', agentName: 'B' }),
+      remyVerify: async () => ({ ok: true, reason: 'ok' }),
+    });
+    assert.equal(failedCycle.ok, false);
+    assert.equal(failedCycle.entry?.status, 'respinsă');
+    assert.ok(bauMod.getTeamNotebook().some((e) => e.problem.includes('Eșec investigație')));
   } finally {
     if (savedNvidia !== undefined) process.env.NVIDIA_API_KEY = savedNvidia;
     if (savedZai !== undefined) process.env.ZAI_API_KEY = savedZai;

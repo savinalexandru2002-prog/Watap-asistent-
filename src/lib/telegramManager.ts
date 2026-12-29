@@ -469,16 +469,58 @@ export class TelegramManager {
 
   private persistMediaQueueSnapshot(): void {
     try {
-      const meta = this.pendingMediaRecovery.slice(0, 10).map((it) => ({
+      const items = this.pendingMediaRecovery.slice(-10).map((it) => ({
         key: it.key,
         kind: it.kind,
-        chatId: maskChatId(it.chatId) || 'owner',
-        captionLen: it.caption.length,
+        chatId: String(it.chatId || ''),
+        caption: it.caption.slice(0, 900),
         queuedAt: it.queuedAt,
+        base64: it.buffer.length <= 300_000 ? it.buffer.toString('base64') : '',
         byteLength: it.buffer.length,
       }));
-      saveSafeLocalFallbackSnapshot(process.cwd(), 'telegram_media_queue_v1', meta);
+      saveSafeLocalFallbackSnapshot(process.cwd(), 'telegram_media_queue_v1', items);
     } catch {}
+  }
+
+  public async initMediaRecoveryQueue(
+    loadSettingFn?: (key: string) => Promise<string | null>
+  ): Promise<number> {
+    let rawList: any = null;
+    if (loadSettingFn) {
+      try {
+        const raw = await loadSettingFn('telegram_media_queue_v1');
+        if (raw) rawList = JSON.parse(raw);
+      } catch {}
+    }
+    if (!Array.isArray(rawList)) {
+      const snap = loadSafeLocalFallbackSnapshot<any[]>(process.cwd(), 'telegram_media_queue_v1');
+      if (snap.ok && Array.isArray(snap.payload)) rawList = snap.payload;
+    }
+    if (!Array.isArray(rawList)) return 0;
+    const now = Date.now();
+    let restored = 0;
+    for (const it of rawList) {
+      if (!it || typeof it !== 'object') continue;
+      if (it.kind !== 'photo' && it.kind !== 'video') continue;
+      if (!it.key || !it.chatId || !it.base64) continue;
+      if (now - Number(it.queuedAt || 0) >= 60 * 60_000) continue;
+      if (this.pendingMediaRecovery.some((x) => x.key === it.key)) continue;
+      if (this.pendingMediaRecovery.length >= 10) break;
+      try {
+        const buf = Buffer.from(String(it.base64), 'base64');
+        if (buf.length === 0) continue;
+        this.pendingMediaRecovery.push({
+          key: String(it.key),
+          kind: it.kind,
+          chatId: String(it.chatId),
+          buffer: buf,
+          caption: String(it.caption || '').slice(0, 900),
+          queuedAt: Number(it.queuedAt || now),
+        });
+        restored++;
+      } catch {}
+    }
+    return restored;
   }
 
   private enqueueFailedMedia(params: {
@@ -2105,7 +2147,16 @@ export class TelegramManager {
             const bRes = await this.hooks.onBackgroundCommand({ rawArgs, senderName, chatId });
             reply = bRes.text || '';
             if (bRes.photo?.buffer) {
-              await this.sendPhotoMessage(chatId, bRes.photo.buffer, bRes.photo.caption || reply);
+              const sentBg = await this.sendPhotoMessage(chatId, bRes.photo.buffer, bRes.photo.caption || reply);
+              if (!sentBg) {
+                this.enqueueFailedMedia({
+                  kind: 'photo',
+                  chatId,
+                  buffer: bRes.photo.buffer,
+                  caption: bRes.photo.caption || reply,
+                });
+                reply = `${reply || 'Fundal generat.'}\n⏳ Telegram nu a preluat imaginea de fundal acum — a fost pusă în coada persistentă și va fi trimisă la revenire.`;
+              }
               this.addLog({
                 timestamp: new Date().toISOString(),
                 chatId: maskChatId(chatId) || 'owner',

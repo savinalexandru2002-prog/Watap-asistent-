@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useCallback } from 'react';
-import { Shield, Volume2, VolumeX, BookOpen, Check, X, RefreshCw } from 'lucide-react';
+import { Shield, Volume2, VolumeX, BookOpen, Check, X, RefreshCw, ArrowRight } from 'lucide-react';
 import { authedFetch } from '../lib/authedFetch.ts';
 
 interface TeamPlanView {
@@ -31,6 +31,35 @@ interface TeamThoughtBubble {
   updatedAt: string;
 }
 
+const AGENT_VOICE_PROFILES: Record<string, { pitch: number; rate: number; label: string }> = {
+  bau: { pitch: 0.85, rate: 0.96, label: 'Grav (șef)' },
+  remy: { pitch: 1.05, rate: 1.0, label: 'Clar (auditor)' },
+  groq: { pitch: 1.18, rate: 1.12, label: 'Rapid' },
+  gemini: { pitch: 1.02, rate: 0.98, label: 'Cald' },
+  deepseek: { pitch: 0.78, rate: 0.9, label: 'Calm' },
+  default: { pitch: 1.0, rate: 1.0, label: 'Standard' },
+};
+
+function speakAgentThought(agentId: string, text: string, allowSpeak: boolean): void {
+  if (!allowSpeak || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  try {
+    const profile = AGENT_VOICE_PROFILES[agentId.toLowerCase()] || AGENT_VOICE_PROFILES.default;
+    const utter = new SpeechSynthesisUtterance(text.slice(0, 180));
+    utter.lang = 'ro-RO';
+    utter.pitch = profile.pitch;
+    utter.rate = profile.rate;
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(utter);
+  } catch {}
+}
+
+function stopAllVoices(): void {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  try {
+    window.speechSynthesis.cancel();
+  } catch {}
+}
+
 export function TeamGovernanceCard() {
   const [plan, setPlan] = useState<TeamPlanView | null>(null);
   const [notebook, setNotebook] = useState<TeamNotebookItem[]>([]);
@@ -52,6 +81,9 @@ export function TeamGovernanceCard() {
         setVoiceEnabled(Boolean(data.voiceEnabled));
         setVoiceActive(Boolean(data.voiceActive));
         setBauPaused(Boolean(data.bauPaused));
+        if (data.bauPaused || !data.voiceActive) {
+          stopAllVoices();
+        }
       }
     } catch {}
   }, []);
@@ -73,6 +105,7 @@ export function TeamGovernanceCard() {
       if (res.ok && data?.success) {
         setVoiceEnabled(Boolean(data.voiceEnabled));
         setVoiceActive(Boolean(data.voiceActive));
+        if (!data.voiceActive) stopAllVoices();
         setNotice(data.voiceEnabled ? 'Voce echipă activată (respectă pauza Bau).' : 'Voce echipă oprită.');
       }
     } finally {
@@ -136,12 +169,19 @@ export function TeamGovernanceCard() {
     }
   };
 
+  const mapNodes = [
+    { id: 'alexandru', label: 'Alexandru', role: 'Catedră · Aprobă' },
+    { id: 'bau', label: 'Bau', role: 'Șef · Plan & buget' },
+    { id: 'specialists', label: 'Specialiști', role: 'Ieftin întâi · 1 treabă' },
+    { id: 'remy', label: 'Remy', role: 'Verifică cu dovezi' },
+  ];
+
   return (
     <div className="bg-[#05070B] p-4 rounded-xl border border-white/[0.08] space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-xs font-semibold text-white">
           <BookOpen className="w-4 h-4 text-emerald-400" />
-          <span>Plan Bau, Caietul Echipei &amp; Voce Catedră</span>
+          <span>Plan Bau, Hartă Echipă, Caiet &amp; Voce Catedră</span>
           {bauPaused && (
             <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] font-mono text-amber-300">
               PAUZĂ: echipa &amp; vocea oprite
@@ -182,6 +222,19 @@ export function TeamGovernanceCard() {
             <RefreshCw className="w-3.5 h-3.5" />
           </button>
         </div>
+      </div>
+
+      {/* Team map & directional workflow links */}
+      <div className="flex flex-wrap items-center gap-1.5 p-2.5 rounded-lg bg-[#090D13] border border-white/[0.06]">
+        {mapNodes.map((node, idx) => (
+          <React.Fragment key={node.id}>
+            <div className="px-2.5 py-1.5 rounded-lg bg-white/[0.04] border border-white/[0.08] text-[11px]">
+              <div className="font-semibold text-white">{node.label}</div>
+              <div className="text-[10px] text-slate-400">{node.role}</div>
+            </div>
+            {idx < mapNodes.length - 1 && <ArrowRight className="w-3.5 h-3.5 text-emerald-400/70 shrink-0" />}
+          </React.Fragment>
+        ))}
       </div>
 
       {notice && (
@@ -253,11 +306,22 @@ export function TeamGovernanceCard() {
 
       {bubbles.length > 0 && (
         <div className="flex flex-wrap gap-2">
-          {bubbles.map((b) => (
-            <div key={b.agentId} className="px-2.5 py-1.5 rounded-lg bg-white/[0.04] border border-white/[0.08] text-[11px] text-slate-200">
-              <strong className="text-emerald-300">{b.agentName}:</strong> 💭 {b.thought}
-            </div>
-          ))}
+          {bubbles.map((b) => {
+            const voiceProfile = AGENT_VOICE_PROFILES[b.agentId.toLowerCase()] || AGENT_VOICE_PROFILES.default;
+            return (
+              <button
+                key={b.agentId}
+                type="button"
+                disabled={!voiceActive}
+                onClick={() => speakAgentThought(b.agentId, `${b.agentName}: ${b.thought}`, voiceActive)}
+                className="px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-[11px] text-slate-200 text-left cursor-pointer disabled:opacity-60"
+                title={`Voce: ${voiceProfile.label}`}
+              >
+                <strong className="text-emerald-300">{b.agentName}</strong>{' '}
+                <span className="text-[10px] text-slate-500">({voiceProfile.label})</span>: 💭 {b.thought}
+              </button>
+            );
+          })}
         </div>
       )}
 
