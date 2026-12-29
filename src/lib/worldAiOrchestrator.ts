@@ -763,7 +763,8 @@ async function callOpenAICompatibleDetailed(
   systemInstruction?: string,
   extraHeaders?: Record<string, string>,
   providerOverride?: string,
-  externalSignal?: AbortSignal
+  externalSignal?: AbortSignal,
+  onCallStart?: () => void
 ): Promise<OpenAICallOutcome> {
   if (externalSignal?.aborted) {
     return { text: null, error: 'Anulat la Pauză', attemptedCalls: 0, aborted: true };
@@ -792,6 +793,7 @@ async function callOpenAICompatibleDetailed(
 
   const sig = combineAbortSignals(9000, externalSignal);
   try {
+    onCallStart?.();
     const res = await fetch(endpoint, {
       method: 'POST',
       headers,
@@ -855,7 +857,8 @@ async function callAnthropicDirectDetailed(
   apiKey: string,
   prompt: string,
   systemInstruction?: string,
-  externalSignal?: AbortSignal
+  externalSignal?: AbortSignal,
+  onCallStart?: () => void
 ): Promise<OpenAICallOutcome> {
   if (externalSignal?.aborted) {
     return { text: null, error: 'Anulat la Pauză', attemptedCalls: 0, aborted: true };
@@ -868,6 +871,7 @@ async function callAnthropicDirectDetailed(
   const safeSys = systemInstruction ? redactSecretsBeforeAi(systemInstruction) : undefined;
   const sig = combineAbortSignals(9000, externalSignal);
   try {
+    onCallStart?.();
     const res = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: {
@@ -925,7 +929,8 @@ export async function callOllamaApiDetailed(
   prompt: string,
   systemInstruction?: string,
   model?: string,
-  externalSignal?: AbortSignal
+  externalSignal?: AbortSignal,
+  onCallStart?: () => void
 ): Promise<OpenAICallOutcome> {
   if (externalSignal?.aborted) {
     return { text: null, error: 'Anulat la Pauză', attemptedCalls: 0, aborted: true };
@@ -940,6 +945,7 @@ export async function callOllamaApiDetailed(
   const safeSys = systemInstruction ? redactSecretsBeforeAi(systemInstruction) : undefined;
   const sig = combineAbortSignals(10000, externalSignal);
   try {
+    onCallStart?.();
     const res = await fetch(`${host.replace(/\/$/, '')}/api/generate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1056,6 +1062,7 @@ export async function callPollinationsDirectDetailed(
     maxBudgetCalls?: number;
     bypassNegativeCache?: boolean;
     signal?: AbortSignal;
+    onCallStart?: () => void;
   }
 ): Promise<OpenAICallOutcome> {
   const externalSignal = options?.signal;
@@ -1125,6 +1132,7 @@ export async function callPollinationsDirectDetailed(
       };
     }
     totalAttempts += 1;
+    options?.onCallStart?.();
     const sig = combineAbortSignals(timeoutMs, externalSignal);
     try {
       const res = await fetch('https://text.pollinations.ai/openai', {
@@ -1438,7 +1446,7 @@ export async function callGitHubModelsDirectOnly(
   prompt: string,
   systemInstruction?: string,
   preferredModel: string = 'openai/gpt-4o-mini',
-  options?: { budget?: BudgetAttemptTracker; maxBudgetCalls?: number; signal?: AbortSignal }
+  options?: { budget?: BudgetAttemptTracker; maxBudgetCalls?: number; signal?: AbortSignal; onCallStart?: () => void }
 ): Promise<{
   text: string | null;
   modelUsed?: string;
@@ -1542,7 +1550,8 @@ export async function callGitHubModelsDirectOnly(
           systemInstruction,
           { Authorization: `Bearer ${token}` },
           'github',
-          options?.signal
+          options?.signal,
+          options?.onCallStart
         );
         if (out.aborted || options?.signal?.aborted) {
           wasAborted = true;
@@ -2456,12 +2465,12 @@ export async function runWorldAiSwarm(params: {
   const councilTasks = selectedFactories.map((fn) => fn());
 
   const settled = await Promise.allSettled(councilTasks);
-  let attemptedCalls = Math.max(selectedFactories.length, swarmAttemptCounter.count);
+  let attemptedCalls = Math.max(0, swarmAttemptCounter.count);
   swarmAttemptCounter.count = attemptedCalls;
   if (signal?.aborted) {
     const abortErr: any = new Error('Apel AI oprit la Pauză.');
     abortErr.aborted = true;
-    abortErr.attemptedCalls = Math.max(selectedFactories.length, attemptedCalls);
+    abortErr.attemptedCalls = Math.max(0, swarmAttemptCounter.count);
     throw abortErr;
   }
   const opinions: CouncilOpinion[] = settled
@@ -2718,9 +2727,15 @@ export async function runSingleAiReply(params: {
   profile?: RoutingProfileName;
   preferredProviderId?: string;
   signal?: AbortSignal;
+  attemptTracker?: { count: number };
 }): Promise<WorldAiResult> {
   const start = Date.now();
-  const { prompt, systemInstruction, ai, maxBudgetCalls, preferredProviderId, signal } = params;
+  const { prompt, systemInstruction, ai, maxBudgetCalls, preferredProviderId, signal, attemptTracker } = params;
+  const onCallStart = attemptTracker
+    ? () => {
+        attemptTracker.count += 1;
+      }
+    : undefined;
   const profile: RoutingProfileName = params.profile || 'rapid';
   const cleanPrompt = redactSecretsBeforeAi(prompt);
   const cleanSys = systemInstruction ? redactSecretsBeforeAi(systemInstruction) : undefined;
@@ -2795,6 +2810,7 @@ export async function runSingleAiReply(params: {
             }
             if (typeof remainingBudget === 'number' && gemAttempts >= remainingBudget) break;
             gemAttempts++;
+            onCallStart?.();
             try {
               const res = await callGeminiWithAbort(client, modelId, cleanPrompt, cleanSys, signal);
               recordKeyUsage('gemini', modelId, keyVal, estimateTokensFromStrings(cleanPrompt, res.text || ''));
@@ -2872,7 +2888,7 @@ export async function runSingleAiReply(params: {
       id: 'github',
       configured: getAllGitHubTokens().length > 0,
       execute: async (remainingBudget) => {
-        const gh = await callGitHubModelsDirectOnly(cleanPrompt, cleanSys, 'gpt-4o', { maxBudgetCalls: remainingBudget, signal });
+        const gh = await callGitHubModelsDirectOnly(cleanPrompt, cleanSys, 'gpt-4o', { maxBudgetCalls: remainingBudget, signal, onCallStart });
         const ghAttempts = Math.max(0, gh.attemptedCalls ?? gh.diagnostics?.length ?? 0);
         if (gh.text) {
           return { text: gh.text, modelUsed: gh.modelUsed || 'GitHub Models AI', attemptedCalls: Math.max(1, ghAttempts) };
@@ -2899,7 +2915,8 @@ export async function runSingleAiReply(params: {
           cleanSys,
           { 'X-Title': 'Alexia AI' },
           undefined,
-          signal
+          signal,
+          onCallStart
         );
         return {
           text: out.text,
@@ -2914,7 +2931,7 @@ export async function runSingleAiReply(params: {
       id: 'ollama',
       configured: Boolean(process.env.OLLAMA_HOST && process.env.OLLAMA_HOST.trim()),
       execute: async () => {
-        const out = await callOllamaApiDetailed(cleanPrompt, cleanSys, undefined, signal);
+        const out = await callOllamaApiDetailed(cleanPrompt, cleanSys, undefined, signal, onCallStart);
         return {
           text: out.text,
           modelUsed: `Ollama (${process.env.OLLAMA_MODEL || 'llama3'})`,
@@ -2936,7 +2953,8 @@ export async function runSingleAiReply(params: {
           cleanSys,
           undefined,
           undefined,
-          signal
+          signal,
+          onCallStart
         );
         return {
           text: out.text,
@@ -2959,7 +2977,8 @@ export async function runSingleAiReply(params: {
           cleanSys,
           undefined,
           undefined,
-          signal
+          signal,
+          onCallStart
         );
         return {
           text: out.text,
@@ -2983,7 +3002,8 @@ export async function runSingleAiReply(params: {
           cleanSys,
           undefined,
           undefined,
-          signal
+          signal,
+          onCallStart
         );
         return {
           text: out.text,
@@ -3006,7 +3026,8 @@ export async function runSingleAiReply(params: {
           cleanSys,
           undefined,
           undefined,
-          signal
+          signal,
+          onCallStart
         );
         return { text: out.text, modelUsed: 'OpenAI GPT-4o-mini', status: out.status, error: out.error, attemptedCalls: out.attemptedCalls ?? 1 };
       },
@@ -3015,7 +3036,7 @@ export async function runSingleAiReply(params: {
       id: 'claude',
       configured: Boolean(process.env.ANTHROPIC_API_KEY),
       execute: async () => {
-        const out = await callAnthropicDirectDetailed(process.env.ANTHROPIC_API_KEY!, cleanPrompt, cleanSys, signal);
+        const out = await callAnthropicDirectDetailed(process.env.ANTHROPIC_API_KEY!, cleanPrompt, cleanSys, signal, onCallStart);
         return {
           text: out.text,
           modelUsed: 'Anthropic Claude 3.7 Sonnet',
@@ -3037,7 +3058,8 @@ export async function runSingleAiReply(params: {
           cleanSys,
           undefined,
           undefined,
-          signal
+          signal,
+          onCallStart
         );
         return { text: out.text, modelUsed: 'DeepSeek Chat', status: out.status, error: out.error, attemptedCalls: out.attemptedCalls ?? 1 };
       },
@@ -3054,7 +3076,8 @@ export async function runSingleAiReply(params: {
           cleanSys,
           undefined,
           undefined,
-          signal
+          signal,
+          onCallStart
         );
         return { text: out.text, modelUsed: 'Mistral Large', status: out.status, error: out.error, attemptedCalls: out.attemptedCalls ?? 1 };
       },
@@ -3071,7 +3094,8 @@ export async function runSingleAiReply(params: {
           cleanSys,
           undefined,
           undefined,
-          signal
+          signal,
+          onCallStart
         );
         return { text: out.text, modelUsed: 'xAI Grok 3 Mini', status: out.status, error: out.error, attemptedCalls: out.attemptedCalls ?? 1 };
       },
@@ -3080,7 +3104,7 @@ export async function runSingleAiReply(params: {
       id: 'opensource',
       configured: true,
       execute: async (remainingBudget) => {
-        const out = await callPollinationsDirectDetailed(cleanPrompt, cleanSys, { maxBudgetCalls: remainingBudget, signal });
+        const out = await callPollinationsDirectDetailed(cleanPrompt, cleanSys, { maxBudgetCalls: remainingBudget, signal, onCallStart });
         return {
           text: out.text,
           modelUsed: 'Pollinations Text (Fără cheie)',

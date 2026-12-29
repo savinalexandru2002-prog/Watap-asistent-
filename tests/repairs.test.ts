@@ -287,6 +287,11 @@ import {
   resetZrokDeadTunnelIncidentForTest,
   updateZrokPreferences,
   startZrokTunnel,
+  stopZrokTunnel,
+  getZrokStatus,
+  autoStartZrokIfConfigured,
+  resetZrokSettingsForTest,
+  validateZrokBasicAuthFormat,
   setZrokBasicAuthCacheForTest,
 } from '../src/lib/zrokManager.ts';
 import { generateWhatsAppVoiceNote } from '../src/lib/mediaGenerator.ts';
@@ -8294,12 +8299,11 @@ test('Point 1 integration: mid-flight Bau Pause aborts real fetch/AI calls on Ba
             unavailableIds: new Set(),
             preferredProviderId: 'openrouter',
             signal,
+            attemptTracker,
           });
-          if (attemptTracker) attemptTracker.count += res.attemptedCalls ?? 1;
           return { ok: true, modelUsed: res.modelUsed, attemptedCalls: res.attemptedCalls ?? 1, replyText: res.text };
         } catch (err: any) {
-          const n = Math.max(1, err?.attemptedCalls ?? 1);
-          if (attemptTracker) attemptTracker.count += n;
+          const n = Math.max(0, attemptTracker?.count ?? err?.attemptedCalls ?? 0);
           return { ok: false, error: err?.message || 'aborted', attemptedCalls: n };
         }
       },
@@ -8311,11 +8315,9 @@ test('Point 1 integration: mid-flight Bau Pause aborts real fetch/AI calls on Ba
             unavailableIds: new Set(),
             preferredProviderId: 'openrouter',
             signal: opts.signal,
+            attemptTracker: opts.attemptTracker,
           });
-          if (opts.attemptTracker) opts.attemptTracker.count += res.attemptedCalls ?? 1;
-        } catch (err: any) {
-          if (opts.attemptTracker) opts.attemptTracker.count += Math.max(1, err?.attemptedCalls ?? 1);
-        }
+        } catch {}
         return {
           summary: 'Test abort',
           whatChanges: 'Nimic',
@@ -8324,7 +8326,7 @@ test('Point 1 integration: mid-flight Bau Pause aborts real fetch/AI calls on Ba
           targetFile: 'src/lib/memoryManager.ts',
           diffSnippet: 'none',
           safePatch: null,
-          attemptedCalls: 1,
+          attemptedCalls: opts.attemptTracker?.count ?? 0,
         };
       },
       runCodeChecks: async () => ({ hasFailed: false, hasUnverified: false, results: [] }),
@@ -9453,4 +9455,1046 @@ test('Point 9 (audit): Jurnalizarea facturilor și acțiunilor proprietarului pe
   const res = await setManagedUserStatus(uid, 'approved');
   assert.equal(res.ok, true);
   assert.equal(await getManagedUserStatus(uid), 'approved');
+});
+
+test('Point 1 integration: real unified HTTP routes return identical WhatsApp state (never Neasociat when connected), single health score with breakdown, identical DB latency/counters & check timestamp', async () => {
+  process.env.ALEXIA_NO_AUTO_START = '1';
+  const serverMod = await import('../server.ts');
+
+  const testApp = express();
+  const passAdmin: express.RequestHandler = (_req, _res, next) => next();
+  serverMod.registerUnifiedStatusRoutes(testApp, passAdmin);
+
+  const httpSrv = testApp.listen(0);
+  const port = (httpSrv.address() as any).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Connecting state must show Se conectează / never Neasociat when connecting
+    serverMod.setWaRuntimeStateForTest({
+      status: 'connecting',
+      userPhone: null,
+      userName: null,
+      qrCodeUrl: null,
+      pairingCode: null,
+    });
+    const waConnRes = await fetch(`${baseUrl}/api/whatsapp/status`).then((r) => r.json());
+    assert.equal(waConnRes.isConnected, false);
+    assert.notEqual(waConnRes.statusLabel, 'Neasociat');
+    assert.ok(waConnRes.checkedAt && waConnRes.checkedAtRo);
+
+    // 2. Connected state reflects immediately across ALL unified endpoints without Neasociat
+    serverMod.setWaRuntimeStateForTest({
+      status: 'connected',
+      userPhone: '40799999901@s.whatsapp.net',
+      userName: 'Alexandru',
+      connectedAt: new Date().toISOString(),
+    });
+
+    const [waJson, sysHealthJson, summaryJson, cdJson] = await Promise.all([
+      fetch(`${baseUrl}/api/whatsapp/status`).then((r) => r.json()),
+      fetch(`${baseUrl}/api/system/health`).then((r) => r.json()),
+      fetch(`${baseUrl}/api/system/daily-summary`).then((r) => r.json()),
+      fetch(`${baseUrl}/api/cd/status`).then((r) => r.json()),
+    ]);
+
+    assert.equal(waJson.isConnected, true);
+    assert.equal(waJson.userPhone, '40799999901');
+    assert.ok(!/Neasociat/i.test(waJson.statusLabel));
+    assert.equal(waJson.statusLabel, sysHealthJson.subsystems.whatsapp.status);
+    assert.equal(waJson.statusLabel, summaryJson.summary.whatsappStatusLabel);
+    assert.equal(waJson.statusLabel, cdJson.whatsapp.statusLabel);
+
+    // Score & breakdown must be computed once cleanly (never 45 vs 70 mismatch or fake 100)
+    assert.equal(sysHealthJson.healthScore, summaryJson.summary.healthScore);
+    assert.equal(sysHealthJson.healthScore, cdJson.healthScore);
+    assert.ok(sysHealthJson.healthScore < 100 || (sysHealthJson.subsystems.zrok.isRunning && sysHealthJson.subsystems.ai.points === 25));
+    const b = sysHealthJson.breakdown;
+    assert.equal(
+      b.whatsapp.points + b.database.points + b.ai.points + b.zrok.points,
+      sysHealthJson.healthScore
+    );
+    assert.deepEqual(b, summaryJson.summary.breakdown);
+    assert.deepEqual(b, cdJson.breakdown);
+
+    // Identical DB latency, message counters & read timestamp
+    assert.equal(sysHealthJson.database.latencyMs, cdJson.database.latencyMs);
+    assert.equal(sysHealthJson.database.totalMessages, summaryJson.summary.stats.totalMessages);
+    assert.equal(sysHealthJson.database.totalMessages, cdJson.database.totalMessages);
+    assert.equal(sysHealthJson.checkedAtRo, summaryJson.summary.checkedAtRo);
+    assert.equal(sysHealthJson.checkedAtRo, cdJson.checkedAtRo);
+  } finally {
+    serverMod.setWaRuntimeStateForTest({ status: 'disconnected', userPhone: null, userName: null, connectedAt: null });
+    await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
+  }
+});
+
+test('Point 2 integration: single Telegram polling instance, 409 auto-resolve once without loop, coherent status without aborted, Romania-time toggle log, stats & full masking via real HTTP routes', async () => {
+  process.env.ALEXIA_NO_AUTO_START = '1';
+  const serverMod = await import('../server.ts');
+
+  const origFetch = globalThis.fetch;
+  const origTgToken = process.env.TELEGRAM_BOT_TOKEN;
+  const origTgOwner = process.env.TELEGRAM_OWNER_CHAT_ID;
+
+  const tgApp = express();
+  tgApp.use(express.json());
+  const passAdmin: express.RequestHandler = (_req, _res, next) => next();
+  serverMod.registerTelegramRoutes(tgApp, passAdmin);
+
+  const httpSrv = tgApp.listen(0);
+  const port = (httpSrv.address() as any).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    process.env.TELEGRAM_BOT_TOKEN = 'tg_local_unit_test_token_only';
+    process.env.TELEGRAM_OWNER_CHAT_ID = '777888999';
+
+    const tg = new (telegramManager.constructor as any)();
+    // Use singleton telegramManager directly because registerTelegramRoutes wires it
+    telegramManager.resetShutdownForTest();
+    telegramManager.resetAlertStateForTest();
+    telegramManager.configureForTest({ ownerChatId: '777888999', enabled: true, hooks: {} as any });
+    telegramManager.configurePollingForTest({ conflictRetryDelayMs: 15, resetStats: true });
+
+    let getUpdatesCount = 0;
+    let mockMode: '409_once_then_ok' | '409_always' | 'ok' = '409_once_then_ok';
+    let inFlightCount = 0;
+    let maxInFlightCount = 0;
+
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = String(input);
+      // Allow real local HTTP Express calls to pass through!
+      if (url.startsWith(baseUrl)) {
+        return origFetch(input, init);
+      }
+      if (url.includes('/getMe')) {
+        return new Response(
+          JSON.stringify({ ok: true, result: { id: 101, username: 'AlexiaRealTestBot' } }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/getUpdates')) {
+        inFlightCount += 1;
+        maxInFlightCount = Math.max(maxInFlightCount, inFlightCount);
+        getUpdatesCount += 1;
+        const callIndex = getUpdatesCount;
+        try {
+          if (mockMode === '409_once_then_ok') {
+            if (callIndex === 1) {
+              return new Response(
+                JSON.stringify({ ok: false, error_code: 409, description: 'Conflict: terminated by other getUpdates request' }),
+                { status: 409 }
+              );
+            }
+            // Deliver 1 group update to test stats & masking + clean connected state
+            if (callIndex === 2) {
+              return new Response(
+                JSON.stringify({
+                  ok: true,
+                  result: [
+                    {
+                      update_id: 5001,
+                      message: {
+                        message_id: 10,
+                        date: Math.floor(Date.now() / 1000),
+                        chat: { id: -10098765432, type: 'supergroup' },
+                        from: { id: 555666777, first_name: '+40712345678' },
+                        text: '/secret mesaj foarte sensibil',
+                      },
+                    },
+                  ],
+                }),
+                { status: 200 }
+              );
+            }
+            return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
+          }
+          if (mockMode === '409_always') {
+            return new Response(
+              JSON.stringify({ ok: false, error_code: 409, description: 'Conflict: terminated by other getUpdates request' }),
+              { status: 409 }
+            );
+          }
+          return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
+        } finally {
+          inFlightCount -= 1;
+        }
+      }
+      return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+    }) as any;
+
+    // 1. Toggle ON via real HTTP route -> runs getMe, starts single poll, resolves 409 once & connects cleanly
+    const toggleOnRes = await origFetch(`${baseUrl}/api/telegram/toggle`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true }),
+    }).then((r) => r.json());
+    assert.equal(toggleOnRes.success, true);
+
+    // Allow initial poll + single 409 retry (15ms) + update handling
+    await new Promise((r) => setTimeout(r, 550));
+
+    const statusOkRes = await origFetch(`${baseUrl}/api/telegram/status`).then((r) => r.json());
+    assert.equal(statusOkRes.success, true);
+    assert.equal(statusOkRes.telegram.state, 'connected');
+    assert.equal(statusOkRes.telegram.lastError, null, 'Connected state must NEVER keep stale or aborted lastError');
+    assert.equal(maxInFlightCount, 1, 'Never allow concurrent getUpdates readers');
+    assert.ok(statusOkRes.telegram.stats.lastCheckAtRo && /^\d{2}:\d{2}:\d{2}$/.test(statusOkRes.telegram.stats.lastCheckAtRo));
+    assert.equal(statusOkRes.telegram.stats.authorizedUsersCount, 1);
+    assert.ok(statusOkRes.telegram.stats.groupsSeenCount >= 1);
+
+    // 2. Toggle OFF via real HTTP route -> clean stop, lastError: null, logs include Romania HH:MM:SS time
+    const toggleOffRes = await origFetch(`${baseUrl}/api/telegram/toggle`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: false }),
+    }).then((r) => r.json());
+    assert.equal(toggleOffRes.telegram.state, 'stopped');
+    assert.equal(toggleOffRes.telegram.lastError, null);
+    assert.equal(telegramManager.isPollingActiveForTest(), false);
+
+    // 3. Persistent 409 conflict: retries ONCE and stops polling with clear Romania time & NO loop
+    mockMode = '409_always';
+    getUpdatesCount = 0;
+    await origFetch(`${baseUrl}/api/telegram/toggle`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true }),
+    });
+    await new Promise((r) => setTimeout(r, 600));
+
+    const countAfter409 = getUpdatesCount;
+    assert.equal(countAfter409, 2, 'Persistent 409 must run initial + strictly 1 retry (2 calls total), NO loop');
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(getUpdatesCount, 2, 'Polling must stay stopped after failed 409 retry');
+
+    const status409Res = await origFetch(`${baseUrl}/api/telegram/status`).then((r) => r.json());
+    assert.equal(status409Res.telegram.state, 'error');
+    assert.ok(status409Res.telegram.lastError && status409Res.telegram.lastError.includes('409'));
+    assert.ok(/\d{2}:\d{2}:\d{2}/.test(status409Res.telegram.lastError), 'Error must include Romania HH:MM:SS timestamp');
+    assert.equal(/\baborted\b/i.test(status409Res.telegram.lastError), false, 'Must never expose raw aborted error');
+
+    // 4. Verify complete log masking (phone, JID, group ID, pairing code, /secret payload) via real GET /api/telegram/logs
+    mockMode = 'ok';
+    (telegramManager as any).addLog({
+      timestamp: new Date().toISOString(),
+      chatId: '-10011223344',
+      senderName: '+40799999901',
+      username: '0700000001',
+      isOwner: false,
+      direction: 'in',
+      action: 'command_denied',
+      incomingText: '/start TESTCODE8 /secret text secret de ascuns +40799999901 40799999902@s.whatsapp.net',
+      reason: 'Cont blocat chat_id=-10011223344 user_id=998877665',
+    });
+
+    const logsJson = await origFetch(`${baseUrl}/api/telegram/logs`).then((r) => r.json());
+    assert.equal(logsJson.success, true);
+    const serializedLogs = JSON.stringify(logsJson.logs);
+    assert.equal(serializedLogs.includes('40799999901'), false, 'Phone number must be masked in logs');
+    assert.equal(serializedLogs.includes('0700000001'), false, 'Username phone number must be masked in logs');
+    assert.equal(serializedLogs.includes('40799999902'), false, 'JID phone number must be masked in logs');
+    assert.equal(serializedLogs.includes('40712345678'), false, 'Sender phone number must be masked in logs');
+    assert.equal(serializedLogs.includes('-10011223344'), false, 'Telegram group chat ID must be masked in logs');
+    assert.equal(serializedLogs.includes('-10098765432'), false, 'Telegram supergroup ID must be masked in logs');
+    assert.equal(serializedLogs.includes('TESTCODE8'), false, 'Pairing code must be masked in logs');
+    assert.equal(serializedLogs.includes('text secret de ascuns'), false, '/secret payload must be masked in logs');
+    assert.equal(serializedLogs.includes('mesaj foarte sensibil'), false, 'Group /secret payload must be masked in logs');
+    assert.equal(serializedLogs.includes('998877665'), false, 'Numeric user_id must be masked in logs');
+    assert.ok(serializedLogs.includes('Oprire Telegram din dashboard la'), 'Dashboard stop must be logged with Romania time');
+    assert.ok(serializedLogs.includes('Pornire Telegram din dashboard la'), 'Dashboard start must be logged with Romania time');
+    void tg;
+  } finally {
+    await telegramManager.stopPollingCleanly(500);
+    telegramManager.configurePollingForTest({ conflictRetryDelayMs: 1500, resetStats: true });
+    globalThis.fetch = origFetch;
+    if (origTgToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+    else process.env.TELEGRAM_BOT_TOKEN = origTgToken;
+    if (origTgOwner === undefined) delete process.env.TELEGRAM_OWNER_CHAT_ID;
+    else process.env.TELEGRAM_OWNER_CHAT_ID = origTgOwner;
+    await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
+  }
+});
+
+test('Point 3 deep integration: Zrok env-only enable token, persisted 401 pause across restart, real /api/zrok/stop owner log without alerts, Basic Auth regardless of Host + Google Login coexistence, log masking & no PREGĂTIT label', async () => {
+  process.env.ALEXIA_NO_AUTO_START = '1';
+  const serverMod = await import('../server.ts');
+  const authMod = await import('../src/middleware/auth.ts');
+
+  const memDb = new Map<string, string>();
+  __clearMemorySettingsForTest();
+  __setSettingsAdapterForTest({
+    readFromDb: async (k: string) => memDb.get(k) ?? null,
+    writeToDb: async (k: string, v: string) => {
+      memDb.set(k, v);
+    },
+  });
+  resetZrokSettingsForTest();
+  resetZrokDeadTunnelIncidentForTest();
+  clearZrokLogsForTest();
+
+  const prevAdminEmail = process.env.ADMIN_EMAIL;
+  process.env.ADMIN_EMAIL = 'alexandru.owner@gmail.com';
+
+  const testApp = express();
+  testApp.use(express.json());
+  testApp.get('/api/health', (_req, res) => res.json({ ok: true }));
+  testApp.use(serverMod.zrokBasicAuthMiddleware);
+  testApp.get(
+    '/api/auth/me-check',
+    (req: any, res, next) =>
+      authMod.verifyUserRequest(req, res, next, async (tok: string) => {
+        if (tok === 'google-id-token-demo') {
+          return {
+            uid: 'uid-google-1',
+            email: 'alexandru.owner@gmail.com',
+            email_verified: true,
+          } as any;
+        }
+        throw new Error('Invalid token');
+      }),
+    (req: any, res) => {
+      res.json({ success: true, uid: req.authUid, email: req.user?.email, role: req.authRole });
+    }
+  );
+  serverMod.registerZrokRoutes(testApp, (_req, _res, next) => next(), () => 3000);
+
+  const httpSrv = testApp.listen(0);
+  const addr = httpSrv.address() as any;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. enableZrok never passes raw token inside CLI args, clears persisted authPauseUntilMs=0 BEFORE resolving
+    markZrokAuthPause('oldBadZrokTok_401');
+    const seenExecArgs: string[][] = [];
+    const seenEnvs: Array<Record<string, string> | undefined> = [];
+    const rawEnableTok = 'zrokEnableSecret_Test999';
+    await enableZrok(rawEnableTok, 'test-env', {
+      execFn: async (args, _ms, extraEnv) => {
+        seenExecArgs.push([...args]);
+        seenEnvs.push(extraEnv);
+        return { stdout: `enabled on https://demo-clean.shares.zrok.io`, stderr: '' };
+      },
+    });
+    assert.ok(seenExecArgs.length >= 1);
+    for (const argList of seenExecArgs) {
+      assert.equal(argList.includes(rawEnableTok), false, 'Raw ZROK token must NEVER appear in CLI args');
+    }
+    const enableCallIdx = seenExecArgs.findIndex((a) => a[0] === 'enable');
+    assert.ok(enableCallIdx >= 0, 'enableZrok must invoke enable step');
+    assert.equal(seenEnvs[enableCallIdx]?.ZROK_ENABLE_TOKEN, rawEnableTok);
+    assert.equal(seenEnvs[enableCallIdx]?.ZROK_TOKEN, rawEnableTok);
+    assert.equal(canWatchdogAutoStartZrok(), true);
+    const savedAfterEnable = JSON.parse(memDb.get('zrok_settings') || '{}');
+    assert.equal(savedAfterEnable.authPauseUntilMs, 0, 'Persisted authPauseUntilMs must be cleared to 0 immediately on enableZrok');
+
+    // 2. Persisted 401 pause survives simulated server restart (resetZrokSettingsForTest -> autoStartZrokIfConfigured / getZrokStatus)
+    markZrokAuthPause('badTokenAfterRestart_401');
+    await new Promise((r) => setTimeout(r, 40));
+    resetZrokSettingsForTest();
+    const statusAfterRestart = await (await fetch(`${baseUrl}/api/zrok/status`)).json();
+    assert.equal(statusAfterRestart.success, true);
+    assert.equal(statusAfterRestart.status.authPaused, true);
+    assert.equal(statusAfterRestart.status.tunnelState, 'eroare');
+    assert.equal(statusAfterRestart.status.errorCode, 'HTTP 401');
+    assert.equal(canWatchdogAutoStartZrok(), false, '401 pause loaded from DB after restart must block watchdog/autoStart');
+    clearZrokAuthPause();
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 3. Real POST /api/zrok/stop logs owner stop with Romania HH:MM:SS, clears error, suppresses alerts & updates statusLabel
+    let deadAlertCount = 0;
+    setZrokDeadTunnelAlertHandler(async () => {
+      deadAlertCount += 1;
+      return true;
+    });
+    const stopRes = await fetch(`${baseUrl}/api/zrok/stop`, { method: 'POST' }).then((r) => r.json());
+    assert.equal(stopRes.success, true);
+    assert.equal(stopRes.status.stoppedByOwner, true);
+    assert.equal(stopRes.status.tunnelState, 'oprit_de_proprietar');
+    assert.ok(String(stopRes.status.statusLabel || '').includes('Oprit de proprietar'));
+    assert.ok(stopRes.status.stoppedAtRo && /^\d{2}:\d{2}:\d{2}$/.test(stopRes.status.stoppedAtRo));
+    assert.equal(stopRes.status.error, null);
+    assert.equal(canWatchdogAutoStartZrok(), false, 'Stopped by owner must prevent watchdog auto-restart');
+    await emitDeadTunnelAlertOnce({ code: 0, signal: 'SIGINT', reason: 'owner stop' });
+    assert.equal(deadAlertCount, 0, 'Owner stop must emit ZERO dead-tunnel alerts');
+    assert.ok(
+      getZrokLogs().some((l) => /Tunel oprit de proprietar la \d{2}:\d{2}:\d{2}/.test(l)),
+      'Owner stop must be logged with Romania HH:MM:SS time'
+    );
+
+    // 4. Reject invalid Basic Auth format cleanly on /api/zrok/preferences and /api/zrok/start (HTTP 400)
+    assert.equal(validateZrokBasicAuthFormat('justUser').valid, false);
+    assert.equal(validateZrokBasicAuthFormat(':onlyPass').valid, false);
+    assert.equal(validateZrokBasicAuthFormat('user:').valid, false);
+    assert.equal(validateZrokBasicAuthFormat('goodUser:GoodPass1').valid, true);
+
+    const badPrefRes = await fetch(`${baseUrl}/api/zrok/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ basicAuth: 'invalid_no_colon' }),
+    });
+    assert.equal(badPrefRes.status, 400, 'Malformed basicAuth in /api/zrok/preferences must return HTTP 400');
+
+    const badStartRes = await fetch(`${baseUrl}/api/zrok/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ basicAuth: ':missingUser' }),
+    });
+    assert.equal(badStartRes.status, 400, 'Malformed basicAuth in /api/zrok/start must return HTTP 400');
+
+    // 5. Valid Basic Auth is enforced REGARDLESS of Host header AND coexists with Google Login (X-Firebase-Authorization)
+    const okPrefRes = await fetch(`${baseUrl}/api/zrok/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ basicAuth: 'alexia:TunnelSecret!42', customName: 'my-private-sub' }),
+    });
+    assert.equal(okPrefRes.status, 200);
+
+    // Without Host: *.zrok.io (regular 127.0.0.1 / custom Host) -> STILL enforces Basic Auth!
+    const noAuthDirect = await fetch(`${baseUrl}/api/auth/me-check`, {
+      headers: { Host: 'custom.example.com' },
+    });
+    assert.equal(noAuthDirect.status, 401, 'Basic Auth must be enforced regardless of Host header');
+    assert.equal(noAuthDirect.headers.get('cross-origin-opener-policy'), 'same-origin-allow-popups');
+
+    // /api/health ALWAYS 200 {"ok":true}
+    const healthDirect = await fetch(`${baseUrl}/api/health`);
+    assert.equal(healthDirect.status, 200);
+    assert.deepEqual(await healthDirect.json(), { ok: true });
+
+    // Both Authorization: Basic + X-Firebase-Authorization: Bearer succeed together!
+    const basicHeader = `Basic ${Buffer.from('alexia:TunnelSecret!42').toString('base64')}`;
+    const googleThroughTunnel = await fetch(`${baseUrl}/api/auth/me-check`, {
+      headers: {
+        Host: 'custom.example.com',
+        Authorization: basicHeader,
+        'X-Firebase-Authorization': 'Bearer google-id-token-demo',
+      },
+    });
+    assert.equal(googleThroughTunnel.status, 200, 'Google Firebase login via X-Firebase-Authorization must work through Zrok Basic Auth');
+    const meJson = await googleThroughTunnel.json();
+    assert.equal(meJson.uid, 'uid-google-1');
+    assert.equal(meJson.email, 'alexandru.owner@gmail.com');
+    assert.equal(meJson.role, 'owner');
+
+    // 6. Log masking: mask basicAuth user:pass, password, customName, and private non-tunnel URLs
+    pushZrokLog(
+      'Pornire subdomeniu public:my-private-sub "my-private-sub" basic-auth alexia:TunnelSecret!42 https://internal-admin.local/secret?key=abc parolă:TunnelSecret!42'
+    );
+    const logsJoined = getZrokLogs().join('\n');
+    assert.equal(logsJoined.includes('TunnelSecret!42'), false, 'Basic Auth password must be masked in logs');
+    assert.equal(logsJoined.includes('my-private-sub'), false, 'Custom tunnel name must be masked in logs');
+    assert.equal(logsJoined.includes('https://internal-admin.local'), false, 'Non-tunnel private URL must be masked in logs');
+
+    // 7. UI checks in src/App.tsx: no PREGĂTIT label and authedFetch uses X-Firebase-Authorization
+    const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+    assert.equal(appSrc.includes('PREGĂTIT'), false, 'Zrok UI must NEVER show hardcoded PREGĂTIT label');
+    assert.equal(appSrc.includes("headers.set('X-Firebase-Authorization'"), true, 'App authedFetch must send X-Firebase-Authorization so Basic Auth is preserved');
+  } finally {
+    if (prevAdminEmail === undefined) delete process.env.ADMIN_EMAIL;
+    else process.env.ADMIN_EMAIL = prevAdminEmail;
+    setZrokBasicAuthCacheForTest('');
+    setZrokDeadTunnelAlertHandler(null);
+    clearZrokAuthPause();
+    resetZrokDeadTunnelIncidentForTest();
+    resetZrokSettingsForTest();
+    clearZrokLogsForTest();
+    __setSettingsAdapterForTest(null);
+    __clearMemorySettingsForTest();
+    await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
+  }
+});
+
+test('Point 4 integration: journal, music log, contacts memory & backup mask all phone formats, group JIDs, senderName, unnamed contacts, and legacy records on display', async () => {
+  process.env.ALEXIA_NO_AUTO_START = '1';
+  const serverMod = await import('../server.ts');
+  const secMod = await import('../src/lib/secretRedactor.ts');
+  const msgDbMod = await import('../src/db/messages.ts');
+  const memMod = await import('../src/lib/memoryManager.ts');
+  const journalMod = await import('../src/lib/actionFactJournal.ts');
+
+  const memDb = new Map<string, string>();
+  __clearMemorySettingsForTest();
+  __setSettingsAdapterForTest({
+    readFromDb: async (k: string) => memDb.get(k) ?? null,
+    writeToDb: async (k: string, v: string) => {
+      memDb.set(k, v);
+    },
+  });
+
+  serverMod.setJournalAndContactsForTest({ reset: true });
+  journalMod.resetJournalsForTest();
+
+  const testApp = express();
+  testApp.use(express.json());
+  serverMod.registerJournalAndContactsRoutes(testApp, (_req, _res, next) => next());
+
+  const httpSrv = testApp.listen(0);
+  const addr = httpSrv.address() as any;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. All phone formats + group JIDs in redactJournalText / redactBackupPii
+    const intlUs = ['+1 (555)', '123-4567'].join(' ');
+    const intlUk = ['+44 7700', '900123'].join(' ');
+    const spacedRo = '+40 712 345 678';
+    const dashedRo = '0712-345-678';
+    const parenRo = '(0712) 345.678';
+    const grpJid1 = '120363123456789012@g.us';
+    const grpJid2 = '40799999901-1699999999@g.us';
+
+    const rawMix = `Intl ${intlUs}, UK ${intlUk}, RO ${spacedRo}, ${dashedRo}, ${parenRo}, grupul ${grpJid1} și ${grpJid2}`;
+    const cleanMix = secMod.redactJournalText(rawMix);
+    for (const sensitive of [intlUs, intlUk, spacedRo, dashedRo, parenRo, grpJid1, grpJid2, '40799999901', '120363123456789012']) {
+      assert.equal(cleanMix.includes(sensitive), false, `Expected redacted string to hide ${sensitive}`);
+    }
+
+    // 2. Inject legacy unmasked detailed WA log + new music log with phone-like senderName & group JID
+    serverMod.setJournalAndContactsForTest({
+      detailedLogs: [
+        {
+          id: 'legacy-unmasked-1',
+          timestamp: new Date().toISOString(),
+          senderPhone: '40799999901',
+          senderName: spacedRo,
+          isGroup: true,
+          incomingText: `Legacy mesaj din grup ${grpJid1} sună la ${dashedRo}`,
+          action: 'replied',
+          replyText: `Trimis către ${intlUs}`,
+          reason: `Legacy unmasked ${grpJid2}`,
+        },
+      ],
+    });
+
+    serverMod.addDetailedWaLog({
+      timestamp: new Date().toISOString(),
+      senderPhone: '40712345678',
+      senderName: '+40712345678',
+      isGroup: true,
+      incomingText: `/muzica melodia de la ${spacedRo} pe ${grpJid1}`,
+      action: 'replied',
+      replyText: 'https://music.youtube.com/watch?v=dQw4w9WgXcQ',
+      modelUsed: 'Music Service (YouTube / YouTube Music)',
+      mediaType: 'text',
+    });
+
+    const detailedRes = await fetch(`${baseUrl}/api/whatsapp/detailed-logs?limit=20`).then((r) => r.json());
+    assert.equal(detailedRes.success, true);
+    const detailedStr = JSON.stringify(detailedRes.logs);
+    for (const leak of ['40799999901', '40712345678', spacedRo, dashedRo, grpJid1, grpJid2, intlUs]) {
+      assert.equal(detailedStr.includes(leak), false, `Detailed logs response leaked ${leak}`);
+    }
+    assert.ok(
+      detailedRes.logs.some((l: any) => l.senderName === 'Contact anonim'),
+      'Phone-shaped senderName must become Contact anonim on display'
+    );
+
+    // Raw phone search must NOT leak or match legacy row on /api/whatsapp/detailed-logs
+    const probeRes = await fetch(`${baseUrl}/api/whatsapp/detailed-logs?sender=40799999901`).then((r) => r.json());
+    assert.equal(probeRes.logs.length, 0, 'Searching by raw phone must not match masked display logs');
+
+    // 3. Unnamed contacts + legacy contact memory masking + deletion by contactRef without logging raw phone
+    serverMod.setJournalAndContactsForTest({
+      contactMemories: [
+        {
+          phone: '40799999902',
+          name: '40799999902',
+          tone: 'direct',
+          keyTopics: ['programare', '40799999902'],
+          summary: `Sună la ${parenRo} sau grup ${grpJid1}`,
+          facts: [{ id: 'f1', label: 'nota', value: `Contact ${intlUk}`, createdAt: new Date().toISOString() }],
+          recentMessages: [{ role: 'user', text: `Numărul meu e ${dashedRo}`, timestamp: new Date().toISOString() }],
+          lastInteractionAt: new Date().toISOString(),
+          interactionCount: 1,
+        },
+        {
+          phone: grpJid2,
+          name: '',
+          tone: 'neutru',
+          keyTopics: [],
+          summary: '',
+          facts: [],
+          recentMessages: [],
+          lastInteractionAt: new Date().toISOString(),
+          interactionCount: 1,
+        },
+      ],
+    });
+
+    const memoriesRes = await fetch(`${baseUrl}/api/contacts/memories`).then((r) => r.json());
+    const memContactsRes = await fetch(`${baseUrl}/api/memory/contacts`).then((r) => r.json());
+    for (const payload of [JSON.stringify(memoriesRes), JSON.stringify(memContactsRes)]) {
+      for (const leak of ['40799999902', parenRo, grpJid1, grpJid2, intlUk, dashedRo]) {
+        assert.equal(payload.includes(leak), false, `Contact memory route leaked ${leak}`);
+      }
+    }
+    const unnamedUser = memContactsRes.contacts.find((c: any) => c.phone === '***902');
+    assert.equal(unnamedUser?.name, 'Contact anonim');
+    assert.ok(unnamedUser?.contactRef, 'Masked contact must expose stable non-PII contactRef');
+    const groupEntry = memContactsRes.contacts.find((c: any) => c.phone === '[GRUP_WA]');
+    assert.equal(groupEntry?.name, 'Grup WhatsApp');
+
+    // Add fact and confirm delete using contactRef (without exposing raw phone in URL or WA logs)
+    const addFactRes = await fetch(`${baseUrl}/api/memory/contacts/${encodeURIComponent(unnamedUser.contactRef)}/facts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label: 'nota', value: `Proiect solar ${spacedRo}` }),
+    }).then((r) => r.json());
+    assert.equal(addFactRes.success, true);
+    assert.equal(String(addFactRes.fact.value).includes(spacedRo), false);
+
+    const delMemRes = await fetch(`${baseUrl}/api/contacts/${encodeURIComponent(unnamedUser.contactRef)}/memory`, {
+      method: 'DELETE',
+    }).then((r) => r.json());
+    assert.equal(delMemRes.deleted, true);
+
+    const waSnapLogs = serverMod.buildUnifiedWhatsAppStatus().logs.join('\n');
+    assert.equal(waSnapLogs.includes('40799999902'), false, 'Deletion log in waState.logs must NOT expose raw phone');
+
+    // 4. Legacy WA message display masking & fact journal masking via real route
+    const legacyRow = msgDbMod.maskWaMessageRowForDisplay({
+      msgId: 'm1',
+      sender: '40799999901@s.whatsapp.net',
+      senderName: '+40799999901',
+      text: `Mesaj ${intlUs}`,
+      aiReply: `Răspuns ${grpJid1}`,
+    });
+    assert.equal(JSON.stringify(legacyRow).includes('40799999901'), false);
+    assert.equal(legacyRow.senderName, 'Contact anonim');
+
+    journalMod.recordFactJournal('40799999901', `tool:${grpJid1}`, `Sunat ${spacedRo}`);
+    const factsRes = await fetch(`${baseUrl}/api/journals/facts`).then((r) => r.json());
+    const factsStr = JSON.stringify(factsRes.facts);
+    assert.equal(factsStr.includes('40799999901'), false);
+    assert.equal(factsStr.includes(grpJid1), false);
+    assert.equal(factsStr.includes(spacedRo), false);
+
+    // 5. Backups: numeric phone JSON field + PII object key + hyphenated group JID masked
+    const backupMasked = memMod.sanitizeNonSecretBackupValue({
+      numericPhone: 40799999901,
+      [`map_${spacedRo}`]: grpJid2,
+      nested: [{ senderName: '0712345678', msg: `Către ${intlUk}` }],
+    });
+    const backupStr = JSON.stringify(backupMasked);
+    for (const leak of ['40799999901', spacedRo, grpJid2, '0712345678', intlUk]) {
+      assert.equal(backupStr.includes(leak), false, `Backup snapshot leaked ${leak}`);
+    }
+  } finally {
+    serverMod.setJournalAndContactsForTest({ reset: true });
+    journalMod.resetJournalsForTest();
+    __setSettingsAdapterForTest(null);
+    __clearMemorySettingsForTest();
+    await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
+  }
+});
+
+test('Point 5 integration: all 5 protected-zone paths reject fake IDs & persist across restart, exact Bau call counters without padding, and final Pause re-check before save', async () => {
+  const expressMod = await import('express');
+  const httpMod = await import('http');
+  const serverMod = await import('../server.ts');
+  const bauMod = await import('../src/lib/bauAutonomousEngine.ts');
+  const bauRoutesMod = await import('../src/lib/bauRouteHandlers.ts');
+  const orchMod = await import('../src/lib/worldAiOrchestrator.ts');
+  const injMod = await import('../src/lib/autonomousInjectionEngine.ts');
+
+  const dbMem = new Map<string, string>();
+  __setSettingsAdapterForTest({
+    readFromDb: async (k: string) => dbMem.get(k) ?? null,
+    writeToDb: async (k: string, v: string) => {
+      dbMem.set(k, v);
+    },
+  });
+
+  bauMod.resetBauStateForTest();
+  bauMod.clearStagedProtectedConfirmationsForTest();
+  serverMod.clearStagedTelegramRewritesForTest();
+  serverMod.setAutonomousCyclesForTest({ reset: true });
+
+  const testApp = expressMod.default();
+  testApp.use(expressMod.default.json());
+  const passAdmin = (_req: any, _res: any, next: () => void) => next();
+  serverMod.registerAutonomousApprovalAndBackupRoutes(testApp, passAdmin);
+  serverMod.registerBackupRoutes(testApp, passAdmin);
+  bauRoutesMod.registerBauAndStatusRoutes(testApp, passAdmin, {
+    getBauCycleDeps: () => ({
+      persistSetting: async (k: string, strVal: string) => {
+        dbMem.set(k, strVal);
+        return { dbOk: true };
+      },
+      logAction: () => {},
+      recordAutoRepair: () => {},
+      checkSubsystems: async () => ({
+        whatsapp: { ok: true, status: 'connected', needsReconnect: false },
+        telegram: { ok: true, status: 'connected', configured: true },
+        database: { ok: true, status: 'online', latencyMs: 4 },
+        tunnel: { ok: true, status: 'Live', autoStart: true },
+      }),
+      repairWhatsAppSocket: async () => ({ ok: true, detail: 'ok' }),
+      repairDatabasePool: async () => ({ ok: true, detail: 'ok' }),
+      repairTunnel: async () => ({ ok: true, detail: 'ok' }),
+      clearExpiredAiCooldowns: () => 0,
+      probeAiWithFailover: async () => ({ ok: false, errorCode: 'NO_START', error: 'AI offline', attemptedCalls: 0 }),
+      runCodeChecks: async () => ({ hasFailed: false, hasUnverified: false, results: [] }),
+      getRecentLogsBlob: () => '',
+      getBudgetUsed: () => 0,
+      setBudgetUsed: () => {},
+      getBudgetDate: () => getBucharestDateKey(),
+      setBudgetDate: () => {},
+      getBudgetLimit: () => 10,
+      getTodayKey: () => getBucharestDateKey(),
+      getKnownConfiguredAiNames: () => [],
+    }),
+    persistSetting: async (k: string, strVal: string) => {
+      dbMem.set(k, strVal);
+      return { dbOk: true };
+    },
+    logAction: () => {},
+    getHonestSystemHealth: async () => ({ ok: true, score: 100 }),
+    getProvidersStatus: () => [],
+    getAllGitHubTokens: () => [],
+    checkLatestGithubCommit: async (repo: string) => ({ ok: false, repo, error: 'offline' }),
+    runCodeChecks: async () => ({ hasFailed: false, hasUnverified: false, results: [] }),
+    getTodayKey: () => getBucharestDateKey(),
+    getStatusExtras: async () => ({}),
+    onProposalCreated: () => {},
+    getLatestCycle: () => null,
+    getLevel: () => 1,
+    getBudgetLimit: () => 10,
+    getBudgetUsed: () => 0,
+    hasSpeechConfigured: () => false,
+    workspaceRoot: process.cwd(),
+  });
+
+  const httpSrv = httpMod.createServer(testApp);
+  await new Promise<void>((resolve) => httpSrv.listen(0, '127.0.0.1', () => resolve()));
+  const port = (httpSrv.address() as any).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const prevSend = telegramManager.sendTextMessage;
+  const tgOut: string[] = [];
+  telegramManager.sendTextMessage = (async (_c: string, txt: string) => {
+    tgOut.push(txt);
+    return true;
+  }) as any;
+
+  try {
+    // 1. Path 1: Backup restore (/api/backup/restore) stages -> rejects fake ID -> confirms -> restores & strips secrets
+    const sampleBackup = {
+      aiSettings: { personaName: 'Alexia Test', geminiApiKey: 'should-be-stripped-by-sanitizer' },
+      vipContacts: [{ name: 'Alexandru', phone: '40799999901' }],
+      consecutiveGoodDays: 3,
+    };
+    const bNoConfirmRes = await fetch(`${baseUrl}/api/backup/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ backupData: sampleBackup }),
+    });
+    assert.equal(bNoConfirmRes.status, 409);
+    const bNoConfirm = await bNoConfirmRes.json();
+    assert.equal(bNoConfirm.requiresSeparateConfirmation, true);
+    assert.ok(bNoConfirm.confirmationId && bNoConfirm.summary);
+
+    const bFakeRes = await fetch(`${baseUrl}/api/backup/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ backupData: sampleBackup, stagedConfirmationId: 'confirm-fake-999' }),
+    });
+    assert.equal(bFakeRes.status, 403);
+    const bFake = await bFakeRes.json();
+    assert.equal(bFake.confirmationId ?? null, null, 'Fake confirmationId must NOT mint a new ID');
+
+    const bConfRes = await fetch(`${baseUrl}/api/autonomous/confirm-protected`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirmationId: bNoConfirm.confirmationId, expectedSummary: bNoConfirm.summary }),
+    }).then((r) => r.json());
+    assert.equal(bConfRes.success, true);
+
+    const bOkRes = await fetch(`${baseUrl}/api/backup/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ backupData: sampleBackup, stagedConfirmationId: bNoConfirm.confirmationId }),
+    });
+    assert.equal(bOkRes.status, 200);
+    const bOk = await bOkRes.json();
+    assert.equal(bOk.success, true);
+    assert.equal(String(dbMem.get('ai_settings') || '').includes('should-be-stripped'), false, 'Backup restore must sanitize secrets');
+
+    // 2. Path 2: Proposal approval (/api/autonomous/approve-proposal) on protected .env file
+    const protCycle: any = {
+      id: 'cycle-prot-5',
+      runAt: new Date().toISOString(),
+      level: 1,
+      status: 'needs_approval',
+      aiConsensus: 'ok',
+      teamProposal: {
+        summary: 'Actualizeaza .env',
+        taskSummary: 'Actualizeaza .env',
+        whatChanges: 'Actualizare .env protejat',
+        why: 'Test',
+        filesTouched: ['.env'],
+        targetFile: '.env',
+        diffSnippet: '+ TEST=1',
+        safePatch: { file: '.env', find: 'OLD', replace: 'NEW' },
+      },
+      remyVerdict: { verdict: 'APROB', status: 'VERIFICAT', reason: 'ok', engine: 'Test', durationMs: 1 },
+      approvalStatus: 'pending_user_approval',
+      applied: false,
+      rolledBack: false,
+    };
+    serverMod.setAutonomousCyclesForTest({ latestCycle: protCycle, history: [protCycle] });
+
+    const pStageRes = await fetch(`${baseUrl}/api/autonomous/approve-proposal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cycleId: protCycle.id }),
+    });
+    assert.equal(pStageRes.status, 409);
+    const pStage = await pStageRes.json();
+    assert.ok(pStage.confirmationId);
+
+    const pFakeRes = await fetch(`${baseUrl}/api/autonomous/approve-proposal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cycleId: protCycle.id, stagedConfirmationId: 'confirm-fake-patch' }),
+    });
+    assert.equal(pFakeRes.status, 403);
+
+    // 3. Path 3: Dashboard Bau task rejects unconfirmed & fake IDs (403) and stage-protected stages (202)
+    await bauMod.startBauAutonomy('owner-test');
+    const dUnconfirmedRes = await fetch(`${baseUrl}/api/autonomous/bau/task`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ taskType: 'propose_feature', targetPaths: ['.env'], description: 'Scrie .env din dashboard' }),
+    });
+    assert.equal(dUnconfirmedRes.status, 403);
+    const dUnconfirmed = await dUnconfirmedRes.json();
+    assert.equal(dUnconfirmed.requiresSeparateConfirmation, true);
+
+    const dStageRes = await fetch(`${baseUrl}/api/autonomous/bau/stage-protected`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ taskType: 'propose_feature', targetPaths: ['.env'], description: 'Scrie .env din dashboard' }),
+    });
+    assert.equal(dStageRes.status, 202);
+    const dStage = await dStageRes.json();
+    assert.ok(dStage.confirmationId && dStage.summary);
+
+    const dFakeRes = await fetch(`${baseUrl}/api/autonomous/bau/task`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        taskType: 'propose_feature',
+        targetPaths: ['.env'],
+        description: 'Scrie .env din dashboard',
+        stagedConfirmationId: 'confirm-fake-dashboard',
+      }),
+    });
+    assert.equal(dFakeRes.status, 403);
+    const dFake = await dFakeRes.json();
+    assert.equal(dFake.confirmationId ?? null, null, 'Fake confirmationId on /bau/task must NOT mint a new ID');
+
+    // 4. Restart persistence for BOTH Bau protected confirmations & Telegram pending approvals
+    const stagedRestart = bauMod.stageProtectedZoneConfirmation({
+      actionType: 'apply_patch',
+      targetPaths: ['secrets/restart_test.json'],
+      description: 'Test persistență confirmare după restart',
+      requestedBy: 'Proprietar',
+    });
+    assert.ok(stagedRestart.record?.id);
+    const confirmedRestart = bauMod.confirmStagedProtectedZoneAction({
+      confirmationId: stagedRestart.record!.id,
+      expectedSummary: stagedRestart.record!.summary,
+    });
+    assert.equal(confirmedRestart.ok, true);
+
+    telegramManager.configureForTest({ ownerChatId: '555111', enabled: true, hooks: {} as any });
+    telegramManager.setLastPendingApproval({ kind: 'cycle', id: 'cycle-prot-5' });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Simulate process restart: wipe in-memory maps and reload from DB/local fallback
+    bauMod.clearStagedProtectedConfirmationsForTest();
+    assert.equal(bauMod.getStagedProtectedConfirmation(stagedRestart.record!.id), null);
+    await bauMod.initStagedProtectedConfirmations();
+    const reloadedConf = bauMod.getStagedProtectedConfirmation(stagedRestart.record!.id);
+    assert.ok(reloadedConf && reloadedConf.confirmedByOwner === true, 'Confirmed protected ID must survive restart');
+
+    // Process /confirmare fake confirmationId on Telegram (must refuse without approving)
+    let tgApproveCalled = false;
+    let tgConfirmReply = '';
+    telegramManager.configureForTest({
+      ownerChatId: '555111',
+      enabled: true,
+      hooks: {
+        onApproveCycle: async () => {
+          tgApproveCalled = true;
+          return { ok: true, message: 'ok' };
+        },
+        onConfirmProtectedCommand: async (confId: string) => {
+          const res = bauMod.confirmStagedProtectedZoneAction({ confirmationId: confId });
+          tgConfirmReply = res.ok ? 'CONFIRMATA' : (res.error || 'Respins');
+          return tgConfirmReply;
+        },
+      } as any,
+    });
+    assert.equal(telegramManager.getLastPendingApproval(), null);
+    await telegramManager.loadPendingApprovalsFromStore();
+    assert.equal(telegramManager.getLastPendingApproval()?.id, 'cycle-prot-5', 'Telegram pending approval must survive restart');
+
+    await telegramManager.handleIncomingUpdateForTest({
+      update_id: 99501,
+      message: {
+        message_id: 1,
+        chat: { id: 555111, type: 'private' },
+        from: { id: 555111 },
+        text: '/confirmare confirm-fake-tg-999',
+      },
+    });
+    assert.equal(tgApproveCalled, false, 'Telegram /confirmare with fake ID must be rejected');
+    assert.notEqual(tgConfirmReply, 'CONFIRMATA', 'Fake confirmationId must not confirm on Telegram');
+
+    // 5. Path 5: File-level confined helper refuses protected paths unless explicitly confirmed
+    assert.equal(isConfinedSafeWorkspaceFile(process.cwd(), 'secrets/restart_test.json').ok, false);
+    assert.equal(isConfinedSafeWorkspaceFile(process.cwd(), 'secrets/restart_test.json', { allowConfirmedProtected: true }).ok, true);
+
+    // 6. Exact Bau started-call counters (0 padding on pre-start abort / skipped providers)
+    let exactBudget = 0;
+    const exactRes = await bauMod.runBauAutonomousCycle({
+      persistSetting: async () => ({ dbOk: true }),
+      logAction: () => {},
+      recordAutoRepair: () => {},
+      checkSubsystems: async () => ({
+        whatsapp: { ok: true, status: 'connected', needsReconnect: false },
+        telegram: { ok: true, status: 'connected', configured: true },
+        database: { ok: true, status: 'online', latencyMs: 4 },
+        tunnel: { ok: true, status: 'Live', autoStart: true },
+      }),
+      repairWhatsAppSocket: async () => ({ ok: true, detail: 'ok' }),
+      repairDatabasePool: async () => ({ ok: true, detail: 'ok' }),
+      repairTunnel: async () => ({ ok: true, detail: 'ok' }),
+      clearExpiredAiCooldowns: () => 0,
+      probeAiWithFailover: async () => ({ ok: false, errorCode: 'NO_START', error: 'Nu a pornit niciun apel', attemptedCalls: 0 }),
+      forceAiProbe: true,
+      runCodeChecks: async () => ({ hasFailed: false, hasUnverified: false, results: [] }),
+      getRecentLogsBlob: () => '',
+      getBudgetUsed: () => exactBudget,
+      setBudgetUsed: (v: number) => {
+        exactBudget = v;
+      },
+      reserveBudgetAtomic: (amount: number, cap = 10) => {
+        const can = Math.max(0, Math.min(amount, cap - exactBudget));
+        exactBudget += can;
+        return { ok: can > 0, reserved: can, dateKey: getBucharestDateKey(), usedAfter: exactBudget };
+      },
+      refundBudgetAtomic: (unused: number) => {
+        exactBudget = Math.max(0, exactBudget - unused);
+        return exactBudget;
+      },
+      getBudgetDate: () => getBucharestDateKey(),
+      setBudgetDate: () => {},
+      getBudgetLimit: () => 10,
+      getTodayKey: () => getBucharestDateKey(),
+      getKnownConfiguredAiNames: () => ['Gemini', 'OpenRouter'],
+    });
+    assert.equal(exactRes.aiCallsAttemptedInCycle, 0, 'Pre-start AI failure must count exactly 0 calls');
+    assert.equal(exactBudget, 0, 'Unused reserved budget must refund completely to 0 when 0 calls started');
+
+    const abortedCtrl = new AbortController();
+    abortedCtrl.abort();
+    let swarmAborted = false;
+    try {
+      await orchMod.runWorldAiSwarm({
+        prompt: 'Test abort pre-start swarm',
+        ai: null,
+        unavailableIds: new Set(),
+        signal: abortedCtrl.signal,
+      });
+    } catch (err: any) {
+      swarmAborted = Boolean(err?.aborted);
+      assert.equal(err?.attemptedCalls, 0, 'Swarm aborted pre-start must report attemptedCalls=0 without padding');
+    }
+    assert.equal(swarmAborted, true);
+
+    // 7. Final Pause re-check right before saving in handleInjectInstructionEndpoint
+    await bauMod.startBauAutonomy('owner-test');
+    injMod.setIsInjectionRunning(false);
+    injMod.setLastInjectionTimestamp(0);
+    let savedCycleAfterLatePause = false;
+    let injStatus = 200;
+    let injPayload: any = null;
+    await injMod.handleInjectInstructionEndpoint(
+      { body: { instruction: 'Adauga log debug sigur pentru monitorizare' } },
+      {
+        status(code: number) {
+          injStatus = code;
+          return this;
+        },
+        json(p: any) {
+          injPayload = p;
+          return this;
+        },
+      },
+      {
+        runSwarm: async (params: { attemptTracker?: { count: number } }) => {
+          if (params.attemptTracker) params.attemptTracker.count += 1;
+          return {
+            text: 'Propunere test fără modificare',
+            modelUsed: 'Test-AI',
+            enginesUsed: ['Test-AI'],
+            attemptedCalls: 1,
+            opinions: [
+              { providerId: 'test', providerName: 'Remy', role: 'Verificator', modelUsed: 'Test-AI', text: 'Safe' },
+            ],
+          };
+        },
+        runCodeChecks: async () => ({ hasFailed: false, hasUnverified: false, results: [] }),
+        getHonestHealth: async () => ({
+          score: 85,
+          overallStatus: 'OPTIMAL',
+          subsystems: {
+            whatsapp: { status: 'ok', connected: true, points: 25, max: 25 },
+            database: { status: 'ok', ok: true, latencyMs: 4, points: 30, max: 30 },
+            ai: { status: 'ok', ready: true, configuredCount: 1, points: 25, max: 25 },
+            zrok: { status: 'ok', isRunning: true, points: 20, max: 20 },
+          },
+        }),
+        persistSetting: async (key: string) => {
+          if (key === 'autonomous_classroom_discussions') {
+            await bauMod.pauseBauAutonomy('late-pause-before-save');
+          }
+          return { dbOk: true };
+        },
+        logAction: () => {},
+        getBudget: () => 0,
+        setBudget: () => {},
+        getBudgetDate: () => getBucharestDateKey(),
+        setBudgetDate: () => {},
+        getBudgetLimit: () => 10,
+        isBauEnabled: () => bauMod.getBauStatusSnapshot().enabled,
+        registerPauseAbort: bauMod.createLinkedBauAbortController,
+        getLevel: () => 1,
+        getTodayKey: () => getBucharestDateKey(),
+        getActiveEnginesCount: () => 1,
+        getKnownConfiguredAiNames: () => ['Test-AI'],
+        onCycleCreated: () => {
+          savedCycleAfterLatePause = true;
+        },
+        workspaceDir: process.cwd(),
+      }
+    );
+    assert.equal(injStatus, 409);
+    assert.equal(injPayload?.abortedOnPause, true);
+    assert.equal(savedCycleAfterLatePause, false, 'Late Pause right before save must abort without saving cycle');
+  } finally {
+    telegramManager.sendTextMessage = prevSend;
+    telegramManager.configureForTest({ hooks: null, ownerChatId: null, enabled: true });
+    serverMod.setAutonomousCyclesForTest({ reset: true });
+    bauMod.clearStagedProtectedConfirmationsForTest();
+    serverMod.clearStagedTelegramRewritesForTest();
+    bauMod.resetBauStateForTest();
+    __setSettingsAdapterForTest(null);
+    __clearMemorySettingsForTest();
+    await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
+  }
 });

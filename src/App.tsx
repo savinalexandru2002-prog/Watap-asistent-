@@ -74,6 +74,8 @@ export interface VipContact {
 
 interface WhatsAppStatus {
   isConnected: boolean;
+  status?: string;
+  statusLabel?: string;
   isRegistered?: boolean;
   connectionMethod?: 'qr' | 'pairing';
   qrCodeUrl: string | null;
@@ -82,6 +84,8 @@ interface WhatsAppStatus {
   userPhone: string | null;
   userName: string | null;
   connectedAt: string | null;
+  checkedAt?: string;
+  checkedAtRo?: string;
   currentAvatarUrl?: string;
   lastAvatarUpdated?: string | null;
   avatarCooldownRemaining?: number;
@@ -239,9 +243,13 @@ interface CloudSqlStats {
   connected?: boolean;
   database: string;
   status: string;
+  latencyMs?: number | null;
   uptimeSeconds: number;
+  totalMessages?: number;
   totalPersistedMessages: number;
   lastHeartbeat: any;
+  checkedAt?: string;
+  checkedAtRo?: string;
 }
 
 interface PersistentMessage {
@@ -261,6 +269,13 @@ interface ZrokStatus {
   version: string | null;
   isEnabled: boolean;
   isRunning: boolean;
+  tunnelState?: 'activ' | 'oprit_de_proprietar' | 'eroare' | 'oprit';
+  statusLabel?: string;
+  stoppedByOwner?: boolean;
+  stoppedAtRo?: string | null;
+  authPaused?: boolean;
+  errorCode?: string | null;
+  errorAtRo?: string | null;
   publicUrl: string | null;
   tunnelProvider?: 'zrok' | 'cloudflare' | null;
   fallbackNotice?: string | null;
@@ -506,9 +521,19 @@ export default function App() {
     date: string;
     healthScore: number;
     healthStatus: string;
+    checkedAt?: string;
+    checkedAtRo?: string;
+    breakdown?: {
+      whatsapp: { points: number; max: number };
+      database: { points: number; max: number };
+      ai: { points: number; max: number };
+      zrok: { points: number; max: number };
+    };
+    whatsappStatus?: string;
+    whatsappStatusLabel?: string;
     lastRemyVerdict: string;
     summaryText: string;
-    stats: { repliedCount: number; ignoredCount: number; antispamCount: number; vipCount: number };
+    stats: { repliedCount: number; ignoredCount: number; antispamCount: number; vipCount: number; totalMessages?: number; dbLatencyMs?: number | null };
   } | null>(null);
   const [mobileSimpleView, setMobileSimpleView] = useState<boolean>(false);
   const [telegramSummary, setTelegramSummary] = useState<{
@@ -789,9 +814,9 @@ export default function App() {
     const headers = new Headers(options?.headers || {});
     try {
       const token = await auth.currentUser?.getIdToken();
-      if (token) headers.set('Authorization', `Bearer ${token}`);
+      if (token) headers.set('X-Firebase-Authorization', `Bearer ${token}`);
     } catch {}
-    if (!headers.has('Authorization')) {
+    if (!headers.has('X-Firebase-Authorization')) {
       try {
         const adminToken = localStorage.getItem('alexia_admin_token');
         if (adminToken) headers.set('X-Admin-Token', adminToken);
@@ -1430,6 +1455,7 @@ export default function App() {
       fetchPersistentMessages();
       fetchVipContacts();
       fetchOverviewTelemetry();
+      fetchCdStatus();
     };
 
     fetchStatus();
@@ -1443,6 +1469,8 @@ export default function App() {
     fetchAiStudioStatus();
     fetchSolvedProblemsHistory();
     fetchOverviewTelemetry();
+    fetchCdStatus();
+    fetchVerificationReport();
 
     const fastInterval = setInterval(runFastPoll, 3000);
     const slowInterval = setInterval(runSlowPoll, 8000);
@@ -1455,6 +1483,8 @@ export default function App() {
       if (document.visibilityState === 'visible') {
         fetchStatus();
         fetchCloudSqlStats();
+        fetchOverviewTelemetry();
+        fetchCdStatus();
         fetchPersistentMessages();
         fetchVipContacts();
       }
@@ -1469,7 +1499,7 @@ export default function App() {
       document.removeEventListener('visibilitychange', handleResume);
       window.removeEventListener('online', handleResume);
     };
-  }, [user]);
+  }, [user, accountRole]);
 
   const fetchStatus = async () => {
     if (inFlightRequestsRef.current.has('status')) return;
@@ -2855,7 +2885,7 @@ export default function App() {
             <div className="flex items-center justify-between">
               <span>WhatsApp</span>
               <span className={status.isConnected ? 'text-emerald-400' : 'text-slate-400'}>
-                {status.isConnected ? `+${status.userPhone}` : 'Standby'}
+                {status.isConnected ? (status.userPhone ? `+${status.userPhone}` : 'Conectat') : (status.statusLabel || 'Standby')}
               </span>
             </div>
             <div className="flex items-center justify-between">
@@ -3112,10 +3142,16 @@ export default function App() {
             <span className="text-white/15">·</span>
             <span>VIP {vipContacts.length}</span>
             <span className="text-white/15">·</span>
-            <span>Mesaje {cloudSqlStats?.totalPersistedMessages ?? persistentMessages.length}</span>
+            <span>Mesaje {cloudSqlStats?.totalPersistedMessages ?? dailySummary?.stats?.totalMessages ?? persistentMessages.length}</span>
+            {cloudSqlStats?.latencyMs != null && (
+              <>
+                <span className="text-white/15">·</span>
+                <span>DB {cloudSqlStats.latencyMs}ms</span>
+              </>
+            )}
             <span className="text-white/15">·</span>
             <span className={status.isConnected ? 'text-emerald-400 font-medium' : 'text-amber-400 font-medium'}>
-              {status.isConnected ? `● +${status.userPhone}` : '○ În așteptare'}
+              {status.isConnected ? `● Conectat (${status.userPhone ? `+${status.userPhone}` : 'activ'})` : `○ ${status.statusLabel || 'În așteptare'}`}
             </span>
           </div>
 
@@ -3428,7 +3464,8 @@ export default function App() {
                       <div className="flex flex-wrap items-center gap-2.5">
                         <h2 className="font-display text-lg font-semibold text-white">Panou Cloud 24/7 WhatsApp</h2>
                         <span className={`font-mono text-xs tabular-nums ${status.isConnected ? 'text-emerald-400' : 'text-amber-400'}`}>
-                          · {status.isConnected ? `Online (+${status.userPhone})` : status.isRegistered ? 'Sesiune Salvată' : 'Neasociat'}
+                          · {status.isConnected ? `Conectat (${status.userPhone ? `+${status.userPhone}` : 'activ'})` : (status.statusLabel || (status.isRegistered ? 'Sesiune Salvată' : 'Neasociat'))}
+                          {status.checkedAtRo ? ` · verificat ${status.checkedAtRo}` : ''}
                         </span>
                       </div>
                       <p className="text-xs text-slate-400 mt-1">
@@ -5737,24 +5774,27 @@ export default function App() {
                       <div className="py-2.5 flex items-center justify-between">
                         <span className="text-slate-300">WhatsApp Socket</span>
                         <span className={status.isConnected ? 'text-emerald-400 font-semibold' : 'text-amber-400 font-semibold'}>
-                          {status.isConnected ? 'ONLINE' : 'STANDBY'}
+                          {status.isConnected
+                            ? `ONLINE (${status.userPhone ? `+${status.userPhone}` : 'activ'})`
+                            : (cdStatus?.whatsapp?.statusLabel || status.statusLabel || 'STANDBY')}
+                          {(status.checkedAtRo || cdStatus?.checkedAtRo) ? ` · ${status.checkedAtRo || cdStatus?.checkedAtRo}` : ''}
                         </span>
                       </div>
                       <div className="py-2.5 flex items-center justify-between">
                         <span className="text-slate-300">Cloud SQL DB</span>
                         <span
                           className={
-                            !cloudSqlStats
+                            !cloudSqlStats && !cdStatus?.database
                               ? 'text-slate-400 font-semibold'
-                              : cloudSqlStats.connected || cloudSqlStats.status === 'ONLINE'
+                              : (cloudSqlStats?.connected || cloudSqlStats?.status === 'ONLINE' || cdStatus?.database?.ok)
                               ? 'text-emerald-400 font-semibold'
                               : 'text-rose-400 font-semibold'
                           }
                         >
-                          {!cloudSqlStats
+                          {!cloudSqlStats && !cdStatus?.database
                             ? 'NEVERIFICAT'
-                            : cloudSqlStats.connected || cloudSqlStats.status === 'ONLINE'
-                            ? 'ONLINE'
+                            : (cloudSqlStats?.connected || cloudSqlStats?.status === 'ONLINE' || cdStatus?.database?.ok)
+                            ? `ONLINE (${cdStatus?.database?.latencyMs ?? cloudSqlStats?.latencyMs ?? 0}ms · ${cdStatus?.database?.totalMessages ?? cloudSqlStats?.totalPersistedMessages ?? 0} msj)`
                             : 'OFFLINE'}
                         </span>
                       </div>
@@ -5790,15 +5830,19 @@ export default function App() {
                         </div>
                       </div>
                       <span className={`font-mono text-[10px] font-semibold px-2 py-0.5 rounded ${
-                        !verificationReport
+                        !(dailySummary || verificationReport)
                           ? 'text-slate-400 bg-white/[0.05]'
-                          : verificationReport.healthScore >= 85
+                          : (dailySummary?.healthScore ?? verificationReport?.healthScore ?? 0) >= 85
                           ? 'text-emerald-400 bg-emerald-500/10'
-                          : verificationReport.healthScore >= 50
+                          : (dailySummary?.healthScore ?? verificationReport?.healthScore ?? 0) >= 50
                           ? 'text-amber-400 bg-amber-500/10'
                           : 'text-rose-400 bg-rose-500/10'
                       }`}>
-                        {verificationReport ? `${verificationReport.healthScore}/100 ${verificationReport.overallStatus}` : '--/100 NEVERIFICAT'}
+                        {dailySummary
+                          ? `${dailySummary.healthScore}/100 ${dailySummary.healthStatus}${dailySummary.checkedAtRo ? ` · ${dailySummary.checkedAtRo}` : ''}`
+                          : verificationReport
+                          ? `${verificationReport.healthScore}/100 ${verificationReport.overallStatus}`
+                          : '--/100 NEVERIFICAT'}
                       </span>
                     </div>
 
@@ -5807,13 +5851,15 @@ export default function App() {
                         <div className="flex justify-between text-slate-300">
                           <span>🗄️ Cloud SQL:</span>
                           <span className={verificationReport.checks.database.ok ? 'text-emerald-400' : 'text-rose-400'}>
-                            {verificationReport.checks.database.ok ? `OK (${verificationReport.checks.database.latencyMs}ms)` : 'Eroare'}
+                            {verificationReport.checks.database.ok
+                              ? `OK (${cdStatus?.database?.latencyMs ?? cloudSqlStats?.latencyMs ?? verificationReport.checks.database.latencyMs}ms · ${cdStatus?.database?.totalMessages ?? cloudSqlStats?.totalPersistedMessages ?? verificationReport.checks.database.messageCount} msj)`
+                              : 'Eroare'}
                           </span>
                         </div>
                         <div className="flex justify-between text-slate-300">
                           <span>💬 WhatsApp:</span>
-                          <span className={verificationReport.checks.whatsapp.status === 'connected' ? 'text-emerald-400' : 'text-amber-400'}>
-                            {verificationReport.checks.whatsapp.status}
+                          <span className={status.isConnected || verificationReport.checks.whatsapp.status === 'connected' ? 'text-emerald-400' : 'text-amber-400'}>
+                            {status.isConnected ? (status.statusLabel || 'Conectat') : (status.statusLabel || verificationReport.checks.whatsapp.status)}
                           </span>
                         </div>
                         <div className="flex justify-between text-slate-300">
@@ -5964,12 +6010,28 @@ export default function App() {
                       <p className="text-xs text-slate-400">Expune interfața și API-ul printr-o adresă HTTPS publică.</p>
                     </div>
                   </div>
-                  <span className={`font-mono text-xs font-semibold ${zrokStatus?.isRunning ? 'text-emerald-400' : 'text-emerald-300'}`}>
+                  <span
+                    className={`font-mono text-xs font-semibold ${
+                      zrokStatus?.isRunning
+                        ? 'text-emerald-400'
+                        : zrokStatus?.tunnelState === 'eroare' || zrokStatus?.error
+                        ? 'text-red-400'
+                        : zrokStatus?.stoppedByOwner || zrokStatus?.tunnelState === 'oprit_de_proprietar'
+                        ? 'text-amber-300'
+                        : 'text-slate-400'
+                    }`}
+                  >
                     {zrokStatus?.isRunning && zrokStatus?.publicUrl
                       ? zrokStatus.tunnelProvider === 'cloudflare'
-                        ? '● LIVE (CLOUDFLARE AUTO)'
-                        : '● LIVE PE ZROK'
-                      : '⚡ PREGĂTIT (AUTO AI STUDIO)'}
+                        ? '● ACTIV (CLOUDFLARE)'
+                        : '● ACTIV (ZROK)'
+                      : zrokStatus?.stoppedByOwner || zrokStatus?.tunnelState === 'oprit_de_proprietar'
+                      ? zrokStatus?.stoppedAtRo
+                        ? `Oprit de proprietar (${zrokStatus.stoppedAtRo})`
+                        : 'Oprit de proprietar'
+                      : zrokStatus?.error || zrokStatus?.tunnelState === 'eroare'
+                      ? zrokStatus?.statusLabel || 'Eroare tunel'
+                      : zrokStatus?.statusLabel || 'Oprit'}
                   </span>
                 </div>
 
@@ -6140,11 +6202,16 @@ export default function App() {
                   <div className="p-3 bg-amber-950/40 border border-amber-500/30 rounded-xl text-xs text-amber-200">{zrokStatus.fallbackNotice}</div>
                 )}
                 {zrokStatus?.error && (
-                  <div className="p-3 bg-red-950/40 border border-red-500/30 rounded-xl text-xs text-red-200">
+                  <div className="p-3 bg-red-950/40 border border-red-500/30 rounded-xl text-xs text-red-200 space-y-1">
                     <div>{zrokStatus.error}</div>
-                    {zrokStatus.errorAt && (
-                      <div className="mt-1 text-[11px] text-red-300/80">
-                        Ora erorii: {new Date(zrokStatus.errorAt).toLocaleString('ro-RO', { timeZone: 'Europe/Bucharest' })}
+                    {(zrokStatus.errorAtRo || zrokStatus.errorAt) && (
+                      <div className="text-[11px] text-red-300/80">
+                        Ora erorii: {zrokStatus.errorAtRo || new Date(zrokStatus.errorAt!).toLocaleString('ro-RO', { timeZone: 'Europe/Bucharest' })}
+                      </div>
+                    )}
+                    {zrokStatus.authPaused && (
+                      <div className="text-[11px] text-amber-300">
+                        Repornirea automată este oprită după 401 până la introducerea unui token nou.
                       </div>
                     )}
                   </div>

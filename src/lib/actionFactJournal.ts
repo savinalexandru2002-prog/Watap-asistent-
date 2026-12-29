@@ -1,5 +1,5 @@
 import { getSetting, setSetting } from '../db/settings.ts';
-import { redactSecretsBeforeAi } from './secretRedactor.ts';
+import { redactSecretsBeforeAi, redactJournalText } from './secretRedactor.ts';
 
 const ANSWER_AUDIT_DB_KEY = 'ai_answer_audit_journal_v1';
 const FACT_JOURNAL_DB_KEY = 'ai_fact_audit_journal_v1';
@@ -141,9 +141,9 @@ export function recordFactJournal(
   const entry: FactAuditItem = {
     id: `fact-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     timestamp: new Date().toISOString(),
-    actor: redactSecretsBeforeAi(String(item.actor || 'Sistem')).slice(0, 80),
-    toolName: redactSecretsBeforeAi(String(item.toolName || 'unealta')).slice(0, 80),
-    resultSummary: redactSecretsBeforeAi(String(item.resultSummary || '')).slice(0, 220),
+    actor: redactJournalText(String(item.actor || 'Sistem')).slice(0, 80),
+    toolName: redactJournalText(String(item.toolName || 'unealta')).slice(0, 80),
+    resultSummary: redactJournalText(String(item.resultSummary || '')).slice(0, 220),
   };
   factJournal.unshift(entry);
   if (factJournal.length > 120) factJournal.pop();
@@ -152,13 +152,18 @@ export function recordFactJournal(
 }
 
 export function getAnswerHistory(limit: number = 30): AnswerAuditItem[] {
-  return answerHistory.slice(0, Math.max(1, limit));
+  return answerHistory.slice(0, Math.max(1, limit)).map((a) => ({
+    ...a,
+    provider: redactJournalText(a.provider),
+    model: redactJournalText(a.model),
+    profile: redactJournalText(a.profile),
+  }));
 }
 
 export function getAnswerHistoryByProvider(limitPerProvider: number = 5): Record<string, AnswerAuditItem[]> {
   const grouped: Record<string, AnswerAuditItem[]> = {};
   for (const item of answerHistory) {
-    const key = item.provider.toLowerCase();
+    const key = redactJournalText(item.provider).toLowerCase();
     if (!grouped[key]) grouped[key] = [];
     if (grouped[key].length < limitPerProvider) {
       grouped[key].push(item);
@@ -168,7 +173,12 @@ export function getAnswerHistoryByProvider(limitPerProvider: number = 5): Record
 }
 
 export function getFactJournal(limit: number = 30): FactAuditItem[] {
-  return factJournal.slice(0, Math.max(1, limit));
+  return factJournal.slice(0, Math.max(1, limit)).map((f) => ({
+    ...f,
+    actor: redactJournalText(f.actor),
+    toolName: redactJournalText(f.toolName),
+    resultSummary: redactJournalText(f.resultSummary),
+  }));
 }
 
 export function formatFactJournalForTelegram(limit: number = 12): string {

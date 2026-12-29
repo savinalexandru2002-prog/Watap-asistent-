@@ -49,10 +49,72 @@ export function redactBackupPii(rawText: string): string {
   const base = redactSecretsBeforeAi(rawText);
   if (!base) return '';
   return base
-    .replace(/\b\d{6,20}@(?:s\.whatsapp\.net|g\.us|lid|c\.us)\b/gi, '[REDACTED_JID]')
+    // WhatsApp private, group (including hyphenated 407xxx-123456@g.us), LID, and business JIDs
+    .replace(/[A-Za-z0-9_.:-]{3,60}@(?:s\.whatsapp\.net|g\.us|lid|c\.us|broadcast)\b/gi, '[REDACTED_JID]')
+    // Emails
     .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED_EMAIL]')
-    .replace(/(?:\+|00)[1-9]\d{6,14}\b/g, '[REDACTED_PHONE]')
-    .replace(/\b(?:\+?40\s*7\d{2}|07\d{2})[\s.-]?\d{3}[\s.-]?\d{3}\b/g, '[REDACTED_PHONE]')
+    // International phone numbers in any format (+40 712 345 678, +1 (555) 123-4567, 0040-712-345-678, etc.)
+    .replace(/(^|[^\dA-Za-z])((?:\+|00)\s*[1-9](?:[\s().-]*\d){6,14})\b/g, '$1[REDACTED_PHONE]')
+    // Romanian phone numbers in all spacing/hyphen/dot/paren formats
+    .replace(/(^|[^\dA-Za-z])(?:\(?07\d{2}\)?|\+?40[\s.-]*7\d{2}|0040[\s.-]*7\d{2})(?:[\s.-]*\d){6}\b/g, '$1[REDACTED_PHONE]')
+    // Bare 407xxxxxxxx or 40xxxxxxxxx numbers
     .replace(/\b407\d{8}\b/g, '[REDACTED_PHONE]');
 }
 
+/**
+ * Redacts both secrets and PII (phones in all formats, emails, WA private/group JIDs) for journals and logs.
+ */
+export function redactJournalText(rawText: string): string {
+  return redactBackupPii(redactSecretsBeforeAi(String(rawText || '')));
+}
+
+/**
+ * Masks a contact phone or WhatsApp JID for safe display/logging without exposing full digits or group IDs.
+ */
+export function maskContactPhone(raw: string | null | undefined): string {
+  const val = String(raw || '').trim();
+  if (!val) return '';
+  if (val.includes('@g.us')) return '[GRUP_WA]';
+  const stripped = val.split(':')[0].split('@')[0];
+  const digits = stripped.replace(/\D/g, '');
+  if (digits.length >= 7) {
+    return `***${digits.slice(-3)}`;
+  }
+  if (/@(?:s\.whatsapp\.net|lid|c\.us)\b/i.test(val)) {
+    return '[REDACTED_JID]';
+  }
+  return redactJournalText(val);
+}
+
+/**
+ * Masks senderName so unnamed contacts or phone/JID pushNames never expose raw numbers/group IDs.
+ */
+export function maskSenderDisplayName(
+  name: string | null | undefined,
+  fallbackKey?: string | null
+): string {
+  const raw = String(name || '').trim();
+  const fb = String(fallbackKey || '').trim();
+  if (!raw || raw.toLowerCase() === 'necunoscut' || raw.toLowerCase() === 'unknown') {
+    if (!raw) {
+      return fb.includes('@g.us') ? 'Grup WhatsApp' : 'Contact anonim';
+    }
+  }
+  if (/[A-Za-z0-9_.:-]{3,60}@g\.us\b/i.test(raw) || (fb.includes('@g.us') && raw === fb)) {
+    return 'Grup WhatsApp';
+  }
+  if (/^(?:\+?\d[\d\s().-]{6,}|[A-Za-z0-9_.:-]+@(?:s\.whatsapp\.net|lid|c\.us))$/i.test(raw)) {
+    return 'Contact anonim';
+  }
+  if (fb && raw === fb) {
+    const fbDigits = fb.replace(/\D/g, '');
+    if (fbDigits.length >= 7 || fb.includes('@')) {
+      return fb.includes('@g.us') ? 'Grup WhatsApp' : 'Contact anonim';
+    }
+  }
+  const masked = redactJournalText(raw).trim();
+  if (!masked || masked === '[REDACTED_PHONE]' || masked === '[REDACTED_JID]') {
+    return 'Contact anonim';
+  }
+  return masked;
+}

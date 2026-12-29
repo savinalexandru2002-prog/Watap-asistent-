@@ -6,7 +6,6 @@ export async function authedFetch(url: string, options?: RequestInit): Promise<R
     const token = await auth.currentUser?.getIdToken();
     if (token) {
       headers.set('X-Firebase-Authorization', `Bearer ${token}`);
-      headers.set('Authorization', `Bearer ${token}`);
     }
   } catch {}
   if (!headers.has('X-Admin-Token')) {

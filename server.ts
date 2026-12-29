@@ -137,6 +137,8 @@ import {
   sanitizeNonSecretBackupValue,
   addOrUpdateContactFact,
   deleteContactMemory,
+  maskContactMemoryForDisplay,
+  resolveContactMemoryKey,
 } from './src/lib/memoryManager.ts';
 import {
   ClassroomDiscussionItem,
@@ -218,7 +220,13 @@ import {
   WEAK_VOICE_CHECK_DISCLAIMER,
   wasLastVoicePersistOk,
 } from './src/lib/voiceMatcher.ts';
-import { redactSecretsBeforeAi, redactBackupPii } from './src/lib/secretRedactor.ts';
+import {
+  redactSecretsBeforeAi,
+  redactBackupPii,
+  redactJournalText,
+  maskContactPhone,
+  maskSenderDisplayName,
+} from './src/lib/secretRedactor.ts';
 import {
   initClassroomExperiment,
   getExperimentStatus,
@@ -316,6 +324,55 @@ interface StagedTelegramRewrite {
 }
 
 const stagedTelegramRewrites = new Map<string, StagedTelegramRewrite>();
+const STAGED_TELEGRAM_REWRITES_KEY = 'staged_telegram_rewrites_v1';
+const STAGED_TELEGRAM_REWRITE_TTL_MS = 24 * 60 * 60_000;
+
+function persistStagedTelegramRewritesSyncAndDb(): void {
+  const cutoff = Date.now() - STAGED_TELEGRAM_REWRITE_TTL_MS;
+  for (const [k, rec] of stagedTelegramRewrites.entries()) {
+    const t = Date.parse(rec.stagedAt || '');
+    if (Number.isFinite(t) && t < cutoff) stagedTelegramRewrites.delete(k);
+  }
+  const list = Array.from(stagedTelegramRewrites.values());
+  try {
+    saveSafeLocalFallbackSnapshot(__dirname, STAGED_TELEGRAM_REWRITES_KEY, list);
+  } catch {}
+  void persistSettingWithLocalFallback(STAGED_TELEGRAM_REWRITES_KEY, JSON.stringify(list), list, STAGED_TELEGRAM_REWRITES_KEY).catch(() => {});
+}
+
+export async function initStagedTelegramRewrites(): Promise<void> {
+  try {
+    let parsed: any = null;
+    const raw = await getSetting(STAGED_TELEGRAM_REWRITES_KEY).catch(() => null);
+    if (raw) {
+      try {
+        parsed = JSON.parse(raw);
+      } catch {}
+    }
+    if (!Array.isArray(parsed)) {
+      const local = loadSafeLocalFallbackSnapshot<StagedTelegramRewrite[]>(__dirname, STAGED_TELEGRAM_REWRITES_KEY);
+      if (local.ok && Array.isArray(local.payload)) parsed = local.payload;
+    }
+    if (Array.isArray(parsed)) {
+      const cutoff = Date.now() - STAGED_TELEGRAM_REWRITE_TTL_MS;
+      for (const rec of parsed) {
+        if (rec && rec.id && rec.filePath) {
+          const t = Date.parse(rec.stagedAt || '');
+          if (!Number.isFinite(t) || t >= cutoff) {
+            if (!stagedTelegramRewrites.has(rec.id)) {
+              stagedTelegramRewrites.set(rec.id, rec);
+            }
+          }
+        }
+      }
+    }
+  } catch {}
+}
+
+export function clearStagedTelegramRewritesForTest(): void {
+  stagedTelegramRewrites.clear();
+}
+
 let telegramCodeBackupsHistory: TelegramCodeBackupRecord[] = [];
 let autonomousCycleFileBackups: Record<string, Array<{ relPath: string; existed: boolean; content: string | null }>> = {};
 let isWatchdogTickInFlight = false;
@@ -383,7 +440,7 @@ const waState: WhatsAppServerState = {
 };
 
 function addWaLog(msg: string) {
-  const safeMsg = redactSecretsBeforeAi(String(msg || ''));
+  const safeMsg = redactJournalText(String(msg || ''));
   const line = `[${new Date().toLocaleTimeString()}] ${safeMsg}`;
   waState.logs.unshift(line);
   if (waState.logs.length > 120) waState.logs.pop();
@@ -526,14 +583,22 @@ export interface DetailedWaLogItem {
 
 const detailedWaLogs: DetailedWaLogItem[] = [];
 
-function addDetailedWaLog(item: Omit<DetailedWaLogItem, 'id'>) {
-  const fullItem: DetailedWaLogItem = {
+export function maskDetailedWaLogForDisplay(item: DetailedWaLogItem): DetailedWaLogItem {
+  return {
+    ...item,
+    senderPhone: maskContactPhone(item.senderPhone || ''),
+    senderName: maskSenderDisplayName(item.senderName, item.senderPhone),
+    incomingText: redactJournalText(item.incomingText || ''),
+    replyText: item.replyText ? redactJournalText(item.replyText) : item.replyText,
+    reason: item.reason ? redactJournalText(item.reason) : item.reason,
+  };
+}
+
+export function addDetailedWaLog(item: Omit<DetailedWaLogItem, 'id'>) {
+  const fullItem: DetailedWaLogItem = maskDetailedWaLogForDisplay({
     id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     ...item,
-    incomingText: redactSecretsBeforeAi(item.incomingText || ''),
-    replyText: item.replyText ? redactSecretsBeforeAi(item.replyText) : item.replyText,
-    reason: item.reason ? redactSecretsBeforeAi(item.reason) : item.reason,
-  };
+  });
   detailedWaLogs.unshift(fullItem);
   if (detailedWaLogs.length > 300) detailedWaLogs.pop();
   setSetting('detailed_wa_logs', JSON.stringify(detailedWaLogs.slice(0, 100)))
@@ -614,8 +679,9 @@ export function maskPendingWaReply(item: PendingWaReply): PendingWaReply {
     ...item,
     remoteJid: redactBackupPii(item.remoteJid || ''),
     senderPhone: redactBackupPii(item.senderPhone || ''),
-    incomingText: redactBackupPii(redactSecretsBeforeAi(item.incomingText || '')),
-    proposedReply: redactBackupPii(redactSecretsBeforeAi(item.proposedReply || '')),
+    senderName: maskSenderDisplayName(item.senderName, item.senderPhone || item.remoteJid),
+    incomingText: redactJournalText(item.incomingText || ''),
+    proposedReply: redactJournalText(item.proposedReply || ''),
   };
 }
 
@@ -639,11 +705,12 @@ function enqueuePendingWaReply(raw: PendingWaReply): PendingWaReply {
 }
 
 export function zrokBasicAuthMiddleware(req: Request, res: Response, next: () => void): void {
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
   if (req.path === '/api/health') {
     next();
     return;
   }
-  if (!hasConfiguredZrokBasicAuth() || !isTunnelProxiedRequest(req.headers as Record<string, string | string[] | undefined>)) {
+  if (!hasConfiguredZrokBasicAuth()) {
     next();
     return;
   }
@@ -1297,9 +1364,10 @@ async function initWhatsAppSocket() {
         waState.connectedAt = new Date().toISOString();
 
         const jid = sock.user?.id || '';
-        waState.userPhone = jid.split(':')[0] || OWNER_PHONE || null;
+        waState.userPhone = jid.split(':')[0].split('@')[0] || OWNER_PHONE || null;
         waState.userName = sock.user?.name || 'Alexandru';
 
+        invalidateUnifiedHealthSnapshot();
         ensureWhatsAppHeartbeat();
         backupCredsToDb().catch(() => {});
 
@@ -1307,6 +1375,7 @@ async function initWhatsAppSocket() {
       } else if (connection === 'close') {
         waState.sock = null;
         isSocketReadyForPairing = false;
+        invalidateUnifiedHealthSnapshot();
         const statusCode =
           (lastDisconnect?.error as any)?.output?.statusCode ??
           Number((lastDisconnect?.error as any)?.data?.attrs?.code || 0);
@@ -1433,7 +1502,7 @@ async function initWhatsAppSocket() {
           ''
         ).trim();
 
-        const senderName = m.pushName || (m.key.fromMe ? 'Alexandru (Test)' : 'Prieten');
+        const rawPushName = m.pushName || (m.key.fromMe ? 'Alexandru (Test)' : '');
         const isGroup = remoteJid.endsWith('@g.us');
         const ownPhoneDigits = (sock.user?.id || waState.userPhone || OWNER_PHONE || '').split(':')[0].split('@')[0].replace(/\D/g, '');
         const ownLidDigits = String((sock.user as any)?.lid || '').split(':')[0].split('@')[0].replace(/\D/g, '');
@@ -1451,6 +1520,7 @@ async function initWhatsAppSocket() {
             }
           },
         });
+        const senderName = maskSenderDisplayName(rawPushName, senderPhone || remoteJid);
 
         const aiSettings = await getAiSettings().catch(() => DEFAULT_AI_SETTINGS);
         const vipList = await getVipContacts().catch(() => DEFAULT_VIP_CONTACTS);
@@ -2890,11 +2960,15 @@ async function runHourlyTotalSystemVerificationAndTest(): Promise<SystemVerifica
   });
 
   // Un singur scor de sănătate calculat în tot sistemul (din getHonestSystemHealth; watchdogul adaugă 0 puncte fixe)
-  const honestHealth = await getHonestSystemHealth();
+  invalidateUnifiedHealthSnapshot();
+  const honestHealth = await getHonestSystemHealth({ force: true });
   const healthScore = honestHealth.score;
   const overallStatus = honestHealth.overallStatus;
+  dbOk = honestHealth.subsystems.database.ok;
+  dbLatency = honestHealth.subsystems.database.latencyMs;
+  dbCount = honestHealth.subsystems.database.totalMessages;
 
-  const summary = `Verificare reală finalizată: scor ${healthScore}/100 (${overallStatus}). Cloud SQL: ${dbOk ? 'OK' : 'indisponibil'}, WhatsApp: ${waState.status}, AI testat: ${aiOk ? testedEngines.join(', ') : 'eșuat/indisponibil'}, imagini: ${imageOk ? `${imageCountFound} găsite` : 'eșuat'}, watchdog: ${watchdogOk ? 'verificat' : 'neverificat (0p)'}.`;
+  const summary = `Verificare reală finalizată: scor ${healthScore}/100 (${overallStatus}) [${honestHealth.checkedAtRo}]. Cloud SQL: ${dbOk ? `OK (${dbLatency}ms, ${dbCount} mesaje)` : 'indisponibil'}, WhatsApp: ${honestHealth.subsystems.whatsapp.status}, AI testat: ${aiOk ? testedEngines.join(', ') : 'eșuat/indisponibil'}, imagini: ${imageOk ? `${imageCountFound} găsite` : 'eșuat'}, watchdog: ${watchdogOk ? 'verificat' : 'neverificat (0p)'}.`;
 
   const report: SystemVerificationReport = {
     id: `verify-${Date.now()}`,
@@ -2908,15 +2982,17 @@ async function runHourlyTotalSystemVerificationAndTest(): Promise<SystemVerifica
         ok: dbOk,
         latencyMs: dbLatency,
         messageCount: dbCount,
-        details: dbDetails,
+        details: dbOk
+          ? `Cloud SQL conectat (${dbLatency}ms latență, ${dbCount} mesaje stocate)`
+          : 'Baza de date Cloud SQL nu a răspuns la ping',
       },
       whatsapp: {
         status: waState.status,
-        userPhone: waState.userPhone,
-        userName: waState.userName,
+        userPhone: honestHealth.subsystems.whatsapp.userPhone,
+        userName: honestHealth.subsystems.whatsapp.userName,
         pairingReady: Boolean(waState.sock),
         qrReady: Boolean(waState.qrCodeUrl),
-        details: waDetails,
+        details: honestHealth.subsystems.whatsapp.status,
       },
       aiCouncilAndMuse: {
         ok: aiOk,
@@ -2951,7 +3027,7 @@ async function runHourlyTotalSystemVerificationAndTest(): Promise<SystemVerifica
   latestVerificationReport = report;
   verificationHistory.unshift(report);
   if (verificationHistory.length > 24) verificationHistory.pop();
-  addWaLog(`Verificare totală orară completată: Scor ${healthScore}/100 (${overallStatus}).`);
+  addWaLog(`Verificare totală orară completată: Scor ${healthScore}/100 (${overallStatus}) la ${honestHealth.checkedAtRo}.`);
   return report;
   } finally {
     isVerificationRunning = false;
@@ -2968,35 +3044,131 @@ export interface SubsystemHealthLight {
 export interface HonestHealthReport {
   score: number;
   overallStatus: 'OPTIMAL' | 'DEGRADED' | 'CRITICAL';
+  breakdown: {
+    whatsapp: { points: number; max: number };
+    database: { points: number; max: number };
+    ai: { points: number; max: number };
+    zrok: { points: number; max: number };
+  };
   subsystems: {
-    whatsapp: SubsystemHealthLight & { status: string; connected: boolean; points: number; max: number };
-    database: SubsystemHealthLight & { status: string; ok: boolean; latencyMs: number | null; points: number; max: number };
+    whatsapp: SubsystemHealthLight & {
+      status: string;
+      rawStatus: string;
+      connected: boolean;
+      isRegistered: boolean;
+      userPhone: string | null;
+      userName: string | null;
+      points: number;
+      max: number;
+    };
+    database: SubsystemHealthLight & {
+      status: string;
+      ok: boolean;
+      latencyMs: number | null;
+      totalMessages: number;
+      points: number;
+      max: number;
+    };
     ai: SubsystemHealthLight & { status: string; ready: boolean; configuredCount: number; points: number; max: number };
     zrok: SubsystemHealthLight & { status: string; isRunning: boolean; url: string | null; points: number; max: number };
   };
   reallyConfiguredAis: string[];
   checkedAt: string;
+  checkedAtRo: string;
 }
 
-export async function getHonestSystemHealth(): Promise<HonestHealthReport> {
-  const isWaConnected = waState.status === 'connected';
+export function formatBucharestTimeHms(date: Date = new Date()): string {
+  try {
+    return new Intl.DateTimeFormat('ro-RO', {
+      timeZone: 'Europe/Bucharest',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(11, 19);
+  }
+}
+
+const UNIFIED_HEALTH_CACHE_TTL_MS = 2500;
+let unifiedHealthSnapshotCache: { report: HonestHealthReport; atMs: number; key: string } | null = null;
+let unifiedHealthInFlight: Promise<HonestHealthReport> | null = null;
+
+export function invalidateUnifiedHealthSnapshot(): void {
+  unifiedHealthSnapshotCache = null;
+}
+
+function getUnifiedWaStateKey(): string {
+  return `${waState.status}|${waState.userPhone || ''}|${Boolean(waState.qrCodeUrl)}|${Boolean(waState.pairingCode)}`;
+}
+
+export function buildUnifiedWhatsAppStatus(healthSnapshot?: HonestHealthReport | null) {
+  const now = new Date();
+  const checkedAt = healthSnapshot?.checkedAt || now.toISOString();
+  const checkedAtRo = healthSnapshot?.checkedAtRo || formatBucharestTimeHms(now);
+  const isConnected = waState.status === 'connected';
+  const cleanPhone = waState.userPhone ? String(waState.userPhone).split(':')[0].split('@')[0] : null;
+  const isRegistered =
+    isConnected ||
+    Boolean((waState.sock as any)?.authState?.creds?.registered) ||
+    fs.existsSync(path.join(AUTH_DIR, 'creds.json'));
+  const isConnecting = waState.status === 'connecting' || waState.status === 'reconnecting';
+  const statusLabel = isConnected
+    ? `Conectat (${cleanPhone ? `+${cleanPhone}` : 'activ'})`
+    : waState.qrCodeUrl || waState.pairingCode
+    ? 'Așteaptă QR / Cod asociere'
+    : isConnecting
+    ? isRegistered
+      ? 'Se reconectează...'
+      : 'Se conectează...'
+    : isRegistered
+    ? 'Sesiune Salvată (Standby)'
+    : 'Neasociat';
+
+  return {
+    isConnected,
+    status: waState.status,
+    statusLabel,
+    isRegistered,
+    connectionMethod: waState.connectionMethod,
+    qrCodeUrl: waState.qrCodeUrl,
+    pairingCode: waState.pairingCode,
+    pairingPhone: waState.pairingPhone,
+    userPhone: cleanPhone,
+    userName: waState.userName,
+    connectedAt: waState.connectedAt,
+    checkedAt,
+    checkedAtRo,
+    logs: waState.logs.map((line) => redactJournalText(line)),
+  };
+}
+
+export function setWaRuntimeStateForTest(patch: Partial<WhatsAppServerState>): void {
+  Object.assign(waState, patch);
+  invalidateUnifiedHealthSnapshot();
+}
+
+async function computeHonestSystemHealthSnapshot(): Promise<HonestHealthReport> {
+  const snapWa = buildUnifiedWhatsAppStatus();
+  const isWaConnected = snapWa.isConnected;
   const isWaStandby = Boolean(
     waState.qrCodeUrl || waState.pairingCode || waState.status === 'connecting' || waState.status === 'reconnecting'
   );
   const waPoints = isWaConnected ? 25 : 0;
   const waLight: 'green' | 'yellow' | 'red' = isWaConnected ? 'green' : isWaStandby ? 'yellow' : 'red';
-  const waStatus = isWaConnected
-    ? `Conectat (${waState.userPhone ? `+${waState.userPhone}` : 'activ'})`
-    : isWaStandby
-    ? 'Neconectat (QR / Cod asociere)'
-    : 'Deconectat';
+  const waStatus = snapWa.statusLabel;
 
   let dbOk = false;
   let dbLatency: number | null = null;
+  let dbTotalMessages = 0;
   try {
     const ping = await pingDatabase();
     dbOk = ping.ok;
     dbLatency = ping.latencyMs;
+    if (dbOk) {
+      dbTotalMessages = await countWaMessages().catch(() => 0);
+    }
   } catch {
     dbOk = false;
   }
@@ -3027,6 +3199,8 @@ export async function getHonestSystemHealth(): Promise<HonestHealthReport> {
   if (process.env.PERPLEXITY_API_KEY) reallyConfiguredAis.push('Perplexity Sonar');
   if (process.env.DASHSCOPE_API_KEY) reallyConfiguredAis.push('Alibaba Qwen');
   if (process.env.COHERE_API_KEY) reallyConfiguredAis.push('Cohere');
+  if (process.env.NVIDIA_API_KEY) reallyConfiguredAis.push('NVIDIA NIM');
+  if (process.env.ZAI_API_KEY) reallyConfiguredAis.push('Z.ai (Zhipu GLM)');
   if (process.env.OLLAMA_HOST) reallyConfiguredAis.push('Ollama Local');
   if (process.env.MUSE_API_KEY || process.env.META_MUSE_TOKEN) reallyConfiguredAis.push('Muse AI');
 
@@ -3059,18 +3233,28 @@ export async function getHonestSystemHealth(): Promise<HonestHealthReport> {
   let zrokUrl: string | null = null;
   let zrokProvider = 'standby';
   let zrokError: string | null = null;
+  let zrokStoppedByOwner = false;
+  let zrokStatusLabel: string | null = null;
   try {
     const zrokSnap = await getZrokStatus();
     isZrokRunning = Boolean(zrokSnap?.isRunning);
     zrokUrl = zrokSnap?.publicUrl || null;
     zrokProvider = zrokSnap?.tunnelProvider || (isZrokRunning ? 'zrok' : 'standby');
     zrokError = zrokSnap?.error || null;
+    zrokStoppedByOwner = Boolean(zrokSnap?.stoppedByOwner);
+    zrokStatusLabel = zrokSnap?.statusLabel || null;
   } catch {}
 
   const zrokPoints = isZrokRunning ? 20 : 0;
-  const zrokLight: 'green' | 'yellow' | 'red' = isZrokRunning ? 'green' : zrokError ? 'red' : 'yellow';
+  const zrokLight: 'green' | 'yellow' | 'red' = isZrokRunning ? 'green' : zrokStoppedByOwner ? 'yellow' : zrokError ? 'red' : 'yellow';
   const safeZrokErr = zrokError ? sanitizeTunnelError(zrokError) : null;
-  const zrokStatusStr = isZrokRunning ? `Activ (${zrokProvider})` : safeZrokErr ? `Eroare (${safeZrokErr.slice(0, 45)})` : 'Oprit / Localhost';
+  const zrokStatusStr = isZrokRunning
+    ? `Activ (${zrokProvider})`
+    : zrokStoppedByOwner
+    ? zrokStatusLabel || 'Oprit de proprietar'
+    : safeZrokErr
+    ? `Eroare (${safeZrokErr.slice(0, 45)})`
+    : 'Oprit';
 
   const score = waPoints + dbPoints + aiPoints + zrokPoints;
   const overallStatus: 'OPTIMAL' | 'DEGRADED' | 'CRITICAL' =
@@ -3081,12 +3265,42 @@ export async function getHonestSystemHealth(): Promise<HonestHealthReport> {
   const emoji = (l: 'green' | 'yellow' | 'red'): '🟢' | '🟡' | '🔴' =>
     l === 'green' ? '🟢' : l === 'yellow' ? '🟡' : '🔴';
 
+  const now = new Date();
+  const checkedAt = now.toISOString();
+  const checkedAtRo = formatBucharestTimeHms(now);
+
   return {
     score,
     overallStatus,
+    breakdown: {
+      whatsapp: { points: waPoints, max: 25 },
+      database: { points: dbPoints, max: 30 },
+      ai: { points: aiPoints, max: 25 },
+      zrok: { points: zrokPoints, max: 20 },
+    },
     subsystems: {
-      whatsapp: { light: waLight, trafficEmoji: emoji(waLight), status: waStatus, connected: isWaConnected, points: waPoints, max: 25 },
-      database: { light: dbLight, trafficEmoji: emoji(dbLight), status: dbStatus, ok: dbOk, latencyMs: dbLatency, points: dbPoints, max: 30 },
+      whatsapp: {
+        light: waLight,
+        trafficEmoji: emoji(waLight),
+        status: waStatus,
+        rawStatus: waState.status,
+        connected: isWaConnected,
+        isRegistered: snapWa.isRegistered,
+        userPhone: snapWa.userPhone,
+        userName: snapWa.userName,
+        points: waPoints,
+        max: 25,
+      },
+      database: {
+        light: dbLight,
+        trafficEmoji: emoji(dbLight),
+        status: dbStatus,
+        ok: dbOk,
+        latencyMs: dbLatency,
+        totalMessages: dbTotalMessages,
+        points: dbPoints,
+        max: 30,
+      },
       ai: {
         light: aiLight,
         trafficEmoji: emoji(aiLight),
@@ -3105,8 +3319,36 @@ export async function getHonestSystemHealth(): Promise<HonestHealthReport> {
       zrok: { light: zrokLight, trafficEmoji: emoji(zrokLight), status: zrokStatusStr, isRunning: isZrokRunning, url: zrokUrl, points: zrokPoints, max: 20 },
     },
     reallyConfiguredAis,
-    checkedAt: new Date().toISOString(),
+    checkedAt,
+    checkedAtRo,
   };
+}
+
+export async function getHonestSystemHealth(options?: { force?: boolean }): Promise<HonestHealthReport> {
+  const curKey = getUnifiedWaStateKey();
+  if (
+    !options?.force &&
+    unifiedHealthSnapshotCache &&
+    unifiedHealthSnapshotCache.key === curKey &&
+    Date.now() - unifiedHealthSnapshotCache.atMs < UNIFIED_HEALTH_CACHE_TTL_MS
+  ) {
+    return unifiedHealthSnapshotCache.report;
+  }
+  if (!options?.force && unifiedHealthInFlight) {
+    return unifiedHealthInFlight;
+  }
+  const runPromise = computeHonestSystemHealthSnapshot()
+    .then((report) => {
+      unifiedHealthSnapshotCache = { report, atMs: Date.now(), key: getUnifiedWaStateKey() };
+      return report;
+    })
+    .finally(() => {
+      if (unifiedHealthInFlight === runPromise) {
+        unifiedHealthInFlight = null;
+      }
+    });
+  unifiedHealthInFlight = runPromise;
+  return runPromise;
 }
 
 export interface DailyJournalEntry {
@@ -3373,6 +3615,7 @@ async function loadAutonomousPersistedState() {
       const localTg = loadSafeLocalFallbackSnapshot<TelegramCodeBackupRecord[]>(__dirname, 'telegram_code_backups_history');
       if (localTg.ok && Array.isArray(localTg.payload)) telegramCodeBackupsHistory = localTg.payload.slice(0, 15);
     }
+    await initStagedTelegramRewrites().catch(() => {});
 
     const rawCycleBackups = await getSetting('autonomous_cycle_backups_map');
     if (rawCycleBackups) {
@@ -3455,17 +3698,18 @@ async function loadAutonomousPersistedState() {
           if (item?.phone) {
             contactMemoriesMap.set(item.phone, {
               ...item,
-              summary: item.summary ? redactSecretsBeforeAi(String(item.summary)) : '',
+              name: maskSenderDisplayName(item.name, item.phone),
+              summary: item.summary ? redactJournalText(String(item.summary)) : '',
               recentMessages: Array.isArray(item.recentMessages)
                 ? item.recentMessages.map((t: any) => ({
                     ...t,
-                    text: redactSecretsBeforeAi(String(t?.text || '')),
+                    text: redactJournalText(String(t?.text || '')),
                   }))
                 : [],
               facts: Array.isArray(item.facts)
                 ? item.facts.map((f: any) => ({
                     ...f,
-                    value: redactSecretsBeforeAi(String(f?.value || '')),
+                    value: redactJournalText(String(f?.value || '')),
                   }))
                 : [],
             });
@@ -3479,12 +3723,12 @@ async function loadAutonomousPersistedState() {
       const parsed = JSON.parse(rawTgMem);
       if (parsed && typeof parsed === 'object') {
         telegramOwnerMemory = {
-          chatId: parsed.chatId || 'owner',
-          summary: parsed.summary ? redactSecretsBeforeAi(String(parsed.summary)) : '',
+          chatId: maskContactPhone(parsed.chatId || 'owner') || 'owner',
+          summary: parsed.summary ? redactJournalText(String(parsed.summary)) : '',
           recentMessages: Array.isArray(parsed.recentMessages)
             ? parsed.recentMessages.map((t: any) => ({
                 ...t,
-                text: redactSecretsBeforeAi(String(t?.text || '')),
+                text: redactJournalText(String(t?.text || '')),
               }))
             : [],
           lastInteractionAt: parsed.lastInteractionAt || '',
@@ -3539,7 +3783,7 @@ async function loadAutonomousPersistedState() {
       const arr = JSON.parse(rawDetailed);
       if (Array.isArray(arr)) {
         detailedWaLogs.length = 0;
-        detailedWaLogs.push(...arr);
+        detailedWaLogs.push(...arr.map((entry: DetailedWaLogItem) => maskDetailedWaLogForDisplay(entry)));
       }
     }
 
@@ -4166,34 +4410,6 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
     throw pauseErr;
   }
 
-  latestAutonomousCycle = cycle;
-  autonomousCyclesHistory.unshift(cycle);
-  if (autonomousCyclesHistory.length > 30) autonomousCyclesHistory.pop();
-
-  const journalEntry: DailyJournalEntry = {
-    dateKey: reservation.todayKey,
-    runAt: runAtIso,
-    cycleId: cycle.id,
-    healthScore: health.score,
-    overallStatus: health.overallStatus,
-    githubChecked: Boolean(githubCheck.ok),
-    githubCommitSha: githubCheck.sha || undefined,
-    githubHasUpdate: githubIsNewer,
-    proposalSummary: cleanPropSummary,
-    whatChanges: cleanPropWhat,
-    why: cleanPropWhy,
-    filesTouched: parsedProp.filesTouched,
-    riskLevel: parsedProp.riskLevel,
-    remyVerdict: remyVerdictType,
-    testsRun: preTestsRun,
-    testsPassed: preApprovalPassed,
-    approvalStatus,
-    consecutiveGoodDays,
-    notes: isManual ? 'Rulare manuală din dashboard' : 'Rulare automată zilnică 08:00',
-  };
-  dailyJournal.unshift(journalEntry);
-  if (dailyJournal.length > 60) dailyJournal.pop();
-
   // Discuție per AI în Clasa AI: doar răspunsurile reale ale AI-urilor care au răspuns (fără comentarii inventate)
   const respondedProposers = council.proposerResults.filter((r) => r.ok && r.text);
   respondedProposers.forEach((member, idx) => {
@@ -4241,6 +4457,42 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
     proof: preTestsRun.join(', '),
   });
 
+  if (pauseAbort.signal.aborted || !getBauStatusSnapshot().enabled) {
+    lastAutonomousRunDate = prevRunDate;
+    const pauseErr: any = new Error('Ciclul autonom a fost oprit chiar înainte de salvare — Bau este pe Pauză.');
+    pauseErr.status = 409;
+    pauseErr.aborted = true;
+    throw pauseErr;
+  }
+
+  latestAutonomousCycle = cycle;
+  autonomousCyclesHistory.unshift(cycle);
+  if (autonomousCyclesHistory.length > 30) autonomousCyclesHistory.pop();
+
+  const journalEntry: DailyJournalEntry = {
+    dateKey: reservation.todayKey,
+    runAt: runAtIso,
+    cycleId: cycle.id,
+    healthScore: health.score,
+    overallStatus: health.overallStatus,
+    githubChecked: Boolean(githubCheck.ok),
+    githubCommitSha: githubCheck.sha || undefined,
+    githubHasUpdate: githubIsNewer,
+    proposalSummary: cleanPropSummary,
+    whatChanges: cleanPropWhat,
+    why: cleanPropWhy,
+    filesTouched: parsedProp.filesTouched,
+    riskLevel: parsedProp.riskLevel,
+    remyVerdict: remyVerdictType,
+    testsRun: preTestsRun,
+    testsPassed: preApprovalPassed,
+    approvalStatus,
+    consecutiveGoodDays,
+    notes: isManual ? 'Rulare manuală din dashboard' : 'Rulare automată zilnică 08:00',
+  };
+  dailyJournal.unshift(journalEntry);
+  if (dailyJournal.length > 60) dailyJournal.pop();
+
   const [pCycle, pHistory, pJournal, pClassroom] = await Promise.all([
     persistSettingWithLocalFallback('autonomous_daily_cycle', JSON.stringify(cycle), cycle, 'autonomous_daily_cycle'),
     persistSettingWithLocalFallback('autonomous_cycles_history', JSON.stringify(autonomousCyclesHistory), autonomousCyclesHistory, 'autonomous_cycles_history'),
@@ -4252,6 +4504,10 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
   }
 
   addWaLog(`🤖 Ciclul zilnic (Remy: ${remyStatus}/${remyVerdictType}, Apeluri Consiliu: ${aiCallsThisCycle}, GitHub nou: ${githubIsNewer ? 'DA' : 'NU'}) — Status: ${approvalStatus}, Sănătate ${health.score}/100.`);
+
+  if (pauseAbort.signal.aborted || !getBauStatusSnapshot().enabled) {
+    return cycle;
+  }
 
   telegramManager
     .sendCycleApprovalNotification({
@@ -4281,7 +4537,7 @@ Dă verdictul cinstit (VERDICT: APROB / VERDICT: RESPING / VERDICT: NEVERIFICAT)
   }
 }
 
-async function approveAutonomousProposalShared(
+export async function approveAutonomousProposalShared(
   cycleId?: string,
   stagedConfirmationId?: string
 ): Promise<{
@@ -4292,6 +4548,7 @@ async function approveAutonomousProposalShared(
   rolledBack?: boolean;
   requiresSeparateConfirmation?: boolean;
   confirmationId?: string;
+  summary?: string;
 }> {
   const targetCycle = cycleId
     ? autonomousCyclesHistory.find((c) => c.id === cycleId) || (latestAutonomousCycle?.id === cycleId ? latestAutonomousCycle : null)
@@ -4337,15 +4594,23 @@ async function approveAutonomousProposalShared(
   );
   const patch = targetCycle.teamProposal.safePatch;
   const proposalDescription = targetCycle.teamProposal.taskSummary || 'Modificare propusă Bau';
+  const providedConfId = stagedConfirmationId ? String(stagedConfirmationId).trim() : '';
   const safetyCheck = validateBauActionSafety({
     actionType: 'apply_patch',
     targetPaths: filesToBackup,
     description: proposalDescription,
     codeContent: patch?.replace || '',
     workspaceRoot: __dirname,
-    stagedConfirmationId,
+    stagedConfirmationId: providedConfId || undefined,
   });
   if (!safetyCheck.allowed) {
+    if (providedConfId) {
+      return {
+        ok: false,
+        requiresSeparateConfirmation: true,
+        error: 'Confirmare separată respinsă: confirmationId invalid, neconfirmat, expirat sau nu corespunde propunerii.',
+      };
+    }
     const staged = stageProtectedZoneConfirmation({
       actionType: 'apply_patch',
       targetPaths: filesToBackup,
@@ -4358,6 +4623,7 @@ async function approveAutonomousProposalShared(
       ok: false,
       requiresSeparateConfirmation: Boolean(staged.required),
       confirmationId: staged.record?.id,
+      summary: staged.record?.summary,
       error: safetyCheck.reason || 'Acțiunea atinge o zonă protejată fără aprobare separată.',
     };
   }
@@ -4605,7 +4871,7 @@ async function rollbackAutonomousProposalShared(
   if (targetCycle) {
     const persistedBackups = autonomousCycleFileBackups[targetCycle.id];
     if (Array.isArray(persistedBackups) && persistedBackups.length > 0) {
-      restoreConfinedFileBackup(__dirname, persistedBackups);
+      restoreConfinedFileBackup(__dirname, persistedBackups, { allowConfirmedProtected: true });
     }
     targetCycle.rolledBack = true;
     targetCycle.applied = false;
@@ -5211,6 +5477,838 @@ backgroundTimers.push(setInterval(async () => {
 }, 10_000));
 }
 
+export function registerUnifiedStatusRoutes(app: express.Express, authMiddleware: express.RequestHandler): void {
+  // Full system health snapshot: owner-only (uses single unified cached snapshot)
+  app.get('/api/system/health', authMiddleware, async (_req, res) => {
+    const health = await getHonestSystemHealth();
+    res.json({
+      ok: health.score >= 50,
+      success: true,
+      status: health.overallStatus,
+      healthScore: health.score,
+      breakdown: health.breakdown,
+      uptimeSeconds: Math.floor(process.uptime()),
+      subsystems: health.subsystems,
+      whatsapp: buildUnifiedWhatsAppStatus(health),
+      database: health.subsystems.database,
+      checkedAt: health.checkedAt,
+      checkedAtRo: health.checkedAtRo,
+      time: health.checkedAt,
+    });
+  });
+
+  app.get('/api/system/daily-summary', authMiddleware, async (_req, res) => {
+    try {
+      const health = await getHonestSystemHealth();
+      const waSnap = buildUnifiedWhatsAppStatus(health);
+      const vips = await getVipContacts();
+      const todayKey = getBucharestDateKey();
+      const todayLogs = detailedWaLogs.filter((l) => getBucharestDateKey(new Date(l.timestamp)) === todayKey);
+      const repliedCount = todayLogs.filter((l) => l.action === 'replied').length;
+      const ignoredCount = todayLogs.filter((l) => l.action === 'ignored' || l.action === 'quiet_hours_ignored').length;
+      const antispamCount = todayLogs.filter((l) => l.action === 'antispam_blocked').length;
+
+      const summary = {
+        date: new Date().toLocaleDateString('ro-RO', {
+          timeZone: 'Europe/Bucharest',
+          weekday: 'long',
+          year: 'numeric',
+          month: 'long',
+          day: 'numeric',
+        }),
+        healthScore: health.score,
+        healthStatus: health.overallStatus,
+        breakdown: health.breakdown,
+        checkedAt: health.checkedAt,
+        checkedAtRo: health.checkedAtRo,
+        activeAis: health.reallyConfiguredAis,
+        whatsappStatus: waSnap.status,
+        whatsappStatusLabel: waSnap.statusLabel,
+        whatsapp: waSnap,
+        database: health.subsystems.database,
+        stats: {
+          totalInteractionsToday: todayLogs.length,
+          repliedCount,
+          ignoredCount,
+          antispamCount,
+          vipCount: vips.filter((v) => v.active).length,
+          totalMessages: health.subsystems.database.totalMessages,
+          dbLatencyMs: health.subsystems.database.latencyMs,
+        },
+        lastRemyVerdict: latestAutonomousCycle ? latestAutonomousCycle.remyVerdict.verdict : 'În așteptare ciclu 08:00',
+        lastRemyExplanation: latestAutonomousCycle ? latestAutonomousCycle.remyVerdict.explanation : 'Ciclul zilnic rulează automat la ora 08:00.',
+        summaryText: `Astăzi Alexia a procesat ${todayLogs.length} interacțiuni WhatsApp (${repliedCount} răspunsuri trimise, ${ignoredCount} ignorate conform regulilor VIP/ore de liniște, ${antispamCount} filtrate anti-spam). Sănătatea sistemului este calculată cinstit la ${health.score}/100 (WA ${health.subsystems.whatsapp.points}/25 · DB ${health.subsystems.database.points}/30 · AI ${health.subsystems.ai.points}/25 · Tunel ${health.subsystems.zrok.points}/20) [citit ${health.checkedAtRo}]. Ultimul verdict al lui Remy: ${latestAutonomousCycle?.remyVerdict?.verdict || 'NEVERIFICAT'}.`,
+      };
+
+      res.json({ success: true, summary });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message });
+    }
+  });
+
+  app.get('/api/cd/status', authMiddleware, async (_req, res) => {
+    const uptimeSeconds = Math.round(process.uptime());
+    const memoryUsageMb = Math.round(process.memoryUsage().heapUsed / (1024 * 1024));
+    const health = await getHonestSystemHealth();
+    const waSnap = buildUnifiedWhatsAppStatus(health);
+    res.json({
+      success: true,
+      mode: 'AUTONOMOUS_SELF_HEALING',
+      healthScore: health.score,
+      overallStatus: health.overallStatus,
+      breakdown: health.breakdown,
+      checkedAt: health.checkedAt,
+      checkedAtRo: health.checkedAtRo,
+      whatsapp: waSnap,
+      database: health.subsystems.database,
+      health,
+      memoryUsageMb,
+      uptimeSeconds,
+      autoHealCount: autoHealHistory.length,
+      lastHealAt: lastAutoRepairTime,
+      keepAlive: {
+        enabled: true,
+        intervalSeconds: 240,
+        cyclesCompleted: Math.max(1, Math.floor(uptimeSeconds / 240)),
+        dynamicAdjustmentNotice: 'Keep-Alive activ în procesul serverului curent.',
+      },
+      participatingEngines: health.reallyConfiguredAis,
+      recentReports: autoHealHistory.slice(0, 5),
+      autoHealLogs: autoHealHistory.slice(0, 15).map((h) => ({
+        id: h.id,
+        time: new Date(h.timestamp).toLocaleTimeString('ro-RO'),
+        status: h.status === 'REPAIRED' ? 'SUCCESS' : h.status,
+        action: `${h.subsystem}: ${h.diagnosis}`,
+      })),
+    });
+  });
+
+  app.get('/api/whatsapp/status', authMiddleware, async (req, res) => {
+    if (waState.status === 'disconnected' && !waState.sock && !isInitializingWhatsApp && process.env.ALEXIA_NO_AUTO_START !== '1') {
+      initWhatsAppSocket().catch(() => {});
+    }
+    const quickSnap = buildUnifiedWhatsAppStatus();
+    if (!quickSnap.isConnected && !waState.qrCodeUrl && !waState.pairingCode && !quickSnap.isRegistered && req.query?.wait === '1') {
+      await waitForSocketReadyForPairing(1500);
+    }
+    const health = await getHonestSystemHealth().catch(() => null);
+    res.json(buildUnifiedWhatsAppStatus(health));
+  });
+
+  app.get('/api/cloudsql/stats', authMiddleware, async (_req, res) => {
+    try {
+      const health = await getHonestSystemHealth();
+      const db = health.subsystems.database;
+      if (!db.ok) {
+        return res.status(503).json({
+          success: false,
+          connected: false,
+          status: 'OFFLINE',
+          latencyMs: null,
+          totalMessages: 0,
+          totalPersistedMessages: 0,
+          uptimeSeconds: Math.round(process.uptime()),
+          lastHeartbeat: health.checkedAt,
+          checkedAt: health.checkedAt,
+          checkedAtRo: health.checkedAtRo,
+          host: process.env.SQL_HOST || 'localhost',
+          database: process.env.SQL_DB_NAME || 'whatsomni',
+          error: 'Database unavailable',
+        });
+      }
+      res.json({
+        success: true,
+        connected: true,
+        status: 'ONLINE',
+        latencyMs: db.latencyMs,
+        totalMessages: db.totalMessages,
+        totalPersistedMessages: db.totalMessages,
+        uptimeSeconds: Math.round(process.uptime()),
+        lastHeartbeat: health.checkedAt,
+        checkedAt: health.checkedAt,
+        checkedAtRo: health.checkedAtRo,
+        host: process.env.SQL_HOST || 'localhost',
+        database: process.env.SQL_DB_NAME || 'whatsomni',
+      });
+    } catch (e: any) {
+      res.status(503).json({
+        success: false,
+        connected: false,
+        status: 'OFFLINE',
+        latencyMs: null,
+        totalMessages: 0,
+        totalPersistedMessages: 0,
+        uptimeSeconds: Math.round(process.uptime()),
+        lastHeartbeat: null,
+        checkedAt: new Date().toISOString(),
+        checkedAtRo: formatBucharestTimeHms(),
+        host: process.env.SQL_HOST || 'localhost',
+        database: process.env.SQL_DB_NAME || 'whatsomni',
+        error: e?.message || 'Database unavailable',
+      });
+    }
+  });
+}
+
+export function registerTelegramRoutes(app: express.Express, authMiddleware: express.RequestHandler) {
+  app.get('/api/telegram/status', authMiddleware, (_req, res) => {
+    res.json({ success: true, telegram: telegramManager.getStatus() });
+  });
+
+  app.post('/api/telegram/toggle', authMiddleware, async (req, res) => {
+    try {
+      const current = telegramManager.getStatus();
+      const nextEnabled = req.body?.enabled !== undefined ? Boolean(req.body.enabled) : !current.enabledByAdmin;
+      const updated = await telegramManager.setEnabledByAdmin(nextEnabled);
+      res.json({ success: true, telegram: updated });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || 'Eroare la comutarea Telegram.' });
+    }
+  });
+
+  app.post('/api/telegram/set-owner', authMiddleware, async (req, res) => {
+    try {
+      const chatId = req.body?.chatId ? String(req.body.chatId).trim() : null;
+      const updated = await telegramManager.setOwnerChatIdAdmin(chatId);
+      res.json({ success: true, telegram: updated });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || 'Eroare la salvarea Chat ID proprietar.' });
+    }
+  });
+
+  app.post('/api/telegram/pairing-code', authMiddleware, (_req, res) => {
+    try {
+      const pairing = telegramManager.generateOwnerPairingCode();
+      res.json({ success: true, ...pairing });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || 'Eroare generare cod asociere Telegram.' });
+    }
+  });
+
+  app.get('/api/telegram/logs', authMiddleware, (req, res) => {
+    const search = String(req.query.search || '');
+    const sender = String(req.query.sender || '');
+    const action = String(req.query.action || '');
+    const date = String(req.query.date || '');
+    const logs = telegramManager.getLogs({ search, sender, action, date });
+    res.json({ success: true, logs, total: logs.length });
+  });
+}
+
+export function registerZrokRoutes(
+  app: express.Express,
+  authMiddleware: express.RequestHandler,
+  getPort: () => number = () => Number(process.env.PORT || 3000)
+) {
+  app.get('/api/zrok/status', authMiddleware, async (_req, res) => {
+    try {
+      const status = await getZrokStatus();
+      res.json({ success: true, status });
+    } catch (e: any) {
+      res.status(503).json({
+        success: false,
+        status: {
+          binaryInstalled: false,
+          version: null,
+          isEnabled: false,
+          isRunning: false,
+          tunnelState: 'eroare',
+          statusLabel: 'Eroare',
+          stoppedByOwner: false,
+          stoppedAtRo: null,
+          authPaused: false,
+          errorCode: null,
+          errorAtRo: null,
+          publicUrl: null,
+          tunnelProvider: 'zrok',
+          fallbackNotice: null,
+          customName: 'whatsomni',
+          autoStart: false,
+          hasToken: false,
+          maskedToken: null,
+          hasBasicAuth: false,
+          error: sanitizeTunnelError(e?.message || 'Zrok status unavailable'),
+          logs: [],
+        },
+        error: sanitizeTunnelError(e?.message || 'Zrok status unavailable'),
+      });
+    }
+  });
+
+  app.post('/api/zrok/enable', authMiddleware, async (req, res) => {
+    try {
+      const { token } = req.body || {};
+      const status = await enableZrok(token, undefined, { fallbackPort: Number(getPort()) });
+      res.json({ success: true, status });
+    } catch (e: any) {
+      res.status(500).json({ error: sanitizeTunnelError(e?.message || 'Error enabling zrok') });
+    }
+  });
+
+  app.post('/api/zrok/disable', authMiddleware, async (_req, res) => {
+    try {
+      const status = await disableZrok();
+      res.json({ success: true, status });
+    } catch (e: any) {
+      res.status(500).json({ error: sanitizeTunnelError(e?.message || 'Error disabling zrok') });
+    }
+  });
+
+  app.post('/api/zrok/start', authMiddleware, async (req, res) => {
+    try {
+      const status = await startZrokTunnel(Number(getPort()), req.body || {});
+      res.json({ success: true, status });
+    } catch (e: any) {
+      const msg = sanitizeTunnelError(e?.message || 'Error starting zrok');
+      const code = /Basic Auth invalid|Format Basic Auth invalid/i.test(String(e?.message || '')) ? 400 : 500;
+      res.status(code).json({ error: msg });
+    }
+  });
+
+  app.post('/api/zrok/stop', authMiddleware, async (_req, res) => {
+    try {
+      const status = await stopZrokTunnel();
+      res.json({ success: true, status });
+    } catch (e: any) {
+      res.status(500).json({ error: sanitizeTunnelError(e?.message || 'Error stopping zrok') });
+    }
+  });
+
+  app.post('/api/zrok/preferences', authMiddleware, async (req, res) => {
+    try {
+      const status = await updateZrokPreferences(req.body || {});
+      res.json({ success: true, status });
+    } catch (e: any) {
+      const msg = sanitizeTunnelError(e?.message || 'Error updating preferences');
+      const code = /Basic Auth invalid|Format Basic Auth invalid/i.test(String(e?.message || '')) ? 400 : 500;
+      res.status(code).json({ error: msg });
+    }
+  });
+
+  app.post('/api/zrok/test', authMiddleware, async (_req, res) => {
+    try {
+      const report = await runZrokDiagnostics(Number(getPort()));
+      res.json({ success: true, report });
+    } catch (e: any) {
+      res.status(500).json({ error: sanitizeTunnelError(e?.message || 'Error running test') });
+    }
+  });
+}
+
+export function setAutonomousCyclesForTest(opts: {
+  latestCycle?: AutonomousDailyCycle | null;
+  history?: AutonomousDailyCycle[];
+  backupsMap?: Record<string, Array<{ file: string; beforeContent: string | null }>>;
+  reset?: boolean;
+}) {
+  if (opts.reset) {
+    latestAutonomousCycle = null;
+    autonomousCyclesHistory.length = 0;
+    for (const k of Object.keys(autonomousCycleFileBackups)) {
+      delete autonomousCycleFileBackups[k];
+    }
+  }
+  if (opts.latestCycle !== undefined) {
+    latestAutonomousCycle = opts.latestCycle;
+  }
+  if (Array.isArray(opts.history)) {
+    autonomousCyclesHistory.length = 0;
+    autonomousCyclesHistory.push(...opts.history);
+  }
+  if (opts.backupsMap) {
+    Object.assign(autonomousCycleFileBackups, opts.backupsMap);
+  }
+}
+
+export function registerAutonomousApprovalAndBackupRoutes(
+  app: express.Express,
+  authMiddleware: express.RequestHandler
+) {
+  app.post('/api/autonomous/approve-proposal', authMiddleware, async (req, res) => {
+    try {
+      const cycleId = typeof req.body?.cycleId === 'string' && req.body.cycleId.trim() ? req.body.cycleId.trim() : undefined;
+      const stagedConfirmationId =
+        typeof req.body?.stagedConfirmationId === 'string' && req.body.stagedConfirmationId.trim()
+          ? req.body.stagedConfirmationId.trim()
+          : undefined;
+      const result = await approveAutonomousProposalShared(cycleId, stagedConfirmationId);
+      if (!result.ok) {
+        if (result.requiresSeparateConfirmation) {
+          return res.status(result.confirmationId ? 409 : 403).json({
+            success: false,
+            requiresSeparateConfirmation: true,
+            confirmationId: result.confirmationId || null,
+            summary: result.summary || null,
+            error: result.error,
+          });
+        }
+        return res.status(400).json({
+          success: false,
+          error: result.error || 'Nu s-a putut aproba propunerea.',
+          cycle: result.cycle || null,
+          rolledBack: Boolean(result.rolledBack),
+        });
+      }
+      res.json({
+        success: true,
+        message: result.message,
+        cycle: result.cycle || null,
+      });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: redactSecretsBeforeAi(e?.message || 'Eroare aprobare.') });
+    }
+  });
+
+  app.post('/api/autonomous/confirm-protected', authMiddleware, async (req, res) => {
+    try {
+      const confirmationId = String(req.body?.confirmationId || '').trim();
+      const expectedSummary =
+        req.body?.expectedSummary !== undefined ? String(req.body.expectedSummary) : undefined;
+      if (!confirmationId) {
+        return res.status(400).json({ success: false, error: 'confirmationId este obligatoriu.' });
+      }
+      const resConfirm = confirmStagedProtectedZoneAction({
+        confirmationId,
+        expectedSummary,
+      });
+      if (!resConfirm.ok || !resConfirm.record) {
+        return res.status(403).json({
+          success: false,
+          error: resConfirm.error || 'Confirmarea separată nu există sau a expirat.',
+        });
+      }
+      addWaLog(`🛡️ Confirmare separată înregistrată pentru zonă protejată (${resConfirm.record.id}).`);
+      res.json({ success: true, record: resConfirm.record });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: redactSecretsBeforeAi(e?.message || 'Eroare confirmare.') });
+    }
+  });
+
+  app.post('/api/autonomous/reject-proposal', authMiddleware, async (req, res) => {
+    try {
+      const reason = String(req.body?.reason || 'Respins manual de Alexandru din dashboard.');
+      const cycleId = typeof req.body?.cycleId === 'string' && req.body.cycleId.trim() ? req.body.cycleId.trim() : undefined;
+      const result = await rejectAutonomousProposalShared(reason, cycleId);
+      if (!result.ok) {
+        return res.status(400).json({
+          success: false,
+          error: result.error || result.message,
+          cycle: result.cycle,
+        });
+      }
+      res.json({
+        success: true,
+        message: result.message,
+        cycle: result.cycle,
+        dbSynced: result.dbSynced,
+      });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: redactSecretsBeforeAi(e?.message || 'Eroare respingere.') });
+    }
+  });
+
+  app.post('/api/autonomous/rollback', authMiddleware, async (req, res) => {
+    try {
+      const reason = String(req.body?.reason || 'Rollback solicitat manual de Alexandru.');
+      const cycleId = typeof req.body?.cycleId === 'string' && req.body.cycleId.trim() ? req.body.cycleId.trim() : undefined;
+      const result = await rollbackAutonomousProposalShared(reason, cycleId);
+      if (!result.ok) {
+        return res.status(400).json({
+          success: false,
+          error: result.error || result.message,
+          cycle: result.cycle,
+          level: result.level,
+        });
+      }
+      res.json({
+        success: true,
+        message: result.message,
+        cycle: result.cycle,
+        level: result.level,
+        dbSynced: result.dbSynced,
+      });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: redactSecretsBeforeAi(e?.message || 'Eroare rollback.') });
+    }
+  });
+}
+
+export function registerBackupRoutes(
+  app: express.Express,
+  authMiddleware: express.RequestHandler
+) {
+  app.get('/api/backup/download', authMiddleware, async (_req, res) => {
+    try {
+      const snapshot = await createBackupSnapshotObject();
+      await persistSettingWithLocalFallback('daily_auto_backup', JSON.stringify(snapshot), snapshot, 'daily_auto_backup');
+      const dateStr = new Date().toISOString().slice(0, 10);
+      res.setHeader('Content-Disposition', `attachment; filename="alexia-backup-${dateStr}.json"`);
+      res.json(snapshot);
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: redactSecretsBeforeAi(e?.message || 'Eroare descărcare backup.') });
+    }
+  });
+
+  app.get('/api/backup/auto-snapshot', authMiddleware, async (_req, res) => {
+    try {
+      let source: 'database' | 'local_fallback' = 'database';
+      let raw = await getSetting('daily_auto_backup').catch(() => null);
+      let parsed: any = null;
+      if (raw) {
+        try {
+          parsed = JSON.parse(raw);
+        } catch {}
+      }
+      if (!parsed) {
+        const localSnap = loadSafeLocalFallbackSnapshot<Record<string, any>>(__dirname, 'daily_auto_backup');
+        if (localSnap.ok && localSnap.payload && typeof localSnap.payload === 'object') {
+          parsed = localSnap.payload;
+          source = 'local_fallback';
+        }
+      }
+      res.json({
+        success: true,
+        snapshot: parsed ? sanitizeNonSecretBackupValue(parsed) : null,
+        source,
+      });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: redactSecretsBeforeAi(e?.message || 'Eroare citire backup.') });
+    }
+  });
+
+  app.post('/api/backup/create-auto', authMiddleware, async (_req, res) => {
+    try {
+      const snapshot = await createBackupSnapshotObject();
+      const persisted = await persistSettingWithLocalFallback(
+        'daily_auto_backup',
+        JSON.stringify(snapshot),
+        snapshot,
+        'daily_auto_backup'
+      );
+      addWaLog(`💾 Backup manual creat și salvat (${persisted.dbOk ? 'DB + local' : 'copie locală sanitarizată'}).`);
+      res.json({
+        success: true,
+        snapshot,
+        dbSynced: persisted.dbOk,
+      });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: redactSecretsBeforeAi(e?.message || 'Eroare creare backup.') });
+    }
+  });
+
+  app.post('/api/backup/restore', authMiddleware, async (req, res) => {
+    try {
+      const fromLatestAuto = req.body?.fromLatestAuto === true;
+      let rawBackup: any = null;
+      if (fromLatestAuto) {
+        const raw = await getSetting('daily_auto_backup').catch(() => null);
+        if (raw) {
+          try {
+            rawBackup = JSON.parse(raw);
+          } catch {}
+        }
+        if (!rawBackup) {
+          const localSnap = loadSafeLocalFallbackSnapshot<Record<string, any>>(__dirname, 'daily_auto_backup');
+          if (localSnap.ok && localSnap.payload) rawBackup = localSnap.payload;
+        }
+        if (!rawBackup || typeof rawBackup !== 'object') {
+          return res.status(404).json({ success: false, error: 'Nu există niciun backup automat salvat.' });
+        }
+      } else {
+        rawBackup = req.body?.backupData;
+        if (!rawBackup || typeof rawBackup !== 'object' || Array.isArray(rawBackup)) {
+          return res.status(400).json({ success: false, error: 'Obiect backupData invalid.' });
+        }
+      }
+
+      const safeBackup = sanitizeNonSecretBackupValue(rawBackup) as Record<string, any>;
+      const targetLabel = fromLatestAuto ? 'backup:daily_auto_backup' : 'backup:uploaded_json';
+      const providedConfId =
+        typeof req.body?.stagedConfirmationId === 'string' && req.body.stagedConfirmationId.trim()
+          ? req.body.stagedConfirmationId.trim()
+          : '';
+      const codeSummaryPayload = JSON.stringify({ keys: Object.keys(safeBackup).sort() });
+
+      const safetyCheck = validateBauActionSafety({
+        actionType: 'backup_restore',
+        targetPaths: [targetLabel],
+        description: 'Restaurare backup sistem Alexia',
+        codeContent: codeSummaryPayload,
+        stagedConfirmationId: providedConfId || undefined,
+        workspaceRoot: __dirname,
+      });
+
+      if (!safetyCheck.allowed) {
+        if (providedConfId) {
+          return res.status(403).json({
+            success: false,
+            requiresSeparateConfirmation: true,
+            error: 'Confirmare separată respinsă: confirmationId invalid, neconfirmat, expirat sau nu corespunde cu backup-ul.',
+          });
+        }
+        const staged = stageProtectedZoneConfirmation({
+          actionType: 'backup_restore',
+          targetPaths: [targetLabel],
+          description: 'Restaurare backup sistem Alexia',
+          codeContent: codeSummaryPayload,
+          requestedBy: 'Proprietar',
+          workspaceRoot: __dirname,
+        });
+        return res.status(409).json({
+          success: false,
+          requiresSeparateConfirmation: true,
+          confirmationId: staged.record?.id || null,
+          summary: staged.record?.summary || null,
+          error: staged.reason || safetyCheck.reason || 'Restaurarea backup-ului necesită confirmare separată.',
+        });
+      }
+
+      const restoredKeys: string[] = [];
+      let allDbSynced = true;
+      const persistRestored = async (key: string, val: unknown, strVal?: string) => {
+        const serialized = strVal !== undefined ? strVal : JSON.stringify(val);
+        const r = await persistSettingWithLocalFallback(key, serialized, val, key);
+        if (!r.dbOk) allDbSynced = false;
+        restoredKeys.push(key);
+      };
+
+      if (safeBackup.aiSettings && typeof safeBackup.aiSettings === 'object' && !Array.isArray(safeBackup.aiSettings)) {
+        await persistRestored('ai_settings', safeBackup.aiSettings);
+      }
+      if (Array.isArray(safeBackup.vipContacts)) {
+        await persistRestored('vip_contacts', safeBackup.vipContacts);
+      }
+      if (Array.isArray(safeBackup.autonomousCyclesHistory)) {
+        autonomousCyclesHistory.length = 0;
+        autonomousCyclesHistory.push(...safeBackup.autonomousCyclesHistory.slice(0, 50));
+        latestAutonomousCycle = autonomousCyclesHistory[0] || null;
+        await persistRestored('autonomous_cycles_history', autonomousCyclesHistory);
+      }
+      if (Array.isArray(safeBackup.contactMemories)) {
+        contactMemoriesMap.clear();
+        for (const m of safeBackup.contactMemories) {
+          if (m && typeof m.phone === 'string') {
+            contactMemoriesMap.set(m.phone, m);
+          }
+        }
+        await persistRestored('contact_memories', Array.from(contactMemoriesMap.values()));
+      }
+      if (Array.isArray(safeBackup.scheduledMessages)) {
+        scheduledMessages.length = 0;
+        scheduledMessages.push(...safeBackup.scheduledMessages);
+        await persistRestored('scheduled_messages', scheduledMessages);
+      }
+      if (safeBackup.dailyQuotaLimits && typeof safeBackup.dailyQuotaLimits === 'object' && !Array.isArray(safeBackup.dailyQuotaLimits)) {
+        await persistRestored('ai_daily_quota_limits', safeBackup.dailyQuotaLimits);
+      }
+      if (Array.isArray(safeBackup.pastRejectedProposals)) {
+        pastRejectedProposals = safeBackup.pastRejectedProposals.slice(0, 30);
+        await persistRestored('past_rejected_proposals', pastRejectedProposals);
+      }
+      if (Array.isArray(safeBackup.dailyJournal)) {
+        dailyJournal = safeBackup.dailyJournal;
+        await persistRestored('autonomous_daily_journal', dailyJournal);
+      }
+      if (safeBackup.telegramOwnerMemory && typeof safeBackup.telegramOwnerMemory === 'object' && !Array.isArray(safeBackup.telegramOwnerMemory)) {
+        await persistRestored('telegram_owner_memory', safeBackup.telegramOwnerMemory);
+      }
+      if (Array.isArray(safeBackup.systemReminders)) {
+        systemReminders.length = 0;
+        systemReminders.push(...safeBackup.systemReminders);
+        await persistRestored('system_reminders', systemReminders);
+      }
+      if (typeof safeBackup.consecutiveGoodDays === 'number') {
+        consecutiveGoodDays = Math.max(0, Math.floor(safeBackup.consecutiveGoodDays));
+        await persistRestored('autonomous_consecutive_good_days', consecutiveGoodDays, String(consecutiveGoodDays));
+      }
+      if (typeof safeBackup.lastKnownGithubSha === 'string' && safeBackup.lastKnownGithubSha.trim()) {
+        lastKnownGithubSha = safeBackup.lastKnownGithubSha.trim();
+        await persistRestored('last_known_github_sha', lastKnownGithubSha, lastKnownGithubSha);
+      }
+
+      addWaLog(`♻️ Backup restaurat cu confirmare separată (${restoredKeys.length} secțiuni: ${restoredKeys.join(', ') || 'fără secțiuni'}).`);
+      res.json({
+        success: true,
+        restoredKeys,
+        dbSynced: allDbSynced,
+      });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: redactSecretsBeforeAi(e?.message || 'Eroare restaurare backup.') });
+    }
+  });
+}
+
+export function setJournalAndContactsForTest(opts: {
+  waLogs?: string[];
+  detailedLogs?: DetailedWaLogItem[];
+  contactMemories?: ContactMemoryRecord[];
+  reset?: boolean;
+}) {
+  if (opts.reset) {
+    waState.logs.length = 0;
+    detailedWaLogs.length = 0;
+    contactMemoriesMap.clear();
+  }
+  if (Array.isArray(opts.waLogs)) {
+    waState.logs.push(...opts.waLogs);
+  }
+  if (Array.isArray(opts.detailedLogs)) {
+    detailedWaLogs.push(...opts.detailedLogs);
+  }
+  if (Array.isArray(opts.contactMemories)) {
+    for (const m of opts.contactMemories) {
+      if (m?.phone) contactMemoriesMap.set(m.phone, m);
+    }
+  }
+}
+
+export function registerJournalAndContactsRoutes(
+  app: express.Express,
+  authMiddleware: express.RequestHandler
+) {
+  app.get('/api/whatsapp/detailed-logs', authMiddleware, async (req, res) => {
+    try {
+      const search = String(req.query.search || '').toLowerCase().trim();
+      const sender = String(req.query.sender || '').trim();
+      const action = String(req.query.action || '').trim();
+      const date = String(req.query.date || '').trim(); // YYYY-MM-DD
+      const limit = Math.min(150, Math.max(1, Number(req.query.limit) || 60));
+
+      let filtered = detailedWaLogs.map((l) => maskDetailedWaLogForDisplay(l));
+      if (search) {
+        filtered = filtered.filter(
+          (l) =>
+            (l.incomingText && l.incomingText.toLowerCase().includes(search)) ||
+            (l.replyText && l.replyText.toLowerCase().includes(search)) ||
+            (l.senderName && l.senderName.toLowerCase().includes(search)) ||
+            (l.senderPhone && l.senderPhone.includes(search)) ||
+            (l.reason && l.reason.toLowerCase().includes(search)) ||
+            (l.modelUsed && l.modelUsed.toLowerCase().includes(search))
+        );
+      }
+      if (sender) {
+        filtered = filtered.filter(
+          (l) => l.senderPhone.includes(sender) || l.senderName.toLowerCase().includes(sender.toLowerCase())
+        );
+      }
+      if (action) {
+        filtered = filtered.filter((l) => l.action === action);
+      }
+      if (date) {
+        filtered = filtered.filter((l) => getBucharestDateKey(new Date(l.timestamp)) === date);
+      }
+
+      res.json({
+        success: true,
+        logs: filtered.slice(0, limit),
+        totalAvailable: detailedWaLogs.length,
+        filteredCount: filtered.length,
+      });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: redactJournalText(e?.message || 'Eroare jurnale.') });
+    }
+  });
+
+  app.get('/api/whatsapp/messages', authMiddleware, async (req, res) => {
+    try {
+      const limit = Number(req.query.limit) || 50;
+      const msgs = await getRecentWaMessages(limit);
+      res.json({ success: true, messages: msgs });
+    } catch {
+      res.json({ success: true, messages: [] });
+    }
+  });
+
+  app.get('/api/contacts/memories', authMiddleware, async (_req, res) => {
+    try {
+      const list = Array.from(contactMemoriesMap.values()).map((c) => maskContactMemoryForDisplay(c));
+      res.json({ success: true, memories: list });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: redactJournalText(e?.message || 'Eroare memorii contacte.') });
+    }
+  });
+
+  app.get('/api/contacts/:phone/memory', authMiddleware, async (req, res) => {
+    try {
+      const rawParam = decodeURIComponent(req.params.phone || '');
+      const resolved =
+        resolveContactMemoryKey(contactMemoriesMap, rawParam) ||
+        resolveContactMemoryKey(contactMemoriesMap, rawParam.replace(/\D/g, ''));
+      const mem = resolved ? contactMemoriesMap.get(resolved) : null;
+      res.json({ success: true, memory: mem ? maskContactMemoryForDisplay(mem) : null });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: redactJournalText(e?.message || 'Eroare memorie contact.') });
+    }
+  });
+
+  app.delete('/api/contacts/:phone/memory', authMiddleware, async (req, res) => {
+    try {
+      const rawParam = decodeURIComponent(req.params.phone || '');
+      const resolved =
+        resolveContactMemoryKey(contactMemoriesMap, rawParam) ||
+        resolveContactMemoryKey(contactMemoriesMap, rawParam.replace(/\D/g, ''));
+      const existed = resolved ? contactMemoriesMap.delete(resolved) : false;
+      let dbSaved = true;
+      if (existed && resolved) {
+        dbSaved = await setSetting('contact_memories', JSON.stringify(Array.from(contactMemoriesMap.values())));
+        addWaLog(
+          `🧹 Memoria pentru contactul ${maskContactPhone(resolved)} a fost ștearsă de administrator.${dbSaved ? '' : ' (⚠️ DB offline — reținut în cache pentru reîncercare)'}`
+        );
+      }
+      res.json({ success: true, deleted: existed, dbSynced: dbSaved });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: redactJournalText(e?.message || 'Eroare ștergere memorie.') });
+    }
+  });
+
+  app.get('/api/memory/contacts', authMiddleware, (_req, res) => {
+    const contacts = Array.from(contactMemoriesMap.values()).map((c) => maskContactMemoryForDisplay(c));
+    res.json({ success: true, contacts });
+  });
+
+  app.post('/api/memory/contacts/:key/facts', authMiddleware, async (req, res) => {
+    const rawKey = decodeURIComponent(req.params.key || '');
+    const key = resolveContactMemoryKey(contactMemoriesMap, rawKey) || rawKey;
+    const item = addOrUpdateContactFact(
+      contactMemoriesMap,
+      key,
+      String(req.body?.name || ''),
+      String(req.body?.label || 'nota'),
+      String(req.body?.value || '')
+    );
+    if (!item) return res.status(400).json({ success: false, error: 'Fapt invalid sau conține doar secrete.' });
+    await setSetting('contact_memories', JSON.stringify(Array.from(contactMemoriesMap.values()))).catch(() => false);
+    res.json({ success: true, fact: item });
+  });
+
+  app.delete('/api/memory/contacts/:key', authMiddleware, async (req, res) => {
+    const rawKey = decodeURIComponent(req.params.key || '');
+    const confirmed = req.body?.confirmed === true || req.query?.confirmed === 'true';
+    const out = deleteContactMemory(contactMemoriesMap, rawKey, confirmed);
+    if (!out.ok) return res.status(confirmed ? 404 : 400).json({ success: false, error: out.error });
+    await setSetting('contact_memories', JSON.stringify(Array.from(contactMemoriesMap.values()))).catch(() => false);
+    recordFactJournal('Proprietar', 'memorie:sterge', 'Memorie contact ștearsă cu confirmare.');
+    res.json({ success: true, deleted: true });
+  });
+
+  app.get('/api/journals/answers', authMiddleware, (req, res) => {
+    const limit = Math.max(1, Math.min(120, Number(req.query.limit || 60)));
+    res.json({
+      success: true,
+      answers: getAnswerHistory(limit),
+      byProvider: getAnswerHistoryByProvider(15),
+    });
+  });
+
+  app.get('/api/journals/facts', authMiddleware, (req, res) => {
+    const limit = Math.max(1, Math.min(120, Number(req.query.limit || 60)));
+    res.json({
+      success: true,
+      facts: getFactJournal(limit),
+    });
+  });
+}
+
 // Persisted autonomous state loads once DB pool is warmed inside startServer()
 async function startServer() {
   const app = express();
@@ -5227,19 +6325,7 @@ async function startServer() {
 
   app.use(zrokBasicAuthMiddleware);
 
-  // Full system health snapshot: owner-only
-  app.get('/api/system/health', requireAdmin, async (_req, res) => {
-    const health = await getHonestSystemHealth();
-    res.json({
-      ok: health.score >= 50,
-      success: true,
-      status: health.overallStatus,
-      healthScore: health.score,
-      uptimeSeconds: Math.floor(process.uptime()),
-      subsystems: health.subsystems,
-      time: new Date().toISOString(),
-    });
-  });
+  registerUnifiedStatusRoutes(app, requireAdmin);
 
   function buildBauCycleDeps(): BauCycleDeps {
     const providers = getWorldAiProvidersStatus();
@@ -5316,7 +6402,7 @@ async function startServer() {
         return { ok: Boolean(snap?.isRunning), detail: snap?.isRunning ? 'Tunel repornit.' : 'Tunelul nu a pornit.' };
       },
       clearExpiredAiCooldowns: () => clearExpiredProviderCooldowns(),
-      probeAiWithFailover: async (maxBudgetCalls?: number, signal?: AbortSignal) => {
+      probeAiWithFailover: async (maxBudgetCalls?: number, signal?: AbortSignal, attemptTracker?: { count: number }) => {
         try {
           const res = await runSingleAiReply({
             prompt: 'Verificare sănătate router AI: răspunde scurt cu OK.',
@@ -5326,11 +6412,12 @@ async function startServer() {
             maxBudgetCalls,
             profile: 'destept',
             signal,
+            attemptTracker,
           });
           return {
             ok: Boolean(res.text),
             modelUsed: res.modelUsed,
-            attemptedCalls: Math.max(0, Number(res.attemptedCalls ?? 1)),
+            attemptedCalls: Math.max(0, Number(res.attemptedCalls ?? 0)),
             replyText: res.text,
           };
         } catch (err: any) {
@@ -5340,7 +6427,7 @@ async function startServer() {
             aborted: Boolean(err?.aborted || signal?.aborted),
             errorCode: extractErrorCodeFromMessage(msg) || 'TOȚI_AI_EȘUAT',
             error: msg,
-            attemptedCalls: Math.max(0, Number(err?.attemptedCalls ?? (signal?.aborted ? 0 : 1))),
+            attemptedCalls: Math.max(0, Number(err?.attemptedCalls ?? 0)),
           };
         }
       },
@@ -5384,7 +6471,7 @@ async function startServer() {
           aborted: Boolean(swarm.aborted || signal?.aborted),
         };
       },
-      proposeCodeOrDiagnostic: async ({ problemsFound, diagnosisSummary, maxBudgetCalls, signal }) => {
+      proposeCodeOrDiagnostic: async ({ problemsFound, diagnosisSummary, maxBudgetCalls, signal, attemptTracker }) => {
         if ((typeof maxBudgetCalls === 'number' && maxBudgetCalls <= 0) || autonomousBudgetUsedToday > autonomousDailyBudgetLimit) {
           return {
             summary: `Propunere fără modificare aplicată (buget AI epuizat): ${problemsFound.join('; ')}`,
@@ -5406,6 +6493,7 @@ async function startServer() {
             maxBudgetCalls,
             profile: 'destept',
             signal,
+            attemptTracker,
           });
           const usedCalls = Math.max(0, Number(res.attemptedCalls ?? 1));
 
@@ -5883,66 +6971,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/autonomous/approve-proposal', requireAdmin, async (req, res) => {
-    try {
-      const result = await approveAutonomousProposalShared(req.body?.cycleId, req.body?.stagedConfirmationId);
-      if (!result.ok) {
-        return res.status(result.requiresSeparateConfirmation ? 409 : 400).json({
-          success: false,
-          error: redactSecretsBeforeAi(result.error || 'Nu s-a putut aproba propunerea.'),
-          requiresSeparateConfirmation: Boolean(result.requiresSeparateConfirmation),
-          confirmationId: result.confirmationId,
-          rolledBack: result.rolledBack,
-          cycle: result.cycle,
-        });
-      }
-      res.json({ success: true, cycle: result.cycle, message: result.message });
-    } catch (e: any) {
-      res.status(500).json({ success: false, error: sanitizeProviderError(e?.message || 'Eroare la aprobarea propunerii.') });
-    }
-  });
-
-  app.post('/api/autonomous/confirm-protected', requireAdmin, async (req, res) => {
-    const confirmationId = String(req.body?.confirmationId || '').trim();
-    if (!confirmationId) {
-      return res.status(400).json({ success: false, error: 'Lipsește confirmationId.' });
-    }
-    const conf = confirmStagedProtectedZoneAction({
-      confirmationId,
-      expectedSummary: typeof req.body?.expectedSummary === 'string' ? req.body.expectedSummary : undefined,
-    });
-    if (!conf.ok) {
-      return res.status(400).json({ success: false, error: conf.error || 'Confirmare invalidă.' });
-    }
-    recordFactJournal('Proprietar', 'bau:confirm-protected', `Confirmat zonă protejată ${confirmationId}.`);
-    res.json({ success: true, confirmed: true, confirmationId, summary: conf.record?.summary });
-  });
-
-  app.post('/api/autonomous/reject-proposal', requireAdmin, async (req, res) => {
-    try {
-      const reason = redactSecretsBeforeAi(String(req.body?.reason || 'Respins manual de proprietar din dashboard.'));
-      const result = await rejectAutonomousProposalShared(reason, req.body?.cycleId);
-      if (!result.ok) {
-        return res.status(404).json({ success: false, error: redactSecretsBeforeAi(result.error || result.message) });
-      }
-      res.json({ success: true, cycle: result.cycle, message: redactSecretsBeforeAi(result.message) });
-    } catch (e: any) {
-      res.status(500).json({ success: false, error: sanitizeProviderError(e?.message || 'Eroare la respingerea propunerii.') });
-    }
-  });
-
-  app.post('/api/autonomous/rollback', requireAdmin, async (req, res) => {
-    try {
-      const reason = redactSecretsBeforeAi(String(req.body?.reason || 'Rollback manual solicitat de administrator.'));
-      const result = await rollbackAutonomousProposalShared(reason, req.body?.cycleId);
-      if (!result.ok) {
-        return res.status(404).json({ success: false, error: redactSecretsBeforeAi(result.error || result.message) });
-      }
-      res.json({ success: true, cycle: result.cycle, level: result.level, reason });
-    } catch (e: any) {
-      res.status(500).json({ success: false, error: sanitizeProviderError(e?.message || 'Eroare la executarea rollback-ului.') });
-    }
-  });
+  registerAutonomousApprovalAndBackupRoutes(app, requireAdmin);
 
   // Reminders (WhatsApp & Telegram, Europe/Bucharest)
   app.get('/api/reminders', requireAdmin, async (req, res) => {
@@ -6114,199 +7143,10 @@ async function startServer() {
     }
   });
 
-  // Etapa 1: Backup & Restaurare (cu fallback local sanitarizat când DB cade și raportare sinceră a eșecului DB)
-  app.get('/api/backup/download', requireAdmin, async (req, res) => {
-    try {
-      const backupObject = sanitizeNonSecretBackupValue(await createBackupSnapshotObject());
-      await persistSettingWithLocalFallback('daily_auto_backup', JSON.stringify(backupObject), backupObject, 'daily_auto_backup');
-      res.setHeader('Content-Disposition', `attachment; filename="alexia-backup-${new Date().toISOString().slice(0, 10)}.json"`);
-      res.setHeader('Content-Type', 'application/json');
-      res.send(JSON.stringify(backupObject, null, 2));
-    } catch (e: any) {
-      res.status(500).json({ success: false, error: sanitizeProviderError(e?.message || 'Eroare backup') });
-    }
-  });
+  registerBackupRoutes(app, requireAdmin);
 
-  app.get('/api/backup/auto-snapshot', requireAdmin, async (req, res) => {
-    try {
-      const raw = await getSetting('daily_auto_backup');
-      if (raw) {
-        return res.json({ success: true, snapshot: sanitizeNonSecretBackupValue(JSON.parse(raw)), source: 'database' });
-      }
-      const localBak = loadSafeLocalFallbackSnapshot(__dirname, 'daily_auto_backup');
-      res.json({
-        success: true,
-        snapshot: localBak.ok ? sanitizeNonSecretBackupValue(localBak.payload) : null,
-        source: localBak.ok ? 'local_fallback' : 'none',
-        savedAt: localBak.savedAt,
-      });
-    } catch (e: any) {
-      res.status(500).json({ success: false, error: sanitizeProviderError(e?.message || 'Eroare snapshot') });
-    }
-  });
-
-  app.post('/api/backup/create-auto', requireAdmin, async (req, res) => {
-    try {
-      const snap = sanitizeNonSecretBackupValue(await createBackupSnapshotObject());
-      const persisted = await persistSettingWithLocalFallback('daily_auto_backup', JSON.stringify(snap), snap, 'daily_auto_backup');
-      if (!persisted.dbOk) {
-        return res.status(503).json({
-          success: false,
-          dbSaved: false,
-          localBackupSaved: persisted.localSaved,
-          localBackupPath: persisted.localPath,
-          error: persisted.localSaved
-            ? `Baza de date nu a confirmat salvarea backup-ului. Copie locală sanitarizată salvată în siguranță (${persisted.localPath}).`
-            : 'Salvarea backup-ului în baza de date și pe disc a eșuat.',
-          snapshot: snap,
-        });
-      }
-      addWaLog('💾 Backup complet salvat în baza de date și în copie locală sanitarizată.');
-      res.json({ success: true, dbSaved: true, localBackupSaved: persisted.localSaved, snapshot: snap });
-    } catch (e: any) {
-      res.status(500).json({ success: false, error: sanitizeProviderError(e?.message || 'Eroare backup') });
-    }
-  });
-
-  app.post('/api/backup/restore', requireAdmin, async (req, res) => {
-    try {
-      let backupData = req.body?.backupData || req.body;
-      if (req.body?.fromLatestAuto === true) {
-        const raw = await getSetting('daily_auto_backup');
-        if (raw) {
-          backupData = JSON.parse(raw);
-        } else {
-          const localBak = loadSafeLocalFallbackSnapshot(__dirname, 'daily_auto_backup');
-          if (!localBak.ok || !localBak.payload) {
-            return res.status(404).json({ success: false, error: 'Nu există niciun backup automat salvat.' });
-          }
-          backupData = localBak.payload;
-        }
-      }
-
-      if (!backupData || typeof backupData !== 'object') {
-        return res.status(400).json({ success: false, error: 'Format backup invalid.' });
-      }
-
-      const failedDbKeys: string[] = [];
-      const saveRestoreKey = async (key: string, val: string, localName?: string, rawObj?: unknown) => {
-        const r = await persistSettingWithLocalFallback(key, val, rawObj, localName);
-        if (!r.dbOk) failedDbKeys.push(key);
-      };
-
-      if (backupData.aiSettings) {
-        await saveRestoreKey('ai_settings', JSON.stringify(backupData.aiSettings));
-      }
-      if (Array.isArray(backupData.vipContacts)) {
-        await saveRestoreKey('vip_contacts', JSON.stringify(backupData.vipContacts));
-      }
-      if (Array.isArray(backupData.autonomousCyclesHistory)) {
-        autonomousCyclesHistory = backupData.autonomousCyclesHistory;
-        await saveRestoreKey('autonomous_cycles_history', JSON.stringify(backupData.autonomousCyclesHistory), 'autonomous_cycles_history', autonomousCyclesHistory);
-      }
-      if (Array.isArray(backupData.contactMemories)) {
-        contactMemoriesMap.clear();
-        for (const m of backupData.contactMemories) {
-          if (m.phone) contactMemoriesMap.set(m.phone, m);
-        }
-        await saveRestoreKey('contact_memories', JSON.stringify(backupData.contactMemories));
-      }
-      if (Array.isArray(backupData.scheduledMessages)) {
-        scheduledMessages.length = 0;
-        scheduledMessages.push(...backupData.scheduledMessages);
-        await saveRestoreKey('scheduled_messages', JSON.stringify(backupData.scheduledMessages));
-      }
-      if (backupData.dailyQuotaLimits && typeof backupData.dailyQuotaLimits === 'object') {
-        for (const k of Object.keys(backupData.dailyQuotaLimits)) {
-          if (engineDailyCalls[k]) engineDailyCalls[k].maxPerDay = backupData.dailyQuotaLimits[k];
-        }
-        await saveRestoreKey('ai_daily_quota_limits', JSON.stringify(backupData.dailyQuotaLimits));
-      }
-      if (Array.isArray(backupData.dailyJournal)) {
-        dailyJournal = backupData.dailyJournal;
-        await saveRestoreKey('autonomous_daily_journal', JSON.stringify(backupData.dailyJournal), 'autonomous_daily_journal', dailyJournal);
-      }
-      if (backupData.telegramOwnerMemory && typeof backupData.telegramOwnerMemory === 'object') {
-        telegramOwnerMemory = backupData.telegramOwnerMemory;
-        await saveRestoreKey('telegram_owner_memory', JSON.stringify(backupData.telegramOwnerMemory));
-      }
-      if (Array.isArray(backupData.systemReminders)) {
-        systemReminders.length = 0;
-        systemReminders.push(...backupData.systemReminders);
-        await saveRestoreKey('system_reminders', JSON.stringify(backupData.systemReminders));
-      }
-      if (Array.isArray(backupData.repairHistory)) {
-        autoHealHistory.length = 0;
-        autoHealHistory.push(...backupData.repairHistory.slice(0, 50));
-        await saveRestoreKey('autonomous_repair_history', JSON.stringify(autoHealHistory));
-      }
-      if (typeof backupData.consecutiveGoodDays === 'number') {
-        consecutiveGoodDays = backupData.consecutiveGoodDays;
-        await saveRestoreKey('autonomous_consecutive_good_days', String(consecutiveGoodDays));
-      }
-      if (typeof backupData.lastKnownGithubSha === 'string') {
-        lastKnownGithubSha = backupData.lastKnownGithubSha;
-        await saveRestoreKey('last_known_github_sha', lastKnownGithubSha);
-      }
-
-      if (failedDbKeys.length > 0) {
-        addWaLog(`⚠️ Restaurare aplicată în memorie/local, însă baza de date a eșuat la [${failedDbKeys.join(', ')}].`);
-        return res.status(503).json({
-          success: false,
-          dbSaved: false,
-          failedKeys: failedDbKeys,
-          error: `Backup aplicat în memorie și reținut pentru sincronizare, dar baza de date a eșuat la [${failedDbKeys.join(', ')}].`,
-        });
-      }
-
-      addWaLog('✅ Backup restaurat cu succes de către administrator.');
-      res.json({ success: true, message: 'Backup-ul (inclusiv jurnalul, memoriile și mementourile) a fost restaurat cu succes.' });
-    } catch (e: any) {
-      res.status(500).json({ success: false, error: e?.message });
-    }
-  });
-
-  // Etapa 1 & 3: Jurnal detaliat căutabil cu filtre multiple (contact, cuvânt, dată, acțiune)
-  app.get('/api/whatsapp/detailed-logs', requireAdmin, async (req, res) => {
-    try {
-      const search = String(req.query.search || '').toLowerCase().trim();
-      const sender = String(req.query.sender || '').trim();
-      const action = String(req.query.action || '').trim();
-      const date = String(req.query.date || '').trim(); // YYYY-MM-DD
-      const limit = Math.min(150, Math.max(1, Number(req.query.limit) || 60));
-
-      let filtered = detailedWaLogs;
-      if (search) {
-        filtered = filtered.filter(
-          (l) =>
-            (l.incomingText && l.incomingText.toLowerCase().includes(search)) ||
-            (l.replyText && l.replyText.toLowerCase().includes(search)) ||
-            (l.senderName && l.senderName.toLowerCase().includes(search)) ||
-            (l.senderPhone && l.senderPhone.includes(search)) ||
-            (l.reason && l.reason.toLowerCase().includes(search)) ||
-            (l.modelUsed && l.modelUsed.toLowerCase().includes(search))
-        );
-      }
-      if (sender) {
-        filtered = filtered.filter((l) => l.senderPhone.includes(sender) || l.senderName.toLowerCase().includes(sender.toLowerCase()));
-      }
-      if (action) {
-        filtered = filtered.filter((l) => l.action === action);
-      }
-      if (date) {
-        filtered = filtered.filter((l) => getBucharestDateKey(new Date(l.timestamp)) === date);
-      }
-
-      res.json({
-        success: true,
-        logs: filtered.slice(0, limit),
-        totalAvailable: detailedWaLogs.length,
-        filteredCount: filtered.length,
-      });
-    } catch (e: any) {
-      res.status(500).json({ success: false, error: e?.message });
-    }
-  });
+  // Etapa 1 & 3 + Etapa 2 + Jurnal + Backup + Memorie contacte (routes registered cleanly & testable)
+  registerJournalAndContactsRoutes(app, requireAdmin);
 
   // Etapa 1: Cotă zilnică per AI cu grafic simplu
   app.get('/api/ai/daily-quota', requireAdmin, async (req, res) => {
@@ -6357,43 +7197,6 @@ async function startServer() {
         return res.json({ success: true, engine, maxPerDay: num });
       }
       res.status(404).json({ success: false, error: 'Motor necunoscut.' });
-    } catch (e: any) {
-      res.status(500).json({ success: false, error: e?.message });
-    }
-  });
-
-  // Etapa 2: Memorie per contact
-  app.get('/api/contacts/memories', requireAdmin, async (req, res) => {
-    try {
-      const list = Array.from(contactMemoriesMap.values());
-      res.json({ success: true, memories: list });
-    } catch (e: any) {
-      res.status(500).json({ success: false, error: e?.message });
-    }
-  });
-
-  app.get('/api/contacts/:phone/memory', requireAdmin, async (req, res) => {
-    try {
-      const phone = req.params.phone.replace(/\D/g, '');
-      const mem = contactMemoriesMap.get(phone) || null;
-      res.json({ success: true, memory: mem });
-    } catch (e: any) {
-      res.status(500).json({ success: false, error: e?.message });
-    }
-  });
-
-  app.delete('/api/contacts/:phone/memory', requireAdmin, async (req, res) => {
-    try {
-      const phone = req.params.phone.replace(/\D/g, '');
-      const existed = contactMemoriesMap.delete(phone);
-      let dbSaved = true;
-      if (existed) {
-        dbSaved = await setSetting('contact_memories', JSON.stringify(Array.from(contactMemoriesMap.values())));
-        addWaLog(
-          `🧹 Memoria pentru contactul ${phone} a fost ștearsă de administrator.${dbSaved ? '' : ' (⚠️ DB offline — reținut în cache pentru reîncercare)'}`
-        );
-      }
-      res.json({ success: true, deleted: existed, dbSynced: dbSaved });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message });
     }
@@ -6615,46 +7418,7 @@ Text de tradus:
     }
   });
 
-  // Etapa 3: Rezumat zilnic în limba română
-  app.get('/api/system/daily-summary', requireAdmin, async (req, res) => {
-    try {
-      const health = await getHonestSystemHealth();
-      const vips = await getVipContacts();
-      const todayKey = getBucharestDateKey();
-      const todayLogs = detailedWaLogs.filter((l) => getBucharestDateKey(new Date(l.timestamp)) === todayKey);
-      const repliedCount = todayLogs.filter((l) => l.action === 'replied').length;
-      const ignoredCount = todayLogs.filter((l) => l.action === 'ignored' || l.action === 'quiet_hours_ignored').length;
-      const antispamCount = todayLogs.filter((l) => l.action === 'antispam_blocked').length;
-
-      const summary = {
-        date: new Date().toLocaleDateString('ro-RO', {
-          timeZone: 'Europe/Bucharest',
-          weekday: 'long',
-          year: 'numeric',
-          month: 'long',
-          day: 'numeric',
-        }),
-        healthScore: health.score,
-        healthStatus: health.overallStatus,
-        activeAis: health.reallyConfiguredAis,
-        whatsappStatus: waState.status,
-        stats: {
-          totalInteractionsToday: todayLogs.length,
-          repliedCount,
-          ignoredCount,
-          antispamCount,
-          vipCount: vips.filter((v) => v.active).length,
-        },
-        lastRemyVerdict: latestAutonomousCycle ? latestAutonomousCycle.remyVerdict.verdict : 'În așteptare ciclu 08:00',
-        lastRemyExplanation: latestAutonomousCycle ? latestAutonomousCycle.remyVerdict.explanation : 'Ciclul zilnic rulează automat la ora 08:00.',
-        summaryText: `Astăzi Alexia a procesat ${todayLogs.length} interacțiuni WhatsApp (${repliedCount} răspunsuri trimise, ${ignoredCount} ignorate conform regulilor VIP/ore de liniște, ${antispamCount} filtrate anti-spam). Sănătatea sistemului este calculată cinstit la ${health.score}%. Ultimul verdict al lui Remy: ${latestAutonomousCycle?.remyVerdict?.verdict || 'NEVERIFICAT'}.`,
-      };
-
-      res.json({ success: true, summary });
-    } catch (e: any) {
-      res.status(500).json({ success: false, error: e?.message });
-    }
-  });
+  // Etapa 3 daily-summary moved into registerUnifiedStatusRoutes() above
 
   // Etapa 4: Raport săptămânal în limba română
   app.get('/api/system/weekly-report', requireAdmin, async (req, res) => {
@@ -6799,11 +7563,35 @@ Text de tradus:
   // Total System Verification & Testing (Hourly 1h-1h)
   app.get('/api/system/verify-test', requireAdmin, async (req, res) => {
     try {
+      const liveHealth = await getHonestSystemHealth();
       if (!latestVerificationReport) {
         const report = await runHourlyTotalSystemVerificationAndTest();
-        return res.json({ success: true, report, history: verificationHistory });
+        return res.json({ success: true, report, liveHealth, history: verificationHistory });
       }
-      res.json({ success: true, report: latestVerificationReport, history: verificationHistory });
+      // Keep live counters/status/score synchronized with the single source of truth without fabricating hourly tests
+      const syncedReport: SystemVerificationReport = {
+        ...latestVerificationReport,
+        overallStatus: liveHealth.overallStatus,
+        healthScore: liveHealth.score,
+        checks: {
+          ...latestVerificationReport.checks,
+          database: {
+            ...latestVerificationReport.checks.database,
+            ok: liveHealth.subsystems.database.ok,
+            latencyMs: liveHealth.subsystems.database.latencyMs,
+            messageCount: liveHealth.subsystems.database.totalMessages,
+            details: liveHealth.subsystems.database.status,
+          },
+          whatsapp: {
+            ...latestVerificationReport.checks.whatsapp,
+            status: liveHealth.subsystems.whatsapp.rawStatus,
+            userPhone: liveHealth.subsystems.whatsapp.userPhone,
+            userName: liveHealth.subsystems.whatsapp.userName,
+            details: liveHealth.subsystems.whatsapp.status,
+          },
+        },
+      };
+      res.json({ success: true, report: syncedReport, liveHealth, history: verificationHistory });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message || 'Eroare raport verificare' });
     }
@@ -6812,7 +7600,8 @@ Text de tradus:
   app.post('/api/system/verify-test/run', requireAdmin, async (req, res) => {
     try {
       const report = await runHourlyTotalSystemVerificationAndTest();
-      res.json({ success: true, report, history: verificationHistory });
+      const liveHealth = await getHonestSystemHealth();
+      res.json({ success: true, report, liveHealth, history: verificationHistory });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message || 'Eroare la rularea verificării' });
     }
@@ -7087,35 +7876,7 @@ Text de tradus:
     }
   });
 
-  // AI "cd" Autonomous Status
-  app.get('/api/cd/status', requireAdmin, async (req, res) => {
-    const uptimeSeconds = Math.round(process.uptime());
-    const memoryUsageMb = Math.round(process.memoryUsage().heapUsed / (1024 * 1024));
-    const health = await getHonestSystemHealth();
-    res.json({
-      success: true,
-      mode: 'AUTONOMOUS_SELF_HEALING',
-      healthScore: health.score,
-      memoryUsageMb,
-      uptimeSeconds,
-      autoHealCount: autoHealHistory.length,
-      lastHealAt: lastAutoRepairTime,
-      keepAlive: {
-        enabled: true,
-        intervalSeconds: 240,
-        cyclesCompleted: Math.max(1, Math.floor(uptimeSeconds / 240)),
-        dynamicAdjustmentNotice: 'Keep-Alive activ în procesul serverului curent.',
-      },
-      participatingEngines: health.reallyConfiguredAis,
-      recentReports: autoHealHistory.slice(0, 5),
-      autoHealLogs: autoHealHistory.slice(0, 15).map((h) => ({
-        id: h.id,
-        time: new Date(h.timestamp).toLocaleTimeString('ro-RO'),
-        status: h.status === 'REPAIRED' ? 'SUCCESS' : h.status,
-        action: `${h.subsystem}: ${h.diagnosis}`,
-      })),
-    });
-  });
+  // /api/cd/status moved into registerUnifiedStatusRoutes() above
 
   // AI "cd" Execute Command
   app.post('/api/cd/execute', requireAdmin, async (req, res) => {
@@ -7161,7 +7922,7 @@ Text de tradus:
       const health = await getHonestSystemHealth();
       return res.json({
         success: true,
-        output: `[STATUS SISTEM]: Sănătate ${health.score}/100 (${health.overallStatus}) | WhatsApp: ${waState.status} | Cloud SQL: ${health.subsystems.database.status} | AI configurate: ${health.reallyConfiguredAis.join(', ') || 'niciunul'} | Reparații în istoric: ${autoHealHistory.length}`,
+        output: `[STATUS SISTEM · citit ${health.checkedAtRo}]: Sănătate ${health.score}/100 (${health.overallStatus}) [WA ${health.subsystems.whatsapp.points}/25 · DB ${health.subsystems.database.points}/30 · AI ${health.subsystems.ai.points}/25 · Tunel ${health.subsystems.zrok.points}/20] | WhatsApp: ${health.subsystems.whatsapp.status} | Cloud SQL: ${health.subsystems.database.status} · ${health.subsystems.database.totalMessages} mesaje | AI configurate: ${health.reallyConfiguredAis.join(', ') || 'niciunul'} | Reparații în istoric: ${autoHealHistory.length}`,
       });
     }
 
@@ -7862,29 +8623,11 @@ Text de tradus:
   });
 
   // ==================== 5. WHATSAPP ENDPOINTS ====================
-  app.get('/api/whatsapp/status', requireAdmin, async (req, res) => {
-    if (waState.status === 'disconnected' && !waState.sock && !isInitializingWhatsApp) {
-      initWhatsAppSocket().catch(() => {});
-    }
-    if (waState.status !== 'connected' && !waState.qrCodeUrl && !waState.pairingCode) {
-      await waitForSocketReadyForPairing(1500);
-    }
-    res.json({
-      isConnected: waState.status === 'connected',
-      isRegistered: fs.existsSync(path.join(AUTH_DIR, 'creds.json')),
-      connectionMethod: waState.connectionMethod,
-      qrCodeUrl: waState.qrCodeUrl,
-      pairingCode: waState.pairingCode,
-      pairingPhone: waState.pairingPhone,
-      userPhone: waState.userPhone,
-      userName: waState.userName,
-      connectedAt: waState.connectedAt,
-      logs: waState.logs,
-    });
-  });
+  // GET /api/whatsapp/status moved into registerUnifiedStatusRoutes() above
 
   app.post('/api/whatsapp/reconnect', requireAdmin, async (req, res) => {
     addWaLog('Reconectare WhatsApp solicitată.');
+    invalidateUnifiedHealthSnapshot();
     initWhatsAppSocket().catch(() => {});
     res.json({ success: true, message: 'Reconectare WhatsApp declanșată.' });
   });
@@ -7894,6 +8637,7 @@ Text de tradus:
     activeSocketInstanceId++;
     isSocketReadyForPairing = false;
     isInitializingWhatsApp = false;
+    invalidateUnifiedHealthSnapshot();
     if (waState.sock) {
       try {
         waState.sock.end(undefined);
@@ -7910,6 +8654,7 @@ Text de tradus:
     }
     waState.reconnectAttempts = 0;
     waState.status = 'connecting';
+    invalidateUnifiedHealthSnapshot();
     setTimeout(() => {
       initWhatsAppSocket().catch(() => {});
     }, 300);
@@ -8034,15 +8779,7 @@ Text de tradus:
     res.json({ success: true });
   });
 
-  app.get('/api/whatsapp/messages', requireAdmin, async (req, res) => {
-    try {
-      const limit = Number(req.query.limit) || 50;
-      const msgs = await getRecentWaMessages(limit);
-      res.json({ success: true, messages: msgs });
-    } catch {
-      res.json({ success: true, messages: [] });
-    }
-  });
+  // GET /api/whatsapp/messages registered inside registerJournalAndContactsRoutes() above
 
   app.post('/api/whatsapp/update-avatar', requireAdmin, async (req, res) => {
     const { imageUrl, avatarUrl } = req.body || {};
@@ -8146,39 +8883,7 @@ Text de tradus:
   });
 
   // ==================== 6. CLOUD SQL & CONTACTS ====================
-  app.get('/api/cloudsql/stats', requireAdmin, async (req, res) => {
-    try {
-      const ping = await pingDatabase();
-      const msgCount = await countWaMessages().catch(() => 0);
-      res.json({
-        success: true,
-        connected: ping.ok,
-        status: ping.ok ? 'ONLINE' : 'OFFLINE',
-        latencyMs: ping.latencyMs,
-        totalMessages: msgCount,
-        totalPersistedMessages: msgCount,
-        uptimeSeconds: Math.round(process.uptime()),
-        lastHeartbeat: new Date().toISOString(),
-        host: process.env.SQL_HOST || 'localhost',
-        database: process.env.SQL_DB_NAME || 'whatsomni',
-      });
-    } catch (e: any) {
-      // Eroare reală, nu succes fals: o pană de DB nu mai apare ca „totul e bine".
-      res.status(503).json({
-        success: false,
-        connected: false,
-        status: 'OFFLINE',
-        latencyMs: null,
-        totalMessages: 0,
-        totalPersistedMessages: 0,
-        uptimeSeconds: Math.round(process.uptime()),
-        lastHeartbeat: null,
-        host: process.env.SQL_HOST || 'localhost',
-        database: process.env.SQL_DB_NAME || 'whatsomni',
-        error: e?.message || 'Database unavailable',
-      });
-    }
-  });
+  // GET /api/cloudsql/stats moved into registerUnifiedStatusRoutes() above
 
   app.get('/api/contacts/vip', requireAdmin, async (req, res) => {
     try {
@@ -8480,89 +9185,7 @@ Text de tradus:
   });
 
   // ==================== 7. ZROK TUNNELS ====================
-  app.get('/api/zrok/status', requireAdmin, async (req, res) => {
-    try {
-      const status = await getZrokStatus();
-      res.json({ success: true, status });
-    } catch (e: any) {
-      // Fără fallback hardcodat: starea reală e „necunoscută", cu eroarea la vedere.
-      res.status(503).json({
-        success: false,
-        status: {
-          binaryInstalled: false,
-          version: null,
-          isEnabled: false,
-          isRunning: false,
-          publicUrl: null,
-          tunnelProvider: 'zrok',
-          fallbackNotice: null,
-          customName: 'whatsomni',
-          autoStart: false,
-          hasToken: false,
-          maskedToken: null,
-          hasBasicAuth: false,
-          error: e?.message || 'Zrok status unavailable',
-          logs: [],
-        },
-        error: e?.message || 'Zrok status unavailable',
-      });
-    }
-  });
-
-  app.post('/api/zrok/enable', requireAdmin, async (req, res) => {
-    try {
-      const { token } = req.body || {};
-      const status = await enableZrok(token, undefined, { fallbackPort: Number(port) });
-      res.json({ success: true, status });
-    } catch (e: any) {
-      res.status(500).json({ error: e?.message || 'Error enabling zrok' });
-    }
-  });
-
-  app.post('/api/zrok/disable', requireAdmin, async (req, res) => {
-    try {
-      const status = await disableZrok();
-      res.json({ success: true, status });
-    } catch (e: any) {
-      res.status(500).json({ error: e?.message || 'Error disabling zrok' });
-    }
-  });
-
-  app.post('/api/zrok/start', requireAdmin, async (req, res) => {
-    try {
-      const status = await startZrokTunnel(Number(port), req.body || {});
-      res.json({ success: true, status });
-    } catch (e: any) {
-      res.status(500).json({ error: e?.message || 'Error starting zrok' });
-    }
-  });
-
-  app.post('/api/zrok/stop', requireAdmin, async (req, res) => {
-    try {
-      const status = await stopZrokTunnel();
-      res.json({ success: true, status });
-    } catch (e: any) {
-      res.status(500).json({ error: e?.message || 'Error stopping zrok' });
-    }
-  });
-
-  app.post('/api/zrok/preferences', requireAdmin, async (req, res) => {
-    try {
-      const status = await updateZrokPreferences(req.body || {});
-      res.json({ success: true, status });
-    } catch (e: any) {
-      res.status(500).json({ error: e?.message || 'Error updating preferences' });
-    }
-  });
-
-  app.post('/api/zrok/test', requireAdmin, async (req, res) => {
-    try {
-      const report = await runZrokDiagnostics(Number(port));
-      res.json({ success: true, report });
-    } catch (e: any) {
-      res.status(500).json({ error: e?.message || 'Error running test' });
-    }
-  });
+  registerZrokRoutes(app, requireAdmin, () => Number(port));
 
   // ==================== 8. IMAGE CONVERSION, PROXY & LOCAL CREATOR FALLBACK ====================
   const consumeUserImageQuota = async (req: AuthRequest, res: Response): Promise<boolean> => {
@@ -8645,48 +9268,7 @@ Text de tradus:
   });
 
   // ==================== 8B. TELEGRAM BOT ENDPOINTS ====================
-  app.get('/api/telegram/status', requireAdmin, (req, res) => {
-    res.json({ success: true, telegram: telegramManager.getStatus() });
-  });
-
-  app.post('/api/telegram/toggle', requireAdmin, async (req, res) => {
-    try {
-      const current = telegramManager.getStatus();
-      const nextEnabled = req.body?.enabled !== undefined ? Boolean(req.body.enabled) : !current.enabledByAdmin;
-      const updated = await telegramManager.setEnabledByAdmin(nextEnabled);
-      res.json({ success: true, telegram: updated });
-    } catch (e: any) {
-      res.status(500).json({ success: false, error: e?.message || 'Eroare la comutarea Telegram.' });
-    }
-  });
-
-  app.post('/api/telegram/set-owner', requireAdmin, async (req, res) => {
-    try {
-      const chatId = req.body?.chatId ? String(req.body.chatId).trim() : null;
-      const updated = await telegramManager.setOwnerChatIdAdmin(chatId);
-      res.json({ success: true, telegram: updated });
-    } catch (e: any) {
-      res.status(500).json({ success: false, error: e?.message || 'Eroare la salvarea Chat ID proprietar.' });
-    }
-  });
-
-  app.post('/api/telegram/pairing-code', requireAdmin, (req, res) => {
-    try {
-      const pairing = telegramManager.generateOwnerPairingCode();
-      res.json({ success: true, ...pairing });
-    } catch (e: any) {
-      res.status(500).json({ success: false, error: e?.message || 'Eroare generare cod asociere Telegram.' });
-    }
-  });
-
-  app.get('/api/telegram/logs', requireAdmin, (req, res) => {
-    const search = String(req.query.search || '');
-    const sender = String(req.query.sender || '');
-    const action = String(req.query.action || '');
-    const date = String(req.query.date || '');
-    const logs = telegramManager.getLogs({ search, sender, action, date });
-    res.json({ success: true, logs, total: logs.length });
-  });
+  registerTelegramRoutes(app, requireAdmin);
 
   app.post('/api/keepalive/toggle', requireAdmin, (req, res) => {
     res.json({ success: true, keepAlive: true });
@@ -8722,22 +9304,7 @@ Text de tradus:
     });
   });
 
-  app.get('/api/journals/answers', requireAdmin, (req, res) => {
-    const limit = Math.max(1, Math.min(120, Number(req.query.limit || 60)));
-    res.json({
-      success: true,
-      answers: getAnswerHistory(limit),
-      byProvider: getAnswerHistoryByProvider(15),
-    });
-  });
-
-  app.get('/api/journals/facts', requireAdmin, (req, res) => {
-    const limit = Math.max(1, Math.min(120, Number(req.query.limit || 60)));
-    res.json({
-      success: true,
-      facts: getFactJournal(limit),
-    });
-  });
+  // /api/journals/answers and /api/journals/facts registered inside registerJournalAndContactsRoutes() above
 
   const getConfiguredExperimentAis = () =>
     getWorldAiProvidersStatus()
@@ -9274,43 +9841,7 @@ Text de tradus:
     res.json({ success: true, alerts: getActiveSmartAlerts() });
   });
 
-  // Point 9: Better per-contact memory view, add fact, and confirmed delete
-  app.get('/api/memory/contacts', requireAdmin, (_req, res) => {
-    const contacts = Array.from(contactMemoriesMap.values()).map((c) => ({
-      phone: c.phone,
-      name: c.name,
-      interactionCount: c.interactionCount,
-      lastInteractionAt: c.lastInteractionAt,
-      facts: Array.isArray(c.facts) ? c.facts : [],
-      keyTopics: Array.isArray(c.keyTopics) ? c.keyTopics : [],
-      summary: c.summary || '',
-    }));
-    res.json({ success: true, contacts });
-  });
-
-  app.post('/api/memory/contacts/:key/facts', requireAdmin, async (req, res) => {
-    const key = decodeURIComponent(req.params.key || '');
-    const item = addOrUpdateContactFact(
-      contactMemoriesMap,
-      key,
-      String(req.body?.name || key),
-      String(req.body?.label || 'nota'),
-      String(req.body?.value || '')
-    );
-    if (!item) return res.status(400).json({ success: false, error: 'Fapt invalid sau conține doar secrete.' });
-    await setSetting('contact_memories', JSON.stringify(Array.from(contactMemoriesMap.values()))).catch(() => false);
-    res.json({ success: true, fact: item });
-  });
-
-  app.delete('/api/memory/contacts/:key', requireAdmin, async (req, res) => {
-    const key = decodeURIComponent(req.params.key || '');
-    const confirmed = req.body?.confirmed === true || req.query?.confirmed === 'true';
-    const out = deleteContactMemory(contactMemoriesMap, key, confirmed);
-    if (!out.ok) return res.status(confirmed ? 404 : 400).json({ success: false, error: out.error });
-    await setSetting('contact_memories', JSON.stringify(Array.from(contactMemoriesMap.values()))).catch(() => false);
-    recordFactJournal('Proprietar', 'memorie:sterge', 'Memorie contact ștearsă cu confirmare.');
-    res.json({ success: true, deleted: true });
-  });
+  // Point 9: Per-contact memory view/facts/delete registered inside registerJournalAndContactsRoutes() above
 
   // Point 10: Morning digest config & manual send
   const buildLiveMorningDigest = async (): Promise<string> => {
@@ -10060,6 +10591,21 @@ Text de tradus:
               budgetLimit: autonomousDailyBudgetLimit,
               workspaceDir: __dirname,
             });
+            const verifiedTgHealth = await getHonestSystemHealth();
+            if (tgPauseAbort.signal.aborted || !getBauStatusSnapshot().enabled) {
+              await persistSettingWithLocalFallback(
+                'autonomous_daily_budget',
+                JSON.stringify({ dateKey: todayKey, used: autonomousBudgetUsedToday }),
+                { dateKey: todayKey, used: autonomousBudgetUsedToday },
+                'autonomous_daily_budget'
+              );
+              return {
+                ok: false,
+                needsApproval: false,
+                message: '⏸️ Bau a fost pus pe Pauză — comanda /bau a fost oprită și propunerea nu a fost salvată.',
+              };
+            }
+
             const cycleId = `bau-tg-${Date.now().toString(36)}`;
             const newCycle: AutonomousDailyCycle = {
               id: cycleId,
@@ -10067,7 +10613,7 @@ Text de tradus:
               level: autonomousCurrentLevel,
               budgetLimit: autonomousDailyBudgetLimit,
               budgetUsed: autonomousBudgetUsedToday,
-              verification: await getHonestSystemHealth(),
+              verification: verifiedTgHealth,
               repairs: [],
               teamProposal: {
                 proposer: {
@@ -10228,6 +10774,7 @@ Text de tradus:
             const firstKey = stagedTelegramRewrites.keys().next().value;
             if (firstKey) stagedTelegramRewrites.delete(firstKey);
           }
+          persistStagedTelegramRewritesSyncAndDb();
 
           if (requiresConfirmation && confRecord) {
             return {
@@ -10255,21 +10802,29 @@ Text de tradus:
             ].join('\n'),
           };
         },
-        onConfirmRewriteCode: async ({ rewriteId }) => {
+        onConfirmRewriteCode: async ({ rewriteId, confirmationId }: any) => {
           const staged = stagedTelegramRewrites.get(rewriteId);
           if (!staged) {
             return { ok: false, message: '⚠️ Propunerea de rescriere a expirat sau a fost deja procesată.' };
           }
 
+          const suppliedConfId = confirmationId ? String(confirmationId).trim() : '';
           let allowConfirmedProtected = false;
           if (staged.confirmationId) {
+            const effectiveConfId = suppliedConfId || staged.confirmationId;
+            if (suppliedConfId && suppliedConfId !== staged.confirmationId) {
+              return {
+                ok: false,
+                message: `❌ Refuz: ID-ul de confirmare furnizat nu corespunde cu cel necesar (${staged.confirmationId}). Un id fals este refuzat.`,
+              };
+            }
             const safetyCheck = validateBauActionSafety({
               actionType: 'custom',
               targetPaths: [staged.filePath],
               description: `Rescriere Telegram pentru fișier sensibil: ${staged.filePath}`,
               codeContent: staged.codeContent,
               workspaceRoot: __dirname,
-              stagedConfirmationId: staged.confirmationId,
+              stagedConfirmationId: effectiveConfId,
               explicitOwnerApproval: true,
             });
             if (!safetyCheck.allowed) {
@@ -10287,6 +10842,7 @@ Text de tradus:
           }
 
           stagedTelegramRewrites.delete(rewriteId);
+          persistStagedTelegramRewritesSyncAndDb();
 
           const backupRes = createConfinedFileBackup(__dirname, [staged.filePath], { allowConfirmedProtected });
           if (!backupRes.ok) {
@@ -10345,6 +10901,7 @@ Text de tradus:
         },
         onCancelRewriteCode: async ({ rewriteId }) => {
           const existed = stagedTelegramRewrites.delete(rewriteId);
+          if (existed) persistStagedTelegramRewritesSyncAndDb();
           return {
             ok: true,
             message: existed
@@ -10432,11 +10989,11 @@ Text de tradus:
           const cfg = getMorningDigestConfig();
           const roClock = getRomaniaClockSnapshot(new Date(), cfg.timeHHMM, cfg.enabled);
           return [
-            `🕐 ${roClock.timeStr} · ${roClock.dayName}, ${roClock.dateRo} (${roClock.regimeLabel})`,
-            `🩺 Sănătate reală: ${health.score}/100 (${health.overallStatus})`,
+            `🕐 ${roClock.timeStr} · ${roClock.dayName}, ${roClock.dateRo} (${roClock.regimeLabel}) · verificat ${health.checkedAtRo}`,
+            `🩺 Sănătate reală: ${health.score}/100 (${health.overallStatus}) [WA ${health.subsystems.whatsapp.points}/25 · DB ${health.subsystems.database.points}/30 · AI ${health.subsystems.ai.points}/25 · Tunel ${health.subsystems.zrok.points}/20]`,
             `🤖 Alexia Auto-Reply: ${settings.autoUpdateEnabled !== false ? 'PORNITĂ' : 'OPRITĂ'}`,
             `${health.subsystems.whatsapp.trafficEmoji} WhatsApp: ${health.subsystems.whatsapp.status}`,
-            `${health.subsystems.database.trafficEmoji} Bază de date: ${health.subsystems.database.status}`,
+            `${health.subsystems.database.trafficEmoji} Bază de date: ${health.subsystems.database.status} · ${health.subsystems.database.totalMessages} mesaje`,
             `${health.subsystems.zrok.trafficEmoji} Zrok/Tunel: ${health.subsystems.zrok.status}${health.subsystems.zrok.url ? ` (${health.subsystems.zrok.url})` : ''}`,
             `${health.subsystems.ai.trafficEmoji} Motoare AI configurate:`,
             ...(configuredAiLines.length > 0 ? configuredAiLines : ['  ⚪ Niciun AI cu cheie activă']),

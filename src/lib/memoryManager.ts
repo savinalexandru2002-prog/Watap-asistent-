@@ -1,7 +1,14 @@
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { getBucharestParts } from './whatsappTrigger.ts';
-import { redactSecretsBeforeAi, redactBackupPii } from './secretRedactor.ts';
+import {
+  redactSecretsBeforeAi,
+  redactBackupPii,
+  redactJournalText,
+  maskContactPhone,
+  maskSenderDisplayName,
+} from './secretRedactor.ts';
 
 export interface ConversationTurn {
   role: 'user' | 'assistant';
@@ -80,8 +87,7 @@ function compactOldTurnsIntoSummary(existingSummary: string, droppedTurns: Conve
  * Never extracts secrets, passwords, tokens, or full phone numbers.
  */
 export function extractContactFactsFromText(rawText: string): Array<{ label: string; value: string }> {
-  const safe = redactSecretsBeforeAi(String(rawText || ''))
-    .replace(/\b(?:\+?40|0040|0)\s*7[\s.-]*\d[\s.-]*\d[\s.-]*\d[\s.-]*\d[\s.-]*\d[\s.-]*\d[\s.-]*\d\b/g, '[NUMĂR ASCUNS]')
+  const safe = redactJournalText(String(rawText || ''))
     .replace(/\s+/g, ' ')
     .trim();
   if (!safe || safe.includes('[ASCUNS]')) {
@@ -120,17 +126,16 @@ export function addOrUpdateContactFact(
   value: string
 ): ContactFactItem | null {
   const key = String(contactKey || '').trim();
-  const safeVal = redactSecretsBeforeAi(String(value || ''))
-    .replace(/\b(?:\+?40|0040|0)\s*7[\s.-]*\d{2}[\s.-]*\d{3}[\s.-]*\d{3}\b/g, '[NUMĂR ASCUNS]')
+  const safeVal = redactJournalText(String(value || ''))
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 120);
-  const safeLabel = redactSecretsBeforeAi(String(label || 'nota')).trim().slice(0, 24) || 'nota';
+  const safeLabel = redactJournalText(String(label || 'nota')).trim().slice(0, 24) || 'nota';
   if (!key || !safeVal || safeVal.includes('[ASCUNS]')) return null;
 
   const existing: ContactMemoryRecord = map.get(key) || {
     phone: key,
-    name: name || key,
+    name: maskSenderDisplayName(name, key),
     tone: 'prietenos, direct',
     keyTopics: [],
     facts: [],
@@ -185,11 +190,11 @@ export function deleteContactMemory(
   if (!confirmed) {
     return { ok: false, deleted: false, error: 'Confirmarea explicită este necesară pentru a șterge memoria contactului.' };
   }
-  const key = String(contactKey || '').trim();
-  if (!key || !map.has(key)) {
+  const resolved = resolveContactMemoryKey(map, contactKey);
+  if (!resolved || !map.has(resolved)) {
     return { ok: false, deleted: false, error: 'Contact negăsit în memorie.' };
   }
-  map.delete(key);
+  map.delete(resolved);
   return { ok: true, deleted: true };
 }
 
@@ -203,12 +208,13 @@ export function appendContactConversationTurn(
 ): ContactMemoryRecord | null {
   const key = String(contactKey || '').trim();
   const rawClean = String(text || '').trim();
-  const cleanText = redactSecretsBeforeAi(rawClean);
+  const cleanText = redactJournalText(rawClean);
   if (!key || !cleanText) return null;
 
+  const safeIncomingName = maskSenderDisplayName(name, key);
   const existing: ContactMemoryRecord = map.get(key) || {
     phone: key,
-    name: name || key,
+    name: safeIncomingName,
     tone: 'prietenos, direct',
     keyTopics: [],
     facts: [],
@@ -219,8 +225,14 @@ export function appendContactConversationTurn(
   };
   if (!Array.isArray(existing.facts)) existing.facts = [];
 
-  if (name && (!existing.name || existing.name === key || role === 'user')) {
-    existing.name = name;
+  if (
+    safeIncomingName &&
+    safeIncomingName !== 'Contact anonim' &&
+    (!existing.name || existing.name === key || existing.name === 'Contact anonim' || role === 'user')
+  ) {
+    existing.name = safeIncomingName;
+  } else {
+    existing.name = maskSenderDisplayName(existing.name, key);
   }
   existing.lastInteractionAt = new Date().toISOString();
   if (role === 'user') {
@@ -269,6 +281,43 @@ export function appendContactConversationTurn(
   }
 
   return existing;
+}
+
+export function hashContactMemoryKey(rawKey: string): string {
+  return crypto.createHash('sha256').update(String(rawKey || '')).digest('hex').slice(0, 12);
+}
+
+export function resolveContactMemoryKey(
+  map: Map<string, ContactMemoryRecord>,
+  rawOrMaskedOrRef: string
+): string | null {
+  const target = String(rawOrMaskedOrRef || '').trim();
+  if (!target) return null;
+  if (map.has(target)) return target;
+  for (const k of map.keys()) {
+    if (hashContactMemoryKey(k) === target || maskContactPhone(k) === target) {
+      return k;
+    }
+  }
+  return null;
+}
+
+export function maskContactMemoryForDisplay(mem: ContactMemoryRecord): ContactMemoryRecord & { contactRef: string } {
+  return {
+    ...mem,
+    contactRef: hashContactMemoryKey(mem.phone),
+    phone: maskContactPhone(mem.phone),
+    name: maskSenderDisplayName(mem.name, mem.phone),
+    tone: redactJournalText(mem.tone || ''),
+    keyTopics: Array.isArray(mem.keyTopics) ? mem.keyTopics.map((t) => redactJournalText(String(t || ''))) : [],
+    summary: redactJournalText(mem.summary || ''),
+    facts: Array.isArray(mem.facts)
+      ? mem.facts.map((f) => ({ ...f, value: redactJournalText(String(f?.value || '')) }))
+      : [],
+    recentMessages: Array.isArray(mem.recentMessages)
+      ? mem.recentMessages.map((m) => ({ ...m, text: redactJournalText(String(m?.text || '')) }))
+      : [],
+  };
 }
 
 export function appendTelegramOwnerTurn(
@@ -880,7 +929,14 @@ export function sanitizeNonSecretBackupValue(value: unknown, depth: number = 0):
       .replace(/\bBearer\s+[0-9A-Za-z\-._~+/]+=*/gi, 'Bearer [REDACTED]');
     return redactBackupPii(redactSecretsBeforeAi(preRedacted));
   }
-  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (typeof value === 'number') {
+    const intStr = Number.isFinite(value) ? String(Math.trunc(Math.abs(value))) : '';
+    if (/^(?:407\d{8}|7\d{8}|40\d{9}|[1-9]\d{9,14})$/.test(intStr)) {
+      return '[REDACTED_PHONE]';
+    }
+    return value;
+  }
+  if (typeof value === 'boolean') return value;
   if (Array.isArray(value)) {
     return value.slice(0, 250).map((item) => sanitizeNonSecretBackupValue(item, depth + 1));
   }
@@ -888,7 +944,8 @@ export function sanitizeNonSecretBackupValue(value: unknown, depth: number = 0):
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       if (SECRET_FIELD_KEY_REGEX.test(k)) continue;
-      out[k] = sanitizeNonSecretBackupValue(v, depth + 1);
+      const safeKey = redactBackupPii(redactSecretsBeforeAi(k));
+      out[safeKey] = sanitizeNonSecretBackupValue(v, depth + 1);
     }
     return out;
   }

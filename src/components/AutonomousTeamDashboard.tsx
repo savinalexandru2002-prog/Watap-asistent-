@@ -9,7 +9,7 @@ export interface SubsystemLight {
 
 export interface HonestSubsystemHealth {
   whatsapp: SubsystemLight & { status: string; connected: boolean; points: number; max: number };
-  database: SubsystemLight & { status: string; ok: boolean; latencyMs: number | null; points: number; max: number };
+  database: SubsystemLight & { status: string; ok: boolean; latencyMs: number | null; totalMessages?: number; points: number; max: number };
   ai: SubsystemLight & { status: string; ready: boolean; configuredCount: number; points: number; max: number };
   zrok: SubsystemLight & { status: string; isRunning: boolean; url: string | null; points: number; max: number };
 }
@@ -17,9 +17,16 @@ export interface HonestSubsystemHealth {
 export interface HonestHealthReport {
   score: number;
   overallStatus: 'OPTIMAL' | 'DEGRADED' | 'CRITICAL';
+  breakdown?: {
+    whatsapp: { points: number; max: number };
+    database: { points: number; max: number };
+    ai: { points: number; max: number };
+    zrok: { points: number; max: number };
+  };
   subsystems: HonestSubsystemHealth;
   reallyConfiguredAis: string[];
   checkedAt: string;
+  checkedAtRo?: string;
 }
 
 export interface DailyJournalEntry {
@@ -671,17 +678,35 @@ export function AutonomousTeamDashboard() {
     } catch {}
   };
 
-  const handleRestoreFromLatestDb = async () => {
+  const [pendingBackupConfirm, setPendingBackupConfirm] = useState<{
+    confirmationId: string;
+    summary: string;
+    fromLatestAuto?: boolean;
+    backupData?: unknown;
+  } | null>(null);
+
+  const handleRestoreFromLatestDb = async (stagedConfirmationId?: string) => {
     try {
       const res = await authedFetch('/api/backup/restore', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ fromLatestAuto: true }),
+        body: JSON.stringify({
+          fromLatestAuto: true,
+          ...(stagedConfirmationId ? { stagedConfirmationId } : {}),
+        }),
       });
       const data = await res.json();
       if (data.success) {
+        setPendingBackupConfirm(null);
         setActionNotice('✅ Backup-ul zilnic salvat în Cloud SQL a fost restaurat cu succes!');
         fetchAllTeamData();
+      } else if (data.requiresSeparateConfirmation && data.confirmationId) {
+        setPendingBackupConfirm({
+          confirmationId: String(data.confirmationId),
+          summary: String(data.summary || data.error || 'Restaurarea backup-ului necesită confirmare separată.'),
+          fromLatestAuto: true,
+        });
+        setActionNotice('🛡️ Restaurarea backup-ului atinge o zonă protejată — confirmă separat mai jos.');
       } else {
         setActionNotice(`❌ ${data.error || 'Nu s-a putut restaura.'}`);
       }
@@ -701,8 +726,17 @@ export function AutonomousTeamDashboard() {
       });
       const data = await res.json();
       if (data.success) {
+        setPendingBackupConfirm(null);
         setActionNotice('✅ Backup restaurat din fișier JSON cu succes!');
         fetchAllTeamData();
+      } else if (data.requiresSeparateConfirmation && data.confirmationId) {
+        setPendingBackupConfirm({
+          confirmationId: String(data.confirmationId),
+          summary: String(data.summary || data.error || 'Restaurarea backup-ului JSON necesită confirmare separată.'),
+          fromLatestAuto: false,
+          backupData: parsed,
+        });
+        setActionNotice('🛡️ Restaurarea fișierului JSON necesită confirmare separată mai jos.');
       } else {
         setActionNotice(`❌ ${data.error || 'Fișier backup invalid.'}`);
       }
@@ -710,6 +744,51 @@ export function AutonomousTeamDashboard() {
       setActionNotice('❌ Fișier JSON invalid.');
     } finally {
       e.target.value = '';
+    }
+  };
+
+  const handleConfirmBackupRestore = async () => {
+    if (!pendingBackupConfirm) return;
+    setLoading(true);
+    try {
+      const cRes = await authedFetch('/api/autonomous/confirm-protected', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          confirmationId: pendingBackupConfirm.confirmationId,
+          expectedSummary: pendingBackupConfirm.summary,
+        }),
+      });
+      const cData = await cRes.json().catch(() => ({}));
+      if (!cRes.ok || !cData.success) {
+        setActionNotice(`❌ ${cData.error || 'Confirmarea restaurării a expirat sau a fost respinsă.'}`);
+        setPendingBackupConfirm(null);
+        return;
+      }
+      if (pendingBackupConfirm.fromLatestAuto) {
+        await handleRestoreFromLatestDb(pendingBackupConfirm.confirmationId);
+      } else {
+        const res = await authedFetch('/api/backup/restore', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            backupData: pendingBackupConfirm.backupData,
+            stagedConfirmationId: pendingBackupConfirm.confirmationId,
+          }),
+        });
+        const data = await res.json();
+        if (data.success) {
+          setPendingBackupConfirm(null);
+          setActionNotice('✅ Backup restaurat din fișier JSON cu succes!');
+          fetchAllTeamData();
+        } else {
+          setActionNotice(`❌ ${data.error || 'Nu s-a putut restaura backup-ul.'}`);
+        }
+      }
+    } catch {
+      setActionNotice('❌ Eroare la confirmarea restaurării backup-ului.');
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -868,9 +947,12 @@ export function AutonomousTeamDashboard() {
       {/* HONEST HEALTH REALITY CHECK (TRAFFIC LIGHTS: GREEN / YELLOW / RED) */}
       {health && (
         <div className="bg-[#05070B] p-4 rounded-xl border border-white/[0.08] space-y-3">
-          <div className="flex justify-between items-center text-xs">
+          <div className="flex flex-wrap justify-between items-center gap-2 text-xs">
             <span className="font-semibold text-white flex items-center gap-2">
               <span>🚦</span> Sănătate Sistem Semafor (Verificări Reale)
+              {health.checkedAtRo && (
+                <span className="text-[10px] font-mono text-slate-400">· citit {health.checkedAtRo}</span>
+              )}
             </span>
             <span
               className={`font-mono font-bold text-sm ${
@@ -895,7 +977,10 @@ export function AutonomousTeamDashboard() {
                 light: health.subsystems.database.light || (health.subsystems.database.ok ? 'green' : 'red'),
                 emoji: health.subsystems.database.trafficEmoji || (health.subsystems.database.ok ? '🟢' : '🔴'),
                 title: health.subsystems.database.ok ? 'Online' : 'Offline',
-                detail: health.subsystems.database.status,
+                detail:
+                  typeof health.subsystems.database.totalMessages === 'number'
+                    ? `${health.subsystems.database.status} · ${health.subsystems.database.totalMessages} mesaje`
+                    : health.subsystems.database.status,
               },
               {
                 label: `Motoare AI (${health.subsystems.ai.points}/25)`,
@@ -1895,7 +1980,7 @@ export function AutonomousTeamDashboard() {
               </button>
               <button
                 type="button"
-                onClick={handleRestoreFromLatestDb}
+                onClick={() => handleRestoreFromLatestDb()}
                 className="h-9 px-3 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 rounded-xl text-xs font-semibold text-amber-300 cursor-pointer"
               >
                 🔄 Restaurează din Backup DB
@@ -1915,6 +2000,32 @@ export function AutonomousTeamDashboard() {
                 className="hidden"
               />
             </div>
+
+            {pendingBackupConfirm && (
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/35 space-y-2">
+                <div className="text-[11px] font-semibold text-amber-200">
+                  🛡️ Confirmare separată necesară pentru restaurare
+                </div>
+                <p className="text-[11px] text-amber-100/80 break-words">{pendingBackupConfirm.summary}</p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={handleConfirmBackupRestore}
+                    className="h-8 px-3 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    🛡️ Confirmă restaurare backup
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPendingBackupConfirm(null)}
+                    className="h-8 px-3 bg-white/[0.06] hover:bg-white/[0.12] text-slate-300 rounded-lg text-xs cursor-pointer"
+                  >
+                    Anulează
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

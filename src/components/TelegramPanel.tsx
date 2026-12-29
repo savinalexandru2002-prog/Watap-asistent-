@@ -17,6 +17,14 @@ interface TelegramStatusData {
   ownerChatIdMasked: string | null;
   ownerSource: 'env' | 'db' | 'none';
   lastError: string | null;
+  lastAdminActionAtRo?: string | null;
+  stats?: {
+    pendingUpdatesCount: number;
+    lastCheckAt: string | null;
+    lastCheckAtRo: string | null;
+    authorizedUsersCount: number;
+    groupsSeenCount: number;
+  };
   lastMessage: {
     timestamp: string;
     senderName: string;
@@ -240,9 +248,39 @@ export function TelegramPanel() {
           </div>
         )}
 
-        {tgStatus?.lastError && (
+        {tgStatus?.state === 'error' && tgStatus?.lastError && (
           <div className="p-3.5 rounded-xl bg-[#190B0E] border border-red-500/40 text-xs text-red-200">
             🔴 Eroare Telegram API: {tgStatus.lastError}
+          </div>
+        )}
+
+        {/* Telegram Live Counters */}
+        {tgStatus?.stats && (
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            <div className="p-3 rounded-xl bg-[#05070B] border border-white/[0.08]">
+              <div className="text-[10px] font-mono text-slate-400">Pending updates</div>
+              <div className="text-sm font-mono font-semibold text-white mt-0.5 tabular-nums">
+                {tgStatus.stats.pendingUpdatesCount}
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-[#05070B] border border-white/[0.08]">
+              <div className="text-[10px] font-mono text-slate-400">Ultima verificare</div>
+              <div className="text-sm font-mono font-semibold text-emerald-300 mt-0.5 tabular-nums">
+                {tgStatus.stats.lastCheckAtRo || '—'}
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-[#05070B] border border-white/[0.08]">
+              <div className="text-[10px] font-mono text-slate-400">Autorizați</div>
+              <div className="text-sm font-mono font-semibold text-white mt-0.5 tabular-nums">
+                {tgStatus.stats.authorizedUsersCount}
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-[#05070B] border border-white/[0.08]">
+              <div className="text-[10px] font-mono text-slate-400">Grupuri văzute</div>
+              <div className="text-sm font-mono font-semibold text-slate-200 mt-0.5 tabular-nums">
+                {tgStatus.stats.groupsSeenCount}
+              </div>
+            </div>
           </div>
         )}
 

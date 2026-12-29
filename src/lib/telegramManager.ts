@@ -8,6 +8,7 @@ import {
   redactSecretForLog,
 } from './militaryAlphabet.ts';
 import { redactSecretsBeforeAi } from './secretRedactor.ts';
+import { loadSafeLocalFallbackSnapshot, saveSafeLocalFallbackSnapshot } from './memoryManager.ts';
 import {
   searchOfficialMusic,
   getMusicFavorites,
@@ -15,6 +16,8 @@ import {
   removeMusicFavorite,
   formatFavoritesForTelegram,
 } from './musicService.ts';
+
+const TG_PENDING_APPROVALS_KEY = 'tg_pending_approvals_v1';
 
 export type TelegramConnectionState = 'unconfigured' | 'connected' | 'stopped' | 'error';
 
@@ -44,6 +47,14 @@ export interface TelegramStatusSnapshot {
   ownerChatIdMasked: string | null;
   ownerSource: 'env' | 'db' | 'none';
   lastError: string | null;
+  lastAdminActionAtRo?: string | null;
+  stats: {
+    pendingUpdatesCount: number;
+    lastCheckAt: string | null;
+    lastCheckAtRo: string | null;
+    authorizedUsersCount: number;
+    groupsSeenCount: number;
+  };
   lastMessage: {
     timestamp: string;
     senderName: string;
@@ -131,6 +142,7 @@ export interface TelegramHooks {
   }) => Promise<{ ok: boolean; rewriteId?: string; message: string }>;
   onConfirmRewriteCode?: (params: {
     rewriteId: string;
+    confirmationId?: string;
     senderName: string;
     chatId: string;
   }) => Promise<{ ok: boolean; message: string; rolledBack?: boolean }>;
@@ -260,7 +272,27 @@ export function parseTelegramCodeRewrite(rawText: string): { filePath: string; c
   return null;
 }
 
-function sanitizeForLogs(raw: string): string {
+function formatBucharestTimeHms(date: Date = new Date()): string {
+  try {
+    return new Intl.DateTimeFormat('ro-RO', {
+      timeZone: 'Europe/Bucharest',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(11, 19);
+  }
+}
+
+function maskNumericIdentityToken(rawToken: string): string {
+  const digits = rawToken.replace(/\D/g, '');
+  if (digits.length <= 4) return '****';
+  return `${digits.slice(0, 2)}***${digits.slice(-3)}`;
+}
+
+export function sanitizeForLogs(raw: string): string {
   const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
   let safe = String(raw || '');
   if (token) {
@@ -269,15 +301,41 @@ function sanitizeForLogs(raw: string): string {
   safe = redactSecretsBeforeAi(safe)
     .replace(/\b(parol[aă]|password|pass|pwd)\s*[:=]\s*[^\s,;]+/gi, '$1=[ASCUNS]')
     .replace(/\b\d{8,12}:[A-Za-z0-9_-]{25,}\b/g, '[TELEGRAM_TOKEN_ASCUNS]')
-    .replace(/(AIza[A-Za-z0-9_-]{30,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,})/g, '[SECRET_ASCUNS]');
+    .replace(/(AIza[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{16,}|gsk_[A-Za-z0-9]{16,})/g, '[SECRET_ASCUNS]')
+    // Mask any unredacted /secret payload (preserve already formatted "[Comandă /secret — N caractere]" labels)
+    .replace(/(^|\s)\/secret(?:@[A-Za-z0-9_]+)?(?:\s+dec)?\s+(?!\[|—)[^\r\n]+/gi, '$1/secret [CONȚINUT_MASCAT]')
+    // Mask /start pairing codes
+    .replace(/(\/start(?:@[A-Za-z0-9_]+)?\s+)(?!\[)[A-Za-z0-9_-]{4,}/gi, '$1[COD_MASCAT]')
+    // Mask WhatsApp JIDs
+    .replace(/\b\d{6,15}(?::\d+)?@(?:s\.whatsapp\.net|lid|g\.us)\b/gi, (m) => `[WA:${maskNumericIdentityToken(m)}]`)
+    // Mask Telegram supergroup / group negative chat IDs (-100123456 or chat_id=-100...)
+    .replace(/(^|[^A-Za-z0-9])(-100\d{4,})\b/g, (_m, prefix, gid) => `${prefix}[GRUP:${maskNumericIdentityToken(gid)}]`)
+    .replace(/((?:chat_id|chatId|user_id|from_id)\s*[:=]\s*)(-?\d{5,})\b/gi, (_m, pfx, id) => `${pfx}${maskNumericIdentityToken(id)}`)
+    // Mask international / Romanian phone numbers (+40..., 0040..., 07..., formatted +40 712 345 678)
+    .replace(/(?:\+|00)[1-9]\d(?:[\s().-]?\d){6,14}\b/g, (m) => `[TEL:${maskNumericIdentityToken(m)}]`)
+    .replace(/\b0[237]\d(?:[\s.-]?\d){7}\b/g, (m) => `[TEL:${maskNumericIdentityToken(m)}]`)
+    // Mask standalone 8+ digit numbers (user IDs / chat IDs / raw phone numbers)
+    .replace(/\b\d{8,15}\b/g, (m) => maskNumericIdentityToken(m));
   return safe;
 }
 
 function maskChatId(chatId: string | null): string | null {
   if (!chatId) return null;
   const s = String(chatId).trim();
+  if (s === 'dashboard' || s === 'system' || s === 'owner' || s === 'group' || s === 'anon') return s;
+  if (s.includes('***') || s.startsWith('[')) return s;
   if (s.length <= 4) return '****';
   return `${s.slice(0, 2)}***${s.slice(-3)}`;
+}
+
+function sanitizeIdentityField(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return trimmed;
+  if (/^-?\d{6,15}$/.test(trimmed) || /^\+?\d[\d\s().-]{7,}$/.test(trimmed)) {
+    return maskNumericIdentityToken(trimmed);
+  }
+  return sanitizeForLogs(trimmed);
 }
 
 export class TelegramManager {
@@ -292,6 +350,15 @@ export class TelegramManager {
   private isPollingActive: boolean = false;
   private isShuttingDown: boolean = false;
   private consecutivePollErrors: number = 0;
+  private pollGeneration: number = 0;
+  private activePollAbort: AbortController | null = null;
+  private activePollPromise: Promise<void> | null = null;
+  private conflictRetryDelayMs: number = 1500;
+  private lastCheckAt: string | null = null;
+  private lastCheckAtRo: string | null = null;
+  private pendingUpdatesCount: number = 0;
+  private groupsSeen: Set<string> = new Set();
+  private lastAdminActionAtRo: string | null = null;
   private logs: TelegramLogEntry[] = [];
   private alertCooldowns: Map<string, { signature: string; sentAt: number }> = new Map();
   private activeIncidents: Set<string> = new Set();
@@ -342,12 +409,54 @@ export class TelegramManager {
     this.awaitingVoiceLearn = null;
   }
 
+  private persistPendingApprovalsSyncAndDb(): void {
+    const payload = {
+      lastPendingApproval: this.lastPendingApproval,
+      pendingProtectedApproval: this.pendingProtectedApproval,
+    };
+    try {
+      saveSafeLocalFallbackSnapshot(process.cwd(), TG_PENDING_APPROVALS_KEY, payload);
+    } catch {}
+    void setSetting(TG_PENDING_APPROVALS_KEY, JSON.stringify(payload)).catch(() => {});
+  }
+
+  public async loadPendingApprovalsFromStore(): Promise<void> {
+    try {
+      let parsed: any = null;
+      const raw = await getSetting(TG_PENDING_APPROVALS_KEY).catch(() => null);
+      if (raw) {
+        try {
+          parsed = JSON.parse(raw);
+        } catch {}
+      }
+      if (!parsed || typeof parsed !== 'object') {
+        const local = loadSafeLocalFallbackSnapshot<any>(process.cwd(), TG_PENDING_APPROVALS_KEY);
+        if (local.ok && local.payload && typeof local.payload === 'object') {
+          parsed = local.payload;
+        }
+      }
+      if (parsed && typeof parsed === 'object') {
+        if (!this.lastPendingApproval && parsed.lastPendingApproval?.id && parsed.lastPendingApproval?.kind) {
+          this.lastPendingApproval = parsed.lastPendingApproval;
+        }
+        if (
+          !this.pendingProtectedApproval &&
+          parsed.pendingProtectedApproval?.cycleId &&
+          parsed.pendingProtectedApproval?.confirmationId
+        ) {
+          this.pendingProtectedApproval = parsed.pendingProtectedApproval;
+        }
+      }
+    } catch {}
+  }
+
   public getLastPendingApproval(): { kind: 'cycle' | 'rewrite'; id: string } | null {
     return this.lastPendingApproval ? { ...this.lastPendingApproval } : null;
   }
 
   public setLastPendingApproval(item: { kind: 'cycle' | 'rewrite'; id: string } | null): void {
     this.lastPendingApproval = item ? { ...item } : null;
+    this.persistPendingApprovalsSyncAndDb();
   }
 
   public getPendingProtectedApprovalForTest(): { cycleId: string; confirmationId: string } | null {
@@ -430,10 +539,31 @@ export class TelegramManager {
     return { chatId: null, source: 'none' };
   }
 
+  public configurePollingForTest(opts: { conflictRetryDelayMs?: number; resetStats?: boolean }): void {
+    if (typeof opts.conflictRetryDelayMs === 'number' && opts.conflictRetryDelayMs >= 0) {
+      this.conflictRetryDelayMs = opts.conflictRetryDelayMs;
+    }
+    if (opts.resetStats) {
+      this.lastCheckAt = null;
+      this.lastCheckAtRo = null;
+      this.pendingUpdatesCount = 0;
+      this.groupsSeen.clear();
+      this.lastError = null;
+      this.consecutivePollErrors = 0;
+    }
+  }
+
+  public isPollingActiveForTest(): boolean {
+    return this.isPollingActive;
+  }
+
   private addLog(entry: Omit<TelegramLogEntry, 'id'>) {
     const cleanEntry: TelegramLogEntry = {
       id: `tg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       ...entry,
+      chatId: maskChatId(entry.chatId) || 'anon',
+      senderName: sanitizeIdentityField(entry.senderName) || 'Utilizator',
+      username: sanitizeIdentityField(entry.username),
       incomingText: sanitizeForLogs(entry.incomingText).slice(0, 600),
       replyText: entry.replyText ? sanitizeForLogs(entry.replyText).slice(0, 900) : undefined,
       reason: entry.reason ? sanitizeForLogs(entry.reason).slice(0, 300) : undefined,
@@ -464,7 +594,17 @@ export class TelegramManager {
       const logsRaw = await getSetting('telegram_logs');
       if (logsRaw) {
         const parsed = JSON.parse(logsRaw);
-        if (Array.isArray(parsed)) this.logs = parsed;
+        if (Array.isArray(parsed)) {
+          this.logs = parsed.map((l: any) => ({
+            ...l,
+            chatId: maskChatId(l?.chatId || 'anon') || 'anon',
+            senderName: sanitizeIdentityField(l?.senderName) || 'Utilizator',
+            username: sanitizeIdentityField(l?.username),
+            incomingText: sanitizeForLogs(l?.incomingText || '').slice(0, 600),
+            replyText: l?.replyText ? sanitizeForLogs(l.replyText).slice(0, 900) : undefined,
+            reason: l?.reason ? sanitizeForLogs(l.reason).slice(0, 300) : undefined,
+          }));
+        }
       }
 
       const incRaw = await getSetting('telegram_active_incidents');
@@ -474,42 +614,77 @@ export class TelegramManager {
           this.activeIncidents = new Set(parsedInc.map((x) => String(x)));
         }
       }
+      await this.loadPendingApprovalsFromStore();
     } catch {}
 
     await this.refreshAndMaybeStartPolling();
   }
 
+  public async stopPollingCleanly(waitTimeoutMs: number = 1500): Promise<void> {
+    this.pollGeneration += 1;
+    this.isPollingActive = false;
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+    if (this.activePollAbort) {
+      try {
+        this.activePollAbort.abort('intentional_stop');
+      } catch {}
+    }
+    if (this.activePollPromise) {
+      await Promise.race([
+        this.activePollPromise.catch(() => {}),
+        new Promise<void>((resolve) => setTimeout(resolve, waitTimeoutMs)),
+      ]);
+      this.activePollPromise = null;
+    }
+    this.activePollAbort = null;
+  }
+
   public async refreshAndMaybeStartPolling(): Promise<void> {
+    // Always stop any previous polling loop & in-flight getUpdates BEFORE starting a new one (prevents 409 overlaps)
+    await this.stopPollingCleanly();
+
     const token = this.getToken();
     if (!token) {
       this.connectionState = 'unconfigured';
       this.botUsername = null;
       this.lastError = null;
-      this.stopPollingLoop();
+      this.consecutivePollErrors = 0;
       return;
     }
 
     if (!this.enabledByAdmin) {
       this.connectionState = 'stopped';
-      this.stopPollingLoop();
+      this.lastError = null;
+      this.consecutivePollErrors = 0;
       return;
     }
 
     const me = await this.callTelegramApi<{ id: number; username?: string; first_name?: string }>('getMe', undefined, 8000);
+    this.lastCheckAt = new Date().toISOString();
+    this.lastCheckAtRo = formatBucharestTimeHms();
+    if (me.aborted) {
+      return;
+    }
     if (me.ok && me.result) {
       this.botUsername = me.result.username || me.result.first_name || 'AlexiaBot';
       this.connectionState = 'connected';
       this.lastError = null;
+      this.consecutivePollErrors = 0;
       this.startPollingLoop();
     } else {
       this.connectionState = 'error';
-      this.lastError = sanitizeForLogs(me.description || 'Conexiune Telegram eșuată.');
-      this.stopPollingLoop();
+      const reason = sanitizeForLogs(me.description || 'Conexiune Telegram eșuată.');
+      this.lastError = `${reason} (ora României ${formatBucharestTimeHms()})`;
     }
   }
 
   public async setEnabledByAdmin(enabled: boolean): Promise<TelegramStatusSnapshot> {
     this.enabledByAdmin = enabled;
+    const roTime = formatBucharestTimeHms();
+    this.lastAdminActionAtRo = roTime;
     const dbOk = await setSetting('telegram_bot_enabled', String(enabled));
     this.addLog({
       timestamp: new Date().toISOString(),
@@ -518,8 +693,8 @@ export class TelegramManager {
       isOwner: true,
       direction: 'out',
       action: 'command',
-      incomingText: enabled ? 'Pornire Telegram din dashboard' : 'Oprire Telegram din dashboard',
-      replyText: `${enabled ? 'Telegram activat.' : 'Telegram oprit de administrator.'}${dbOk ? '' : ' (⚠️ DB offline — reținut în cache nesincronizat)'}`,
+      incomingText: `${enabled ? 'Pornire' : 'Oprire'} Telegram din dashboard la ${roTime}`,
+      replyText: `${enabled ? `Telegram pornit la ${roTime}.` : `Telegram oprit din dashboard la ${roTime}.`}${dbOk ? '' : ' (⚠️ DB offline — reținut în cache nesincronizat)'}`,
     });
     await this.refreshAndMaybeStartPolling();
     return this.getStatus();
@@ -579,6 +754,14 @@ export class TelegramManager {
       statusLabel = 'În conectare...';
     }
 
+    // State coherence: NEVER surface an error / "aborted" message while connected, stopped, or unconfigured
+    const coherentLastError =
+      token && state === 'error'
+        ? this.lastError && !/\baborted\b/i.test(this.lastError)
+          ? this.lastError
+          : `Eroare conexiune Telegram (ora României ${formatBucharestTimeHms()})`
+        : null;
+
     const lastMsgEntry = this.logs.find((l) => l.direction === 'in' || l.direction === 'callback') || this.logs[0] || null;
 
     return {
@@ -590,7 +773,15 @@ export class TelegramManager {
       ownerLinked: Boolean(ownerInfo.chatId),
       ownerChatIdMasked: maskChatId(ownerInfo.chatId),
       ownerSource: ownerInfo.source,
-      lastError: token ? this.lastError : null,
+      lastError: coherentLastError,
+      lastAdminActionAtRo: this.lastAdminActionAtRo,
+      stats: {
+        pendingUpdatesCount: this.pendingUpdatesCount,
+        lastCheckAt: this.lastCheckAt,
+        lastCheckAtRo: this.lastCheckAtRo,
+        authorizedUsersCount: ownerInfo.chatId ? 1 : 0,
+        groupsSeenCount: this.groupsSeen.size,
+      },
       lastMessage: lastMsgEntry
         ? {
             timestamp: lastMsgEntry.timestamp,
@@ -628,13 +819,33 @@ export class TelegramManager {
   private async callTelegramApi<T = any>(
     method: string,
     body?: Record<string, any>,
-    timeoutMs: number = 15_000
-  ): Promise<{ ok: boolean; result?: T; description?: string }> {
+    timeoutMs: number = 15_000,
+    externalSignal?: AbortSignal
+  ): Promise<{ ok: boolean; status?: number; aborted?: boolean; result?: T; description?: string }> {
     const token = this.getToken();
     if (!token) return { ok: false, description: 'Telegram neconfigurat' };
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let timedOut = false;
+    let externallyStopped = Boolean(externalSignal?.aborted);
+    const onExternalAbort = () => {
+      externallyStopped = true;
+      try {
+        controller.abort('intentional_stop');
+      } catch {}
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        return { ok: false, aborted: true, description: '' };
+      }
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        controller.abort('timeout');
+      } catch {}
+    }, timeoutMs);
     try {
       const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
         method: body ? 'POST' : 'GET',
@@ -643,93 +854,232 @@ export class TelegramManager {
         signal: controller.signal,
       });
       const json: any = await res.json().catch(() => null);
+      const httpStatus = typeof json?.error_code === 'number' ? json.error_code : res.status;
       if (!json || !json.ok) {
         return {
           ok: false,
+          status: httpStatus,
           description: sanitizeForLogs(json?.description || `HTTP ${res.status}`),
         };
       }
-      return { ok: true, result: json.result as T };
+      return { ok: true, status: res.status, result: json.result as T };
     } catch (e: any) {
+      if (externallyStopped || controller.signal.reason === 'intentional_stop') {
+        return { ok: false, aborted: true, description: '' };
+      }
+      if (timedOut || e?.name === 'AbortError' || /\babort(ed)?\b/i.test(String(e?.message || ''))) {
+        return { ok: false, status: 408, description: 'Timeout conexiune Telegram API (fără răspuns în timp util).' };
+      }
       return { ok: false, description: sanitizeForLogs(e?.message || 'Eroare rețea Telegram') };
     } finally {
       clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
     }
   }
 
   private startPollingLoop() {
-    if (this.isPollingActive || this.isShuttingDown) return;
+    if (this.isPollingActive || this.isShuttingDown || !this.enabledByAdmin || !this.getToken()) return;
     this.isPollingActive = true;
+    const myGen = ++this.pollGeneration;
+
+    const processUpdatesList = async (updates: any[]) => {
+      for (const upd of updates) {
+        if (myGen !== this.pollGeneration || !this.isPollingActive || this.isShuttingDown) break;
+        if (typeof upd.update_id === 'number') {
+          this.updateOffset = Math.max(this.updateOffset, upd.update_id + 1);
+        }
+        await this.handleUpdate(upd).catch((err: any) => {
+          this.addLog({
+            timestamp: new Date().toISOString(),
+            chatId: 'system',
+            senderName: 'Telegram Polling',
+            isOwner: false,
+            direction: 'in',
+            action: 'error',
+            incomingText: 'Eroare procesare update',
+            reason: sanitizeForLogs(err?.message || String(err)),
+          });
+        });
+      }
+    };
+
     const tick = async () => {
-      if (!this.isPollingActive || this.isShuttingDown) return;
+      if (myGen !== this.pollGeneration || !this.isPollingActive || this.isShuttingDown) return;
       const token = this.getToken();
       if (!token || !this.enabledByAdmin) {
-        this.isPollingActive = false;
+        if (myGen === this.pollGeneration) {
+          this.isPollingActive = false;
+        }
         return;
       }
 
-      try {
-        const res = await this.callTelegramApi<any[]>(
-          'getUpdates',
-          {
-            offset: this.updateOffset,
-            timeout: 20,
-            allowed_updates: ['message', 'callback_query'],
-          },
-          28_000
-        );
+      const runCycle = async () => {
+        const pollAbort = new AbortController();
+        this.activePollAbort = pollAbort;
+        let stopWithoutLoop = false;
 
-        if (res.ok && Array.isArray(res.result)) {
-          const recovered = this.consecutivePollErrors > 0 || this.connectionState === 'error';
-          this.consecutivePollErrors = 0;
-          this.connectionState = 'connected';
-          this.lastError = null;
-          if (recovered || this.pendingMediaRecovery.length > 0) {
-            void this.flushRecoveryQueues().catch(() => {});
+        try {
+          const res = await this.callTelegramApi<any[]>(
+            'getUpdates',
+            {
+              offset: this.updateOffset,
+              timeout: 20,
+              allowed_updates: ['message', 'callback_query'],
+            },
+            28_000,
+            pollAbort.signal
+          );
+
+          if (myGen !== this.pollGeneration || !this.isPollingActive || this.isShuttingDown || res.aborted) {
+            return;
           }
-          for (const upd of res.result) {
-            if (typeof upd.update_id === 'number') {
-              this.updateOffset = Math.max(this.updateOffset, upd.update_id + 1);
+
+          this.lastCheckAt = new Date().toISOString();
+          this.lastCheckAtRo = formatBucharestTimeHms();
+
+          if (res.ok && Array.isArray(res.result)) {
+            const recovered = this.consecutivePollErrors > 0 || this.connectionState === 'error';
+            this.consecutivePollErrors = 0;
+            this.connectionState = 'connected';
+            this.lastError = null;
+            this.pendingUpdatesCount = res.result.length;
+            if (recovered || this.pendingMediaRecovery.length > 0) {
+              void this.flushRecoveryQueues().catch(() => {});
             }
-            await this.handleUpdate(upd).catch((err: any) => {
-              this.addLog({
-                timestamp: new Date().toISOString(),
-                chatId: 'system',
-                senderName: 'Telegram Polling',
-                isOwner: false,
-                direction: 'in',
-                action: 'error',
-                incomingText: 'Eroare procesare update',
-                reason: sanitizeForLogs(err?.message || String(err)),
-              });
-            });
-          }
-        } else if (!res.ok) {
-          this.consecutivePollErrors += 1;
-          this.lastError = res.description || 'Eroare getUpdates';
-        }
-      } catch (e: any) {
-        this.consecutivePollErrors += 1;
-        this.lastError = sanitizeForLogs(e?.message || 'Eroare polling');
-      }
+            await processUpdatesList(res.result);
+          } else {
+            const is409 =
+              res.status === 409 ||
+              /\b409\b|conflict|terminated by other getUpdates/i.test(res.description || '');
 
-      if (this.isPollingActive && !this.isShuttingDown) {
-        const nextDelayMs =
-          this.consecutivePollErrors === 0
-            ? 1200
-            : Math.min(60_000, 2000 * 2 ** Math.min(this.consecutivePollErrors - 1, 5));
-        this.pollTimer = setTimeout(tick, nextDelayMs);
-      }
+            if (is409) {
+              // 409 Conflict auto-resolution: stop duplicate/overlapping reads, wait briefly, retry strictly ONCE (never loop)
+              if (this.conflictRetryDelayMs > 0) {
+                await new Promise<void>((resolve) => setTimeout(resolve, this.conflictRetryDelayMs));
+              }
+              if (myGen !== this.pollGeneration || !this.isPollingActive || this.isShuttingDown || !this.enabledByAdmin) {
+                return;
+              }
+              const retryAbort = new AbortController();
+              this.activePollAbort = retryAbort;
+              const retryRes = await this.callTelegramApi<any[]>(
+                'getUpdates',
+                {
+                  offset: this.updateOffset,
+                  timeout: 20,
+                  allowed_updates: ['message', 'callback_query'],
+                },
+                28_000,
+                retryAbort.signal
+              );
+
+              if (myGen !== this.pollGeneration || !this.isPollingActive || this.isShuttingDown || retryRes.aborted) {
+                return;
+              }
+
+              this.lastCheckAt = new Date().toISOString();
+              this.lastCheckAtRo = formatBucharestTimeHms();
+
+              if (retryRes.ok && Array.isArray(retryRes.result)) {
+                this.consecutivePollErrors = 0;
+                this.connectionState = 'connected';
+                this.lastError = null;
+                this.pendingUpdatesCount = retryRes.result.length;
+                if (this.pendingMediaRecovery.length > 0) {
+                  void this.flushRecoveryQueues().catch(() => {});
+                }
+                await processUpdatesList(retryRes.result);
+              } else {
+                const retryStill409 =
+                  retryRes.status === 409 ||
+                  /\b409\b|conflict|terminated by other getUpdates/i.test(retryRes.description || '');
+                const roTime = formatBucharestTimeHms();
+                if (retryStill409) {
+                  // Stop cleanly instead of retrying 409 in an endless loop
+                  stopWithoutLoop = true;
+                  this.isPollingActive = false;
+                  this.connectionState = 'error';
+                  this.lastError = `Conflict Telegram 409 la ${roTime} — altă instanță folosește același token; polling oprit fără buclă.`;
+                  this.addLog({
+                    timestamp: new Date().toISOString(),
+                    chatId: 'system',
+                    senderName: 'Telegram Polling',
+                    isOwner: false,
+                    direction: 'in',
+                    action: 'error',
+                    incomingText: 'Conflict 409 getUpdates',
+                    reason: this.lastError,
+                  });
+                } else {
+                  this.consecutivePollErrors += 1;
+                  this.connectionState = 'error';
+                  this.lastError = `${sanitizeForLogs(retryRes.description || 'Eroare getUpdates')} (ora României ${roTime})`;
+                }
+              }
+            } else {
+              this.consecutivePollErrors += 1;
+              const roTime = formatBucharestTimeHms();
+              const reason = sanitizeForLogs(res.description || 'Eroare getUpdates');
+              if (res.status === 401 || res.status === 404 || this.consecutivePollErrors >= 2) {
+                this.connectionState = 'error';
+                this.lastError = `${reason} (ora României ${roTime})`;
+              }
+            }
+          }
+        } catch (e: any) {
+          if (myGen === this.pollGeneration && this.isPollingActive && !this.isShuttingDown) {
+            this.consecutivePollErrors += 1;
+            const roTime = formatBucharestTimeHms();
+            const rawMsg = String(e?.message || '');
+            const reason = /\babort(ed)?\b/i.test(rawMsg)
+              ? 'Timeout conexiune Telegram API'
+              : sanitizeForLogs(rawMsg || 'Eroare polling Telegram');
+            if (this.consecutivePollErrors >= 2) {
+              this.connectionState = 'error';
+              this.lastError = `${reason} (ora României ${roTime})`;
+            }
+          }
+        } finally {
+          if (this.activePollAbort === pollAbort || myGen === this.pollGeneration) {
+            this.activePollAbort = null;
+          }
+        }
+
+        if (!stopWithoutLoop && myGen === this.pollGeneration && this.isPollingActive && !this.isShuttingDown) {
+          const nextDelayMs =
+            this.consecutivePollErrors === 0
+              ? 1200
+              : Math.min(60_000, 2000 * 2 ** Math.min(this.consecutivePollErrors - 1, 5));
+          this.pollTimer = setTimeout(tick, nextDelayMs);
+        }
+      };
+
+      const p = runCycle().finally(() => {
+        if (this.activePollPromise === p) {
+          this.activePollPromise = null;
+        }
+      });
+      this.activePollPromise = p;
+      await p;
     };
 
     this.pollTimer = setTimeout(tick, 400);
   }
 
   private stopPollingLoop() {
+    this.pollGeneration += 1;
     this.isPollingActive = false;
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
+    }
+    if (this.activePollAbort) {
+      try {
+        this.activePollAbort.abort('intentional_stop');
+      } catch {}
+      this.activePollAbort = null;
     }
   }
 
@@ -755,6 +1105,13 @@ export class TelegramManager {
       const chatType = cq.message?.chat?.type;
       const isGroupChat = chatType === 'group' || chatType === 'supergroup' || chatType === 'channel';
       if (isGroupChat) {
+        if (chatId) {
+          if (this.groupsSeen.size >= 200) {
+            const first = this.groupsSeen.values().next().value;
+            if (first !== undefined) this.groupsSeen.delete(first);
+          }
+          this.groupsSeen.add(chatId);
+        }
         await this.callTelegramApi('answerCallbackQuery', {
           callback_query_id: cqId,
           text: 'Butoanele inline funcționează doar în chat privat.',
@@ -804,6 +1161,7 @@ export class TelegramManager {
         if (result.requiresSeparateConfirmation && result.confirmationId) {
           this.lastPendingApproval = { kind: 'cycle', id: cycleId };
           this.pendingProtectedApproval = { cycleId, confirmationId: result.confirmationId };
+          this.persistPendingApprovalsSyncAndDb();
           if (!replyText.includes(result.confirmationId)) {
             replyText += `\n🔐 ID confirmare: ${result.confirmationId}\nConfirmă: /confirmare ${result.confirmationId}\nApoi aprobă: /aproba ${cycleId} ${result.confirmationId}`;
           }
@@ -814,6 +1172,7 @@ export class TelegramManager {
           if (this.lastPendingApproval?.kind === 'cycle' && this.lastPendingApproval.id === cycleId) {
             this.lastPendingApproval = null;
           }
+          this.persistPendingApprovalsSyncAndDb();
         }
         await this.callTelegramApi('answerCallbackQuery', {
           callback_query_id: cqId,
@@ -836,6 +1195,7 @@ export class TelegramManager {
         const result = await this.hooks.onRejectCycle(cycleId);
         if (this.lastPendingApproval?.kind === 'cycle' && this.lastPendingApproval.id === cycleId) {
           this.lastPendingApproval = null;
+          this.persistPendingApprovalsSyncAndDb();
         }
         await this.callTelegramApi('answerCallbackQuery', {
           callback_query_id: cqId,
@@ -860,6 +1220,7 @@ export class TelegramManager {
           : { ok: false, message: 'Confirmarea rescrierii de cod nu este disponibilă.' };
         if (this.lastPendingApproval?.kind === 'rewrite' && this.lastPendingApproval.id === rewriteId) {
           this.lastPendingApproval = null;
+          this.persistPendingApprovalsSyncAndDb();
         }
         await this.callTelegramApi('answerCallbackQuery', {
           callback_query_id: cqId,
@@ -884,6 +1245,7 @@ export class TelegramManager {
           : { ok: true, message: 'Rescriere anulată.' };
         if (this.lastPendingApproval?.kind === 'rewrite' && this.lastPendingApproval.id === rewriteId) {
           this.lastPendingApproval = null;
+          this.persistPendingApprovalsSyncAndDb();
         }
         await this.callTelegramApi('answerCallbackQuery', {
           callback_query_id: cqId,
@@ -991,11 +1353,20 @@ export class TelegramManager {
     // Point 4: Telegram control / messages / media ONLY work in private chat.
     // In group / supergroup / channel chats, drop SILENTLY (no reply, no buttons, zero data leaks).
     if (!isPrivate) {
+      if (chatId) {
+        if (this.groupsSeen.size >= 200) {
+          const first = this.groupsSeen.values().next().value;
+          if (first !== undefined) this.groupsSeen.delete(first);
+        }
+        this.groupsSeen.add(chatId);
+      }
       const incomingLogged =
         normalizedCmd === '/start' && cmdArg
           ? '/start [cod omis]'
           : isCommand
-            ? redactSecretForLog(text)
+            ? formatSecretLogLabel(text) !== text
+              ? formatSecretLogLabel(text)
+              : redactSecretForLog(text)
             : text
               ? `[Text grup — ${text.length} caractere]`
               : `[Media grup]`;
@@ -1482,6 +1853,7 @@ export class TelegramManager {
             logAction = 'approval';
             if (res.needsApproval && res.cycleId) {
               this.lastPendingApproval = { kind: 'cycle', id: res.cycleId };
+              this.persistPendingApprovalsSyncAndDb();
               replyMarkup = {
                 inline_keyboard: [
                   [
@@ -1513,10 +1885,16 @@ export class TelegramManager {
             reply = 'ℹ️ Nu există nicio propunere sau rescriere de cod în așteptarea aprobării.';
           } else if (target.kind === 'rewrite') {
             const res = this.hooks.onConfirmRewriteCode
-              ? await this.hooks.onConfirmRewriteCode({ rewriteId: target.id, senderName, chatId })
+              ? await this.hooks.onConfirmRewriteCode({
+                  rewriteId: target.id,
+                  confirmationId: explicitConfirmationId,
+                  senderName,
+                  chatId,
+                })
               : { ok: false, message: 'Confirmarea rescrierii de cod nu este disponibilă.' };
-            if (!explicitCycleId || this.lastPendingApproval?.id === target.id) {
+            if (res.ok && (!explicitCycleId || this.lastPendingApproval?.id === target.id)) {
               this.lastPendingApproval = null;
+              this.persistPendingApprovalsSyncAndDb();
             }
             reply = res.message;
             logAction = res.rolledBack ? 'rollback' : 'code_rewrite';
@@ -1526,16 +1904,18 @@ export class TelegramManager {
             if (res.requiresSeparateConfirmation && res.confirmationId) {
               this.lastPendingApproval = { kind: 'cycle', id: target.id };
               this.pendingProtectedApproval = { cycleId: target.id, confirmationId: res.confirmationId };
+              this.persistPendingApprovalsSyncAndDb();
               if (!reply.includes(res.confirmationId)) {
                 reply += `\n🔐 ID confirmare: ${res.confirmationId}\n1) Confirmă: /confirmare ${res.confirmationId}\n2) Apoi aprobă: /aproba ${target.id} ${res.confirmationId}`;
               }
-            } else {
+            } else if (res.ok || res.rolledBack) {
               if (this.pendingProtectedApproval?.cycleId === target.id) {
                 this.pendingProtectedApproval = null;
               }
               if (!explicitCycleId || this.lastPendingApproval?.id === target.id) {
                 this.lastPendingApproval = null;
               }
+              this.persistPendingApprovalsSyncAndDb();
             }
             logAction = res.rolledBack ? 'rollback' : 'approval';
           }
@@ -1552,6 +1932,7 @@ export class TelegramManager {
               : { ok: true, message: 'Rescriere anulată.' };
             if (!explicitId || this.lastPendingApproval?.id === target.id) {
               this.lastPendingApproval = null;
+              this.persistPendingApprovalsSyncAndDb();
             }
             reply = res.message;
             logAction = 'code_rewrite';
@@ -1563,6 +1944,7 @@ export class TelegramManager {
             if (!explicitId || this.lastPendingApproval?.id === target.id) {
               this.lastPendingApproval = null;
             }
+            this.persistPendingApprovalsSyncAndDb();
             reply = res.message;
             logAction = 'approval';
           }
@@ -1771,6 +2153,7 @@ export class TelegramManager {
             reply = staged.message;
             if (staged.ok && staged.rewriteId) {
               this.lastPendingApproval = { kind: 'rewrite', id: staged.rewriteId };
+              this.persistPendingApprovalsSyncAndDb();
               replyMarkup = {
                 inline_keyboard: [
                   [
@@ -1928,6 +2311,7 @@ export class TelegramManager {
             : undefined;
         if (staged.ok && staged.rewriteId) {
           this.lastPendingApproval = { kind: 'rewrite', id: staged.rewriteId };
+          this.persistPendingApprovalsSyncAndDb();
         }
         await this.sendTextMessage(chatId, staged.message, replyMarkup);
         this.addLog({
@@ -2028,6 +2412,7 @@ export class TelegramManager {
           : undefined;
       if (res.needsApproval && res.cycleId) {
         this.lastPendingApproval = { kind: 'cycle', id: res.cycleId };
+        this.persistPendingApprovalsSyncAndDb();
       }
       await this.sendTextMessage(chatId, res.message, replyMarkup);
       this.addLog({

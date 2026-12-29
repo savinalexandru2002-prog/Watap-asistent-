@@ -26,6 +26,7 @@ interface ScheduledMessageItem {
 }
 
 interface ContactMemoryItem {
+  contactRef?: string;
   phone: string;
   name: string;
   tone: string;
@@ -675,10 +676,10 @@ export function SmartMessagingPanel({
             </div>
           ) : (
             memories.map((mem) => (
-              <div key={mem.phone} className="p-3.5 rounded-xl bg-[#05070B] border border-white/[0.07] flex flex-col sm:flex-row sm:items-start justify-between gap-3 text-xs">
+              <div key={mem.contactRef || mem.phone} className="p-3.5 rounded-xl bg-[#05070B] border border-white/[0.07] flex flex-col sm:flex-row sm:items-start justify-between gap-3 text-xs">
                 <div className="space-y-1.5 min-w-0 flex-1">
                   <div className="font-semibold text-white">
-                    👤 {mem.name} <span className="font-mono text-slate-400">(+{mem.phone})</span> · {mem.interactionCount} interacțiuni
+                    👤 {mem.name} <span className="font-mono text-slate-400">({mem.phone})</span> · {mem.interactionCount} interacțiuni
                   </div>
                   <div className="text-slate-300">
                     Ton: <span className="text-emerald-400">{mem.tone}</span> · Subiecte: <span className="text-amber-300">{(mem.keyTopics || []).join(', ') || 'generale'}</span>
@@ -703,7 +704,7 @@ export function SmartMessagingPanel({
                 </div>
                 <button
                   type="button"
-                  onClick={() => handleDeleteMemory(mem.phone)}
+                  onClick={() => handleDeleteMemory(mem.contactRef || mem.phone)}
                   className="h-8 px-3 bg-red-950/60 hover:bg-red-900 border border-red-500/40 text-red-200 rounded-lg text-xs cursor-pointer shrink-0"
                 >
                   🧹 Șterge Memoria (Admin)

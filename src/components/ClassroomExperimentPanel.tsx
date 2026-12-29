@@ -1091,15 +1091,17 @@ export function ClassroomExperimentPanel() {
             <div className="text-xs text-slate-400">Niciun contact salvat în memorie încă.</div>
           ) : (
             <div className="space-y-2 max-h-60 overflow-y-auto pr-1 text-xs">
-              {contactMemories.map((c) => (
-                <div key={c.phone} className="p-2.5 rounded-xl bg-[#0B0E14] border border-white/[0.06] space-y-1">
+              {contactMemories.map((c: any) => {
+                const delKey = c.contactRef || c.phone;
+                return (
+                <div key={delKey} className="p-2.5 rounded-xl bg-[#0B0E14] border border-white/[0.06] space-y-1">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-bold text-white">{c.name}</span>
-                    {confirmMemDelete === c.phone ? (
+                    {confirmMemDelete === delKey ? (
                       <div className="flex gap-1">
                         <button
                           type="button"
-                          onClick={() => void handleDeleteContactMemory(c.phone)}
+                          onClick={() => void handleDeleteContactMemory(delKey)}
                           className="h-6 px-2 rounded bg-rose-600 text-white text-[10px] font-bold cursor-pointer"
                         >
                           Confirmă
@@ -1115,22 +1117,23 @@ export function ClassroomExperimentPanel() {
                     ) : (
                       <button
                         type="button"
-                        onClick={() => setConfirmMemDelete(c.phone)}
+                        onClick={() => setConfirmMemDelete(delKey)}
                         className="h-6 px-2 rounded bg-rose-500/20 text-rose-300 text-[10px] cursor-pointer"
                       >
                         Șterge memoria
                       </button>
                     )}
                   </div>
-                  {c.facts.length > 0 ? (
+                  {Array.isArray(c.facts) && c.facts.length > 0 ? (
                     <div className="text-[11px] text-emerald-300">
-                      {c.facts.map((f) => `${f.label}: ${f.value}`).join(' · ')}
+                      {c.facts.map((f: any) => `${f.label}: ${f.value}`).join(' · ')}
                     </div>
                   ) : (
                     <div className="text-[11px] text-slate-400">{c.summary || 'Fără fapte extrase încă.'}</div>
                   )}
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

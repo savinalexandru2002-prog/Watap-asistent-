@@ -517,7 +517,7 @@ export async function handleInjectInstructionEndpoint(
       })
     );
     if (racedSwarm.aborted || pauseHandle.signal.aborted || (deps.isBauEnabled && !deps.isBauEnabled())) {
-      const startedCalls = Math.min(maxAllowedForRun, Math.max(attemptTracker.count, reservedCalls > 0 ? 1 : 0));
+      const startedCalls = Math.min(maxAllowedForRun, Math.max(0, attemptTracker.count));
       const updatedBudgetPause = applyAtomicDelta(startedCalls);
       const pPause = await deps.persistSetting(
         'autonomous_daily_budget',
@@ -540,7 +540,7 @@ export async function handleInjectInstructionEndpoint(
     if (swarmRes.aborted || pauseHandle.signal.aborted || (deps.isBauEnabled && !deps.isBauEnabled())) {
       const startedCalls = Math.min(
         maxAllowedForRun,
-        Math.max(attemptTracker.count, Number(swarmRes.attemptedCalls || 0), reservedCalls > 0 ? 1 : 0)
+        attemptTracker.count > 0 ? attemptTracker.count : Math.max(0, Number(swarmRes.attemptedCalls || 0))
       );
       const updatedBudgetPause = applyAtomicDelta(startedCalls);
       const pPause = await deps.persistSetting(
@@ -562,8 +562,8 @@ export async function handleInjectInstructionEndpoint(
 
     recordFactJournal('Clasa AI', 'runSwarm', `Motoare: ${(swarmRes.enginesUsed || []).join(', ') || swarmRes.modelUsed || 'necunoscut'} · ${prompt.length} bytes.`);
 
-    const successfulEnginesCount = Math.max(1, swarmRes.enginesUsed?.length || 1);
-    const rawCountedCalls = Math.max(successfulEnginesCount, attemptTracker.count, Number(swarmRes.attemptedCalls || 0));
+    const rawCountedCalls =
+      attemptTracker.count > 0 ? attemptTracker.count : Math.max(0, Number(swarmRes.attemptedCalls || 0));
     const totalCountedCalls = Math.min(maxAllowedForRun, rawCountedCalls);
     const updatedBudget = applyAtomicDelta(totalCountedCalls);
 
@@ -605,6 +605,18 @@ export async function handleInjectInstructionEndpoint(
     const cleanTaskSummary = `Analiză autonomă la cerere (${prompt.length} bytes): ${swarmRes.enginesUsed?.length || 1} AI`;
     const cleanDiffSnippet = 'Nicio modificare de fișier directă propusă (propunere fără modificare aplicată)';
 
+    if (pauseHandle.signal.aborted || (deps.isBauEnabled && !deps.isBauEnabled())) {
+      res.status(409).json({
+        success: false,
+        abortedOnPause: true,
+        attemptedCallsCounted: totalCountedCalls,
+        budgetUsed: updatedBudget,
+        error: 'Bau este pe Pauză — propunerea nu a fost salvată.',
+      });
+      return;
+    }
+
+    const verificationSnapshot = await deps.getHonestHealth();
     if (pauseHandle.signal.aborted || (deps.isBauEnabled && !deps.isBauEnabled())) {
       res.status(409).json({
         success: false,
@@ -720,7 +732,7 @@ export async function handleInjectInstructionEndpoint(
       level: deps.getLevel(),
       budgetLimit: deps.getBudgetLimit(),
       budgetUsed: updatedBudget,
-      verification: await deps.getHonestHealth(),
+      verification: verificationSnapshot,
       repairs: [],
       teamProposal: {
         proposer: {
@@ -800,11 +812,12 @@ export async function handleInjectInstructionEndpoint(
     // DACĂ ROIUL CADE CU EROARE: apelurile încercate se numără cu plafon dur la limita zilnică și se salvează persistent
     const isPausedAbort = Boolean(e?.aborted || pauseHandle.signal.aborted || (deps.isBauEnabled && !deps.isBauEnabled()));
     const hasExplicitAttempted = typeof e?.attemptedCalls === 'number' && Number.isFinite(e.attemptedCalls);
-    const rawAttemptedCalls = hasExplicitAttempted
-      ? Math.max(attemptTracker.count, e.attemptedCalls)
-      : attemptTracker.count > 0
-      ? attemptTracker.count
-      : Math.max(1, validation.estimatedSwarmCalls || 1);
+    const rawAttemptedCalls =
+      attemptTracker.count > 0
+        ? attemptTracker.count
+        : hasExplicitAttempted
+        ? Math.max(0, e.attemptedCalls)
+        : 0;
     const attemptedCalls = Math.min(maxAllowedForRun, rawAttemptedCalls);
     const updatedBudgetFail = applyAtomicDelta(attemptedCalls);
 

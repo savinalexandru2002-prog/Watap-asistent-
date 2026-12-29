@@ -243,11 +243,14 @@ export function registerBauAndStatusRoutes(
         workspaceRoot: deps.workspaceRoot,
       });
       if (!safety.allowed) {
+        const providedConfId = req.body?.stagedConfirmationId ? String(req.body.stagedConfirmationId).trim() : '';
         return res.status(403).json({
           success: false,
           blockedCategory: safety.blockedCategory,
           requiresSeparateConfirmation: Boolean(safety.requiresSeparateConfirmation),
-          error: safety.reason || 'Zonă interzisă fără confirmare separată.',
+          error: providedConfId
+            ? 'Confirmare separată respinsă: stagedConfirmationId este invalid, neconfirmat, expirat sau nu corespunde acțiunii.'
+            : safety.reason || 'Zonă interzisă fără confirmare separată.',
         });
       }
 

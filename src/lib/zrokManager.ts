@@ -25,6 +25,8 @@ export interface ZrokSettings {
   authPauseUntilMs?: number;
 }
 
+export type ZrokTunnelState = 'activ' | 'oprit_de_proprietar' | 'eroare' | 'oprit';
+
 export interface ZrokStatusSnapshot {
   binaryInstalled: boolean;
   version: string | null;
@@ -32,6 +34,11 @@ export interface ZrokStatusSnapshot {
   isRunning: boolean;
   publicUrl: string | null;
   tunnelProvider: 'zrok' | 'cloudflare' | null;
+  tunnelState?: ZrokTunnelState;
+  statusLabel?: string;
+  stoppedByOwner?: boolean;
+  stoppedAtRo?: string | null;
+  authPaused?: boolean;
   fallbackNotice: string | null;
   customName: string;
   autoStart: boolean;
@@ -39,7 +46,9 @@ export interface ZrokStatusSnapshot {
   maskedToken: string | null;
   hasBasicAuth: boolean;
   error: string | null;
+  errorCode?: string | null;
   errorAt: string | null;
+  errorAtRo?: string | null;
   authPauseUntilMs?: number;
   logs: string[];
 }
@@ -99,6 +108,31 @@ let deadTunnelAlertHandler: ((info: { code: number | null; signal: string | null
 let deadTunnelAlertSentForIncident = false;
 let pendingDeadTunnelAlertInfo: { code: number | null; signal: string | null; reason: string } | null = null;
 let manualTunnelStop = false;
+let manualStoppedAtRo: string | null = null;
+let zrokLastErrorCode: string | null = null;
+let zrokLastErrorAtRo: string | null = null;
+let lastFailedAuthToken: string | null = null;
+
+function formatZrokRoTimeHms(date: Date = new Date()): string {
+  try {
+    return new Intl.DateTimeFormat('ro-RO', {
+      timeZone: 'Europe/Bucharest',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(11, 19);
+  }
+}
+
+function extractTunnelErrorCode(msg: string | null): string | null {
+  if (!msg) return null;
+  const m = msg.match(/\bHTTP\s*(401|403|404|429|500|502|503|504)\b|\b(401|403|404|429|502|503|504)\b/i);
+  if (m) return `HTTP ${m[1] || m[2]}`;
+  return 'EROARE_TUNEL';
+}
 
 export function setZrokDeadTunnelAlertHandler(
   handler: ((info: { code: number | null; signal: string | null; reason: string }) => void | boolean | Promise<void | boolean>) | null
@@ -111,6 +145,7 @@ export async function emitDeadTunnelAlertOnce(info: {
   signal: string | null;
   reason: string;
 }): Promise<boolean> {
+  if (manualTunnelStop) return false;
   if (deadTunnelAlertSentForIncident) return false;
   if (!deadTunnelAlertHandler) {
     pendingDeadTunnelAlertInfo = { ...info };
@@ -134,7 +169,7 @@ export async function emitDeadTunnelAlertOnce(info: {
 }
 
 export async function flushPendingDeadTunnelAlert(): Promise<boolean> {
-  if (!pendingDeadTunnelAlertInfo || deadTunnelAlertSentForIncident) return false;
+  if (manualTunnelStop || !pendingDeadTunnelAlertInfo || deadTunnelAlertSentForIncident) return false;
   const info = pendingDeadTunnelAlertInfo;
   return await emitDeadTunnelAlertOnce(info);
 }
@@ -143,11 +178,23 @@ export function resetZrokDeadTunnelIncidentForTest(): void {
   deadTunnelAlertSentForIncident = false;
   pendingDeadTunnelAlertInfo = null;
   manualTunnelStop = false;
+  manualStoppedAtRo = null;
 }
 
-function setZrokLastError(msg: string | null): void {
-  zrokLastError = msg;
-  zrokLastErrorAt = msg ? new Date().toISOString() : null;
+function setZrokLastError(msg: string | null, explicitCode?: string | null): void {
+  if (!msg) {
+    zrokLastError = null;
+    zrokLastErrorAt = null;
+    zrokLastErrorAtRo = null;
+    zrokLastErrorCode = null;
+    return;
+  }
+  const now = new Date();
+  const roTime = formatZrokRoTimeHms(now);
+  zrokLastErrorAt = now.toISOString();
+  zrokLastErrorAtRo = roTime;
+  zrokLastErrorCode = explicitCode || extractTunnelErrorCode(msg);
+  zrokLastError = /\d{2}:\d{2}:\d{2}/.test(msg) ? msg : `${msg} (ora României ${roTime})`;
 }
 
 export function isZrokUnauthorizedError(raw: string): boolean {
@@ -155,28 +202,39 @@ export function isZrokUnauthorizedError(raw: string): boolean {
   return /\b401\b|unauthorized|neautorizat|check the account token|retrying will not change the answer|invalid.*token/i.test(s);
 }
 
-function buildZrokAuthPausedMessage(): string {
-  return 'Tokenul Zrok a fost respins de controller (HTTP 401 neautorizat). Reînnoiește tokenul în panoul Zrok sau în Secrets; auto-start a fost pus pe pauză.';
+function buildZrokAuthPausedMessage(roTime: string = formatZrokRoTimeHms()): string {
+  return `Tokenul Zrok a fost respins de controller (HTTP 401 neautorizat, ora României ${roTime}). Reînnoiește tokenul în panoul Zrok sau în Secrets; auto-start a fost pus pe pauză.`;
 }
 
-export function markZrokAuthPause(): string {
-  const msg = buildZrokAuthPausedMessage();
+export function markZrokAuthPause(failedToken?: string): string {
+  const roTime = formatZrokRoTimeHms();
+  const msg = buildZrokAuthPausedMessage(roTime);
   authPauseStateVersion += 1;
   zrokBackoffAttempts = 3;
   zrokRetryAfterMs = Date.now() + ZROK_AUTH_PAUSE_MS;
   zrokSettingsCache.authPauseUntilMs = zrokRetryAfterMs;
-  setZrokLastError(msg);
+  if (failedToken && failedToken.trim()) {
+    lastFailedAuthToken = failedToken.trim();
+  } else if (zrokSettingsCache.token) {
+    lastFailedAuthToken = zrokSettingsCache.token.trim();
+  }
+  setZrokLastError(msg, 'HTTP 401');
   saveZrokSettings({ authPauseUntilMs: zrokRetryAfterMs }).catch(() => {});
   return msg;
 }
 
-export function clearZrokAuthPause(): void {
+export async function clearZrokAuthPauseAsync(): Promise<void> {
   authPauseStateVersion += 1;
   zrokBackoffAttempts = 0;
   zrokRetryAfterMs = 0;
+  lastFailedAuthToken = null;
   zrokSettingsCache.authPauseUntilMs = 0;
   setZrokLastError(null);
-  saveZrokSettings({ authPauseUntilMs: 0 }).catch(() => {});
+  await saveZrokSettings({ authPauseUntilMs: 0 });
+}
+
+export function clearZrokAuthPause(): void {
+  void clearZrokAuthPauseAsync().catch(() => {});
 }
 
 export function getZrokLogs(): string[] {
@@ -187,37 +245,48 @@ export function clearZrokLogsForTest(): void {
   zrokLogs = [];
 }
 
-export function getZrokBackoffStateForTest(): { attempts: number; retryAfterMs: number; error: string | null; errorAt: string | null } {
-  return { attempts: zrokBackoffAttempts, retryAfterMs: zrokRetryAfterMs, error: zrokLastError, errorAt: zrokLastErrorAt };
+export function getZrokBackoffStateForTest(): { attempts: number; retryAfterMs: number; error: string | null; errorAt: string | null; errorAtRo: string | null } {
+  return { attempts: zrokBackoffAttempts, retryAfterMs: zrokRetryAfterMs, error: zrokLastError, errorAt: zrokLastErrorAt, errorAtRo: zrokLastErrorAtRo };
 }
 
 export function sanitizeZrokLogLine(raw: string, extraSecrets: string[] = []): string {
   let clean = String(raw || '').replace(/\x1b\[[0-9;]*m/g, '').trim();
   if (!clean) return '';
 
-  // Scrub URL user:pass@ credentials and sensitive query parameters BEFORE preserving public tunnel URLs
+  // Scrub URL user:pass@ credentials and sensitive query parameters BEFORE preserving clean public tunnel hosts
   clean = clean
     .replace(/(https?:\/\/)([^\s/@:]+):([^\s/@]+)@/gi, '$1[ASCUNS]:[ASCUNS]@')
     .replace(/([?&](?:token|access_token|auth|key|api_key|apikey|secret|password|sig|signature)=)([^&\s"'<>]+)/gi, '$1[ASCUNS]');
 
-  // Preserve clean public tunnel URLs (origin + path, query tokens already scrubbed)
+  // Preserve clean origin-only public tunnel URLs without paths/query/secrets (keeps existing audit & health logs readable)
   const preservedUrls: string[] = [];
-  clean = clean.replace(/https:\/\/[a-zA-Z0-9._-]+(?:\.zrok\.io|\.trycloudflare\.com)[^\s"'<>]*/gi, (match) => {
+  clean = clean.replace(/https:\/\/[a-zA-Z0-9._-]+(?:\.shares?\.zrok\.io|\.trycloudflare\.com)(?:\/[a-zA-Z0-9_.-]*(?:\?token=\[ASCUNS\])?)?/gi, (match) => {
     const idx = preservedUrls.push(match) - 1;
     return `__ZROK_SAFE_URL_${idx}__`;
   });
 
+  const basicParts = (zrokSettingsCache.basicAuth || '').split(':').filter((p) => p.trim().length >= 3);
   const secrets = [
     zrokSettingsCache.token,
+    zrokSettingsCache.basicAuth,
+    ...basicParts,
     process.env.ZROK_TOKEN,
+    process.env.ZROK_ENABLE_TOKEN,
     process.env.CLOUDFLARE_TUNNEL_TOKEN,
     ...extraSecrets,
   ]
     .map((s) => String(s || '').trim())
-    .filter((s) => s.length >= 6);
+    .filter((s) => s.length >= 4);
 
   for (const secret of secrets) {
     clean = clean.split(secret).join('[ASCUNS]');
+  }
+
+  // Mask custom tunnel name mentions (Numele "...", Subdomeniul "...", -n public:...)
+  const customName = (zrokSettingsCache.customName || '').trim();
+  if (customName && customName.length >= 3) {
+    clean = clean.split(`public:${customName}`).join('public:[ASCUNS]');
+    clean = clean.split(`"${customName}"`).join('"[ASCUNS]"');
   }
 
   clean = clean
@@ -225,8 +294,11 @@ export function sanitizeZrokLogLine(raw: string, extraSecrets: string[] = []): s
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[ASCUNS]')
     .replace(/(Basic\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[ASCUNS]')
     .replace(/(basic-auth(?:\s*[:=]\s*|\s+))(\S+)/gi, '$1[ASCUNS]')
+    .replace(/(\b-n\s+public:)(\S+)/gi, '$1[ASCUNS]')
     .replace(/((?:--token|-t|--account-token|\?token=|&token=|token:)\s*=?\s*)(\S+)/gi, '$1[ASCUNS]')
-    .replace(/((?:zrok_?token|cloudflare_?tunnel_?token|account_?token)\s*[:=]\s*["']?)([^\s"',;]+)/gi, '$1[ASCUNS]');
+    .replace(/((?:zrok_?token|cloudflare_?tunnel_?token|account_?token|parol[aă]|password|pass)\s*[:=]\s*["']?)([^\s"',;]+)/gi, '$1[ASCUNS]')
+    // Mask remaining private/external full URLs with paths/queries that are not preserved public tunnel roots
+    .replace(/https?:\/\/(?!127\.0\.0\.1|localhost|__ZROK_SAFE_URL_)[^\s"'<>]+/gi, '[URL_MASCAT]');
 
   preservedUrls.forEach((url, idx) => {
     clean = clean.replace(`__ZROK_SAFE_URL_${idx}__`, url);
@@ -271,10 +343,24 @@ function getZrokBasicAuthHeader(basicAuth?: string): Record<string, string> {
   return {};
 }
 
+export function validateZrokBasicAuthFormat(raw: string): { valid: boolean; normalized: string; error?: string } {
+  const val = String(raw || '').trim();
+  if (!val) {
+    return { valid: true, normalized: '' };
+  }
+  if (/\s/.test(val)) {
+    return { valid: false, normalized: val, error: 'Basic Auth invalid: nu poate conține spații. Folosește formatul user:parola.' };
+  }
+  const colonIdx = val.indexOf(':');
+  if (colonIdx <= 0 || colonIdx >= val.length - 1) {
+    return { valid: false, normalized: val, error: 'Basic Auth invalid: folosește exact formatul user:parola (ex: admin:Parola123).' };
+  }
+  return { valid: true, normalized: val };
+}
+
 export function hasConfiguredZrokBasicAuth(expectedBasicAuth?: string): boolean {
   const val = (expectedBasicAuth ?? zrokSettingsCache.basicAuth ?? '').trim();
-  const colonIdx = val.indexOf(':');
-  return colonIdx > 0 && colonIdx < val.length - 1;
+  return validateZrokBasicAuthFormat(val).valid && val.length > 0;
 }
 
 export function setZrokBasicAuthCacheForTest(basicAuth: string): void {
@@ -331,14 +417,21 @@ export function sanitizeTunnelError(raw: string): string {
   if (!clean) return 'Eroare necunoscută tunel.';
   const activeTok = (zrokSettingsCache.token || process.env.ZROK_TOKEN || '').trim();
   const cfTok = (process.env.CLOUDFLARE_TUNNEL_TOKEN || '').trim();
-  for (const secret of [activeTok, cfTok, ZROK_BIN_PATH, CLOUDFLARED_BIN_PATH]) {
-    if (secret && secret.length >= 6) {
+  const basicParts = (zrokSettingsCache.basicAuth || '').split(':').filter((p) => p.trim().length >= 4);
+  const customName = (zrokSettingsCache.customName || '').trim();
+  for (const secret of [activeTok, cfTok, zrokSettingsCache.basicAuth, ...basicParts, ZROK_BIN_PATH, CLOUDFLARED_BIN_PATH]) {
+    if (secret && secret.length >= 4) {
       clean = clean.split(secret).join('[ASCUNS]');
     }
+  }
+  if (customName && customName.length >= 3) {
+    clean = clean.split(`"${customName}"`).join('"[ASCUNS]"').split(`public:${customName}`).join('public:[ASCUNS]');
   }
   clean = clean
     .replace(/(zrok2?\s+(?:enable|share|delete|overview)[^\n]*)/gi, '[comanda_zrok_ascunsa]')
     .replace(/(Bearer\s+[A-Za-z0-9._-]+)/gi, 'Bearer [ASCUNS]')
+    .replace(/(Basic\s+[A-Za-z0-9._+/=-]+)/gi, 'Basic [ASCUNS]')
+    .replace(/https?:\/\/[^\s"'<>]+/gi, '[URL_MASCAT]')
     .replace(/\b[a-zA-Z0-9]{18,}\b/g, (tok) => (/^trycloudflare|localhost|shares$/i.test(tok) ? tok : '[ID_ASCUNS]'));
   return clean.slice(0, 160);
 }
@@ -352,6 +445,7 @@ export function isCloudflareFallbackConfigured(): boolean {
 }
 
 export function canWatchdogAutoStartZrok(): boolean {
+  if (manualTunnelStop) return false;
   if (zrokRunning || zrokProcess || cloudflaredProcess || startInFlight) return false;
   const pausedUntil = Math.max(zrokRetryAfterMs, Number(zrokSettingsCache.authPauseUntilMs || 0));
   return Date.now() >= pausedUntil;
@@ -668,6 +762,23 @@ function decryptZrokTokenFromDb(stored: string): string {
   }
 }
 
+export function resetZrokSettingsForTest(): void {
+  settingsLoaded = false;
+  authPauseStateVersion = 0;
+  zrokRetryAfterMs = 0;
+  zrokBackoffAttempts = 0;
+  lastFailedAuthToken = null;
+  zrokSettingsCache = {
+    token: process.env.ZROK_TOKEN || '',
+    customName: process.env.ZROK_CUSTOM_NAME || '',
+    autoStart: process.env.ZROK_AUTO_START === 'true',
+    basicAuth: '',
+    lastPublicUrl: '',
+    authPauseUntilMs: 0,
+  };
+  setZrokLastError(null);
+}
+
 async function loadZrokSettings(): Promise<ZrokSettings> {
   if (settingsLoaded) return zrokSettingsCache;
   try {
@@ -739,10 +850,19 @@ function execZrok(
   extraEnv?: Record<string, string>
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
+    // SECURITY: callers never put token in `args` for `enable`; read it strictly from ZROK_ENABLE_TOKEN env var.
+    const envMerged = extraEnv ? { ...getZrokEnv(), ...extraEnv } : getZrokEnv();
+    const needsEnvTokenWrapper = args[0] === 'enable' && Boolean(extraEnv?.ZROK_ENABLE_TOKEN) && !args.includes(extraEnv!.ZROK_ENABLE_TOKEN);
+    const cmd = needsEnvTokenWrapper ? '/bin/sh' : ZROK_BIN_PATH;
+    const cmdArgs = needsEnvTokenWrapper
+      ? ['-c', '"$ZROK_BIN_EXEC" enable "$ZROK_ENABLE_TOKEN" "$@"', 'zrok2', ...args.slice(1)]
+      : args;
+    const cmdEnv = needsEnvTokenWrapper ? { ...envMerged, ZROK_BIN_EXEC: ZROK_BIN_PATH } : envMerged;
+
     execFile(
-      ZROK_BIN_PATH,
-      args,
-      { env: extraEnv ? { ...getZrokEnv(), ...extraEnv } : getZrokEnv(), timeout: timeoutMs },
+      cmd,
+      cmdArgs,
+      { env: cmdEnv, timeout: timeoutMs },
       (err, stdout, stderr) => {
         if (err) {
           const msg = (stderr || stdout || err.message || 'zrok command failed').toString().trim();
@@ -943,10 +1063,15 @@ async function cleanupStaleZrokResources(
   }
 }
 
-async function stopTunnelProcessOnly(): Promise<void> {
+async function stopTunnelProcessOnly(isOwnerStop: boolean = false): Promise<void> {
   manualTunnelStop = true;
+  if (isOwnerStop) {
+    manualStoppedAtRo = formatZrokRoTimeHms();
+    setZrokLastError(null);
+    zrokBackoffAttempts = 0;
+  }
   if (zrokProcess) {
-    pushZrokLog('Se oprește tunelul Zrok...');
+    pushZrokLog(isOwnerStop ? `Tunel oprit de proprietar la ${manualStoppedAtRo}.` : 'Se oprește tunelul Zrok...');
     const proc = zrokProcess;
     zrokProcess = null;
     try {
@@ -956,9 +1081,11 @@ async function stopTunnelProcessOnly(): Promise<void> {
         if (!proc.killed) proc.kill('SIGTERM');
       } catch {}
     } catch {}
+  } else if (isOwnerStop) {
+    pushZrokLog(`Tunel oprit de proprietar la ${manualStoppedAtRo}.`);
   }
   if (cloudflaredProcess) {
-    pushZrokLog('Se oprește tunelul de rezervă Cloudflare...');
+    pushZrokLog(isOwnerStop ? `Tunel Cloudflare oprit de proprietar la ${manualStoppedAtRo}.` : 'Se oprește tunelul de rezervă Cloudflare...');
     const cfProc = cloudflaredProcess;
     cloudflaredProcess = null;
     try {
@@ -981,23 +1108,48 @@ async function buildStatusSnapshot(): Promise<ZrokStatusSnapshot> {
   const binaryInstalled = fs.existsSync(ZROK_BIN_PATH);
   const [version, isEnabled] = await Promise.all([getZrokVersion(), checkZrokEnabled()]);
   const hasLiveProc = Boolean(zrokProcess || cloudflaredProcess);
+  const isLive = zrokRunning && hasLiveProc;
+  const pausedUntil = Math.max(zrokRetryAfterMs, Number(settings.authPauseUntilMs || 0));
+  const authPaused = pausedUntil > Date.now();
+
+  let tunnelState: ZrokTunnelState = 'oprit';
+  let statusLabel = 'Oprit';
+  if (isLive) {
+    tunnelState = 'activ';
+    statusLabel = activeTunnelProvider === 'cloudflare' ? 'Activ (Cloudflare)' : 'Activ (Zrok)';
+  } else if (zrokLastError) {
+    tunnelState = 'eroare';
+    const errCode = zrokLastErrorCode || extractTunnelErrorCode(zrokLastError) || 'EROARE';
+    const errRo = zrokLastErrorAtRo || formatZrokRoTimeHms();
+    statusLabel = `Eroare (${errCode}, ora României ${errRo})`;
+  } else if (manualTunnelStop) {
+    tunnelState = 'oprit_de_proprietar';
+    statusLabel = manualStoppedAtRo ? `Oprit de proprietar (${manualStoppedAtRo})` : 'Oprit de proprietar';
+  }
 
   return {
     binaryInstalled,
     version,
     isEnabled,
-    isRunning: zrokRunning && hasLiveProc,
-    publicUrl: zrokPublicUrl,
-    tunnelProvider: zrokRunning && hasLiveProc ? activeTunnelProvider : null,
+    isRunning: isLive,
+    publicUrl: isLive ? zrokPublicUrl : null,
+    tunnelProvider: isLive ? activeTunnelProvider : null,
+    tunnelState,
+    statusLabel,
+    stoppedByOwner: manualTunnelStop,
+    stoppedAtRo: manualStoppedAtRo,
+    authPaused,
     fallbackNotice: zrokFallbackNotice,
     customName: settings.customName,
-    autoStart: settings.autoStart,
+    autoStart: authPaused ? false : settings.autoStart,
     hasToken: Boolean(activeToken),
     maskedToken: maskToken(activeToken),
-    hasBasicAuth: Boolean(settings.basicAuth),
+    hasBasicAuth: hasConfiguredZrokBasicAuth(settings.basicAuth),
     error: zrokLastError,
+    errorCode: zrokLastErrorCode,
     errorAt: zrokLastErrorAt,
-    authPauseUntilMs: Math.max(zrokRetryAfterMs, Number(settings.authPauseUntilMs || 0)),
+    errorAtRo: zrokLastErrorAtRo,
+    authPauseUntilMs: pausedUntil,
     logs: [...zrokLogs],
   };
 }
@@ -1086,11 +1238,11 @@ export async function enableZrok(
     // Verify existing environment is still authorized on the Zrok controller
     try {
       await runExec(['overview', '--json'], 8000);
-      await saveZrokSettings({ token: cleanToken });
+      await saveZrokSettings({ token: cleanToken, authPauseUntilMs: 0 });
       if (!opts?.execFn) {
         await cleanupStaleZrokResources(localEnv.envZId);
       }
-      clearZrokAuthPause();
+      await clearZrokAuthPauseAsync();
       pushZrokLog('Mediul Zrok existent este valid și conectat direct (fără duplicate).');
       return buildStatusSnapshot();
     } catch (verifyErr: any) {
@@ -1136,11 +1288,11 @@ export async function enableZrok(
     wipeLocalZrokEnv();
   }
 
-  pushZrokLog('Se activează mediul Zrok cu noul token (via env, nu argument CLI)...');
+  pushZrokLog('Se activează mediul Zrok (tokenul este citit din variabila de mediu securizată, fără argument CLI)...');
   try {
-    // SECURITY: never pass Zrok token as a CLI argument (visible in process list / ps aux).
+    // SECURITY: never pass Zrok token in CLI args array; pass strictly via env vars.
     const { stdout, stderr } = await runExec(
-      ['enable', cleanToken, '--headless', '-d', description],
+      ['enable', '--headless', '-d', description],
       20000,
       { ZROK_TOKEN: cleanToken, ZROK_ENABLE_TOKEN: cleanToken }
     );
@@ -1149,9 +1301,9 @@ export async function enableZrok(
     if (!opts?.execFn) {
       const freshEnv = readLocalZrokEnv();
       await cleanupStaleZrokResources(freshEnv?.envZId);
-      await saveZrokSettings({ token: cleanToken });
     }
-    clearZrokAuthPause();
+    await saveZrokSettings({ token: cleanToken, authPauseUntilMs: 0 });
+    await clearZrokAuthPauseAsync();
     pushZrokLog('Zrok activat cu succes! Conexiunile vechi au fost curățate.');
   } catch (err: any) {
     // Restore previous working environment if activation failed
@@ -1167,7 +1319,7 @@ export async function enableZrok(
           startCfFallback: opts.startCfFallback,
         });
       }
-      const pausedMsg = markZrokAuthPause();
+      const pausedMsg = markZrokAuthPause(cleanToken);
       pushZrokLog(pausedMsg, [cleanToken]);
       throw new Error(pausedMsg);
     }
@@ -1184,12 +1336,12 @@ export async function enableZrok(
 }
 
 export async function stopZrokTunnel(): Promise<ZrokStatusSnapshot> {
-  await stopTunnelProcessOnly();
+  await stopTunnelProcessOnly(true);
   return buildStatusSnapshot();
 }
 
 export async function disableZrok(): Promise<ZrokStatusSnapshot> {
-  await stopTunnelProcessOnly();
+  await stopTunnelProcessOnly(true);
   await killOrphanedZrokShareProcesses();
   try {
     if (fs.existsSync(ZROK_BIN_PATH)) {
@@ -1197,9 +1349,9 @@ export async function disableZrok(): Promise<ZrokStatusSnapshot> {
     }
   } catch {}
   wipeLocalZrokEnv();
-  await saveZrokSettings({ token: '', autoStart: false, lastPublicUrl: '' });
+  await saveZrokSettings({ token: '', autoStart: false, lastPublicUrl: '', authPauseUntilMs: 0 });
   setZrokLastError(null);
-  pushZrokLog('Mediul Zrok a fost dezactivat și tokenul șters.');
+  pushZrokLog('Mediul Zrok a fost dezactivat de administrator și tokenul șters.');
   return buildStatusSnapshot();
 }
 
@@ -1212,10 +1364,18 @@ export async function updateZrokPreferences(partial: {
     typeof partial.customName === 'string'
       ? partial.customName.trim().toLowerCase().replace(/[^a-z0-9-]/g, '')
       : undefined;
+  let normalizedBasicAuth: string | undefined = undefined;
+  if (typeof partial.basicAuth === 'string') {
+    const check = validateZrokBasicAuthFormat(partial.basicAuth);
+    if (!check.valid) {
+      throw new Error(check.error || 'Format Basic Auth invalid (folosește user:parola).');
+    }
+    normalizedBasicAuth = check.normalized;
+  }
   await saveZrokSettings({
     ...(cleanName !== undefined ? { customName: cleanName } : {}),
     ...(typeof partial.autoStart === 'boolean' ? { autoStart: partial.autoStart } : {}),
-    ...(typeof partial.basicAuth === 'string' ? { basicAuth: partial.basicAuth.trim() } : {}),
+    ...(normalizedBasicAuth !== undefined ? { basicAuth: normalizedBasicAuth } : {}),
   });
   return buildStatusSnapshot();
 }
@@ -1237,8 +1397,20 @@ export async function startZrokTunnel(
     }
   }
 
-  // Only clear 401 pause / backoff when an explicit NEW token is supplied.
-  if (opts?.token && opts.token.trim()) {
+  // Validate Basic Auth format BEFORE starting tunnel if supplied
+  if (typeof opts?.basicAuth === 'string') {
+    const check = validateZrokBasicAuthFormat(opts.basicAuth);
+    if (!check.valid) {
+      throw new Error(check.error || 'Format Basic Auth invalid (folosește user:parola).');
+    }
+  }
+
+  // Explicit user start resets manual stop; only clear 401 pause when a DIFFERENT non-empty token is supplied.
+  if (!opts?.fromWatchdog) {
+    manualTunnelStop = false;
+    manualStoppedAtRo = null;
+  }
+  if (opts?.token && opts.token.trim() && opts.token.trim() !== lastFailedAuthToken) {
     zrokBackoffAttempts = 0;
     zrokRetryAfterMs = 0;
   }
@@ -1614,20 +1786,27 @@ async function startZrokTunnelInternal(
           return;
         }
 
-        if (wasStarting) {
-          if (!manualTunnelStop) {
-            void emitDeadTunnelAlertOnce({
-              code: code ?? null,
-              signal: signal ?? null,
-              reason: `Tunelul Zrok s-a oprit neașteptat la pornire (cod=${code ?? 'null'}, signal=${signal ?? 'none'}).`,
-            });
+        if (manualTunnelStop) {
+          if (wasStarting) {
+            settled = true;
+            clearTimers();
+            resolve(await buildStatusSnapshot());
           }
+          return;
+        }
+
+        if (wasStarting) {
+          void emitDeadTunnelAlertOnce({
+            code: code ?? null,
+            signal: signal ?? null,
+            reason: `Tunelul Zrok s-a oprit neașteptat la pornire (cod=${code ?? 'null'}, signal=${signal ?? 'none'}).`,
+          });
           finishError(
             attemptLogs[attemptLogs.length - 1] ||
               zrokLogs[zrokLogs.length - 1] ||
               `Tunelul Zrok s-a oprit neașteptat (cod ${code ?? 'unknown'}).`
           );
-        } else if (!manualTunnelStop) {
+        } else {
           void emitDeadTunnelAlertOnce({
             code: code ?? null,
             signal: signal ?? null,
@@ -1656,9 +1835,10 @@ export async function autoStartZrokIfConfigured(port: number = 3000): Promise<vo
   registerZrokShutdownHooks();
   const settings = await loadZrokSettings();
   const token = (settings.token || process.env.ZROK_TOKEN || '').trim();
+  const pausedUntil = Math.max(zrokRetryAfterMs, Number(settings.authPauseUntilMs || 0));
 
   // Always keep .zrok2 environment synced with latest DB token even when autoStart is disabled
-  if (token) {
+  if (token && pausedUntil <= Date.now()) {
     try {
       await syncLocalEnvWithSettings();
     } catch (err: any) {
@@ -1676,7 +1856,7 @@ export async function autoStartZrokIfConfigured(port: number = 3000): Promise<vo
             return;
           }
         }
-        markZrokAuthPause();
+        markZrokAuthPause(token);
         console.info('[ZROK] Startup token sync paused: controller returned 401 unauthorized (update ZROK_TOKEN in Zrok panel/Secrets).');
         return;
       }
@@ -1684,13 +1864,18 @@ export async function autoStartZrokIfConfigured(port: number = 3000): Promise<vo
     }
   }
 
-  const shouldStart = Boolean(token) && (settings.autoStart || process.env.ZROK_AUTO_START === 'true');
+  const latestPausedUntil = Math.max(zrokRetryAfterMs, Number(zrokSettingsCache.authPauseUntilMs || 0));
+  const shouldStart =
+    Boolean(token) &&
+    Boolean(settings.autoStart) &&
+    !manualTunnelStop &&
+    latestPausedUntil <= Date.now();
   if (!shouldStart) return;
 
   // Wait 3 seconds for Express server to fully bind to port before launching tunnel
   setTimeout(async () => {
     try {
-      if (zrokRunning || startInFlight) return;
+      if (zrokRunning || startInFlight || !canWatchdogAutoStartZrok()) return;
       console.log('[ZROK] Auto-starting public Zrok tunnel for entire site...');
       const status = await startZrokTunnel(port, { fromWatchdog: true });
       if (status.publicUrl) {
