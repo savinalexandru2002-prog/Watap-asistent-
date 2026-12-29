@@ -1796,6 +1796,38 @@ export async function runBauCommitVerification(deps: {
 }
 
 // Point 9: Caietul echipei, Plan Bau aprobat, Bule de gândire, Voce toggle, Scanare securitate & Lucrul colaborativ
+export interface LiveProblemDescriptor {
+  id: string;
+  title: string;
+  defaultTier?: 'cheap' | 'strong';
+}
+
+export interface ConfiguredProviderForTeam {
+  id: string;
+  name: string;
+  model: string;
+  isConfigured: boolean;
+  verifiedWorking?: boolean;
+  errorCode?: string | null;
+}
+
+export interface TeamAssignment {
+  problemId: string;
+  problemTitle: string;
+  providerId: string;
+  providerName: string;
+  model: string;
+  tier: 'cheap' | 'strong';
+  brief: string;
+  status: 'planned' | 'running' | 'confirmed' | 'proposed' | 'rejected' | 'failed';
+  fallbackFrom?: string;
+  evidence?: string;
+  proposal?: string;
+  remyVerdict?: string;
+  notebookEntryId?: string;
+  updatedAt: string;
+}
+
 export interface TeamPlan {
   id: string;
   title: string;
@@ -1803,11 +1835,19 @@ export interface TeamPlan {
   budgetMaxCalls: number;
   stopConditions: string[];
   status: 'draft' | 'approved' | 'rejected';
+  assignments?: TeamAssignment[];
   createdAt: string;
   updatedAt: string;
   approvedBy?: string;
   approvedAt?: string;
   rejectReason?: string;
+}
+
+const CHEAP_FIRST_ORDER = ['groq', 'cerebras', 'zai', 'opensource', 'gemini', 'openrouter', 'mistral', 'cohere', 'huggingface', 'nvidia', 'deepseek', 'claude', 'openai', 'qwen', 'xai', 'perplexity', 'github'];
+
+function rankCheapFirst(providerId: string): number {
+  const idx = CHEAP_FIRST_ORDER.indexOf(providerId.toLowerCase());
+  return idx === -1 ? 50 : idx;
 }
 
 let teamNotebookEntries: TeamNotebookEntry[] = [];
@@ -1816,7 +1856,12 @@ const agentThoughtBubbles = new Map<string, AgentThoughtBubble>();
 let classroomVoiceEnabled: boolean = true;
 
 export function getTeamPlan(): TeamPlan | null {
-  return currentTeamPlan ? { ...currentTeamPlan } : null;
+  return currentTeamPlan
+    ? {
+        ...currentTeamPlan,
+        assignments: currentTeamPlan.assignments ? currentTeamPlan.assignments.map((a) => ({ ...a })) : undefined,
+      }
+    : null;
 }
 
 export function createTeamPlan(params: {
@@ -1824,6 +1869,7 @@ export function createTeamPlan(params: {
   allowedActions?: string[];
   budgetMaxCalls?: number;
   stopConditions?: string[];
+  assignments?: TeamAssignment[];
 }): TeamPlan {
   const now = new Date().toISOString();
   currentTeamPlan = {
@@ -1833,16 +1879,251 @@ export function createTeamPlan(params: {
       ? params.allowedActions
       : ['investigație', 'propunere patch fără aplicare', 'verificare Remy', 'scanare cod propriu']
     ).map((a) => sanitizeTextForClassroom(redactSecretsBeforeAi(a)).slice(0, 80)),
-    budgetMaxCalls: Math.max(1, Math.min(20, Math.floor(Number(params.budgetMaxCalls ?? 4)))),
+    budgetMaxCalls: Math.max(1, Math.min(20, Math.floor(Number(params.budgetMaxCalls ?? 6)))),
     stopConditions: (params.stopConditions && params.stopConditions.length > 0
       ? params.stopConditions
       : ['Bau pe Pauză', 'epuizare buget', 'eroare securitate', 'respingere Remy']
     ).map((s) => sanitizeTextForClassroom(redactSecretsBeforeAi(s)).slice(0, 80)),
     status: 'draft',
+    assignments: params.assignments ? params.assignments.map((a) => ({ ...a })) : undefined,
     createdAt: now,
     updatedAt: now,
   };
-  return { ...currentTeamPlan };
+  return getTeamPlan()!;
+}
+
+/**
+ * Bau creează planul structurat asignând câte o singură problemă mică doar AI-urilor REAL configurate.
+ * AI-urile neconfigurate NU primesc nicio treabă. Modelele ieftine sunt alese primele.
+ */
+export function createStructuredBauPlan(params: {
+  title?: string;
+  problems: LiveProblemDescriptor[];
+  providers: ConfiguredProviderForTeam[];
+  budgetMaxCalls?: number;
+}): { plan: TeamPlan; unassignedProblems: string[]; skippedProviders: string[] } {
+  const eligible = params.providers
+    .filter((p) => p && p.isConfigured && p.id !== 'swarm')
+    .sort((a, b) => rankCheapFirst(a.id) - rankCheapFirst(b.id));
+  const skippedProviders = params.providers
+    .filter((p) => !p.isConfigured && p.id !== 'swarm')
+    .map((p) => p.id);
+
+  const now = new Date().toISOString();
+  const assignments: TeamAssignment[] = [];
+  const unassignedProblems: string[] = [];
+
+  for (let i = 0; i < params.problems.length; i++) {
+    const prob = params.problems[i];
+    if (eligible.length === 0) {
+      unassignedProblems.push(prob.id);
+      continue;
+    }
+    const chosen =
+      prob.defaultTier === 'strong'
+        ? eligible[eligible.length - 1]
+        : eligible[i % eligible.length];
+    const brief = buildSpecialistBrief({
+      task: prob.title,
+      limits: 'O singură problemă mică. Fără secrete, fără cod aplicat automat, fără ștergeri.',
+      budgetCalls: 1,
+    });
+    assignments.push({
+      problemId: prob.id,
+      problemTitle: sanitizeTextForClassroom(prob.title).slice(0, 120),
+      providerId: chosen.id,
+      providerName: sanitizeTextForClassroom(chosen.name).slice(0, 60),
+      model: sanitizeTextForClassroom(chosen.model).slice(0, 80),
+      tier: prob.defaultTier === 'strong' ? 'strong' : 'cheap',
+      brief,
+      status: 'planned',
+      updatedAt: now,
+    });
+  }
+
+  const plan = createTeamPlan({
+    title: params.title || 'Plan Bau: câte o problemă pentru fiecare AI configurat (ieftin întâi)',
+    budgetMaxCalls: params.budgetMaxCalls ?? Math.max(1, Math.min(12, assignments.length || 4)),
+    assignments,
+  });
+  setAgentThoughtBubble(
+    'bau',
+    'Bau (Șef Echipă)',
+    `Plan pregătit: ${assignments.length} sarcini pentru ${eligible.length} AI configurați. Așteaptă aprobarea lui Alexandru.`
+  );
+  return { plan, unassignedProblems, skippedProviders };
+}
+
+export async function dispatchApprovedTeamPlan(deps: {
+  configuredProviders: ConfiguredProviderForTeam[];
+  callProvider: (
+    providerId: string,
+    brief: string,
+    signal: AbortSignal
+  ) => Promise<{ ok: boolean; text?: string; modelUsed?: string; error?: string }>;
+  remyVerify: (assignment: TeamAssignment, outputText: string) => Promise<{ ok: boolean; reason: string }>;
+  persistSetting?: PersistBauFn | ((key: string, val: string) => Promise<boolean>);
+  workspaceRoot?: string;
+}): Promise<{
+  ok: boolean;
+  message: string;
+  assignments: TeamAssignment[];
+  callsUsed: number;
+}> {
+  const isBauPausedNow = () => !bauState.enabled || bauState.status === 'paused';
+  if (isBauPausedNow()) {
+    return {
+      ok: false,
+      message: 'Bau este pe Pauză. Echipa și vocea rămân oprite.',
+      assignments: currentTeamPlan?.assignments || [],
+      callsUsed: 0,
+    };
+  }
+  if (!currentTeamPlan || currentTeamPlan.status !== 'approved') {
+    return {
+      ok: false,
+      message: 'Fără plan Bau aprobat de Alexandru la catedră, echipa nu pornește.',
+      assignments: currentTeamPlan?.assignments || [],
+      callsUsed: 0,
+    };
+  }
+  const eligible = deps.configuredProviders
+    .filter((p) => p && p.isConfigured && p.id !== 'swarm')
+    .sort((a, b) => rankCheapFirst(a.id) - rankCheapFirst(b.id));
+
+  if (eligible.length === 0) {
+    return {
+      ok: false,
+      message: 'Nu există niciun AI configurat cu cheie reală. Echipa nu inventează rezultate.',
+      assignments: currentTeamPlan.assignments || [],
+      callsUsed: 0,
+    };
+  }
+
+  const assignments = currentTeamPlan.assignments || [];
+  let callsUsed = 0;
+  const maxCalls = currentTeamPlan.budgetMaxCalls || 6;
+  const { signal, cleanup } = createLinkedBauAbortController();
+
+  try {
+    for (const task of assignments) {
+      if (isBauPausedNow() || signal.aborted) {
+        setAgentThoughtBubble('bau', 'Bau (Șef Echipă)', 'Pauză detectată — opresc echipa imediat.');
+        break;
+      }
+      if (callsUsed >= maxCalls) {
+        setAgentThoughtBubble('bau', 'Bau (Șef Echipă)', `Bugetul planului (${maxCalls}) a fost atins — oprire sigură.`);
+        break;
+      }
+
+      task.status = 'running';
+      task.updatedAt = new Date().toISOString();
+
+      // Order: assigned provider first, then remaining configured providers as automatic fallback
+      const chain = [
+        eligible.find((p) => p.id === task.providerId) || eligible[0],
+        ...eligible.filter((p) => p.id !== task.providerId),
+      ].filter(Boolean) as ConfiguredProviderForTeam[];
+
+      let succeeded = false;
+      let lastError = 'Niciun răspuns valid.';
+      let outputText = '';
+      let actualProvider = chain[0];
+
+      for (let i = 0; i < chain.length; i++) {
+        if (isBauPausedNow() || signal.aborted || callsUsed >= maxCalls) break;
+        const candidate = chain[i];
+        actualProvider = candidate;
+        callsUsed += 1;
+
+        setAgentThoughtBubble(
+          candidate.id,
+          candidate.name,
+          `Pas curent: ${task.problemTitle} (încercare ${i + 1})`
+        );
+
+        let res: { ok: boolean; text?: string; modelUsed?: string; error?: string };
+        try {
+          res = await deps.callProvider(candidate.id, task.brief, signal);
+        } catch (err: any) {
+          res = { ok: false, error: err?.message || 'Eroare apel AI' };
+        }
+
+        if (res.ok && res.text && res.text.trim().length > 0) {
+          outputText = sanitizeTextForClassroom(redactSecretsBeforeAi(res.text.trim())).slice(0, 600);
+          if (i > 0) {
+            task.fallbackFrom = task.providerId;
+            task.providerId = candidate.id;
+            task.providerName = candidate.name;
+            task.model = sanitizeTextForClassroom(res.modelUsed || candidate.model).slice(0, 80);
+          } else if (res.modelUsed) {
+            task.model = sanitizeTextForClassroom(res.modelUsed).slice(0, 80);
+          }
+          succeeded = true;
+          break;
+        }
+
+        lastError = sanitizeTextForClassroom(redactSecretsBeforeAi(res.error || 'cotă/eroare')).slice(0, 140);
+        // Record failure immediately so team never repeats the same mistake
+        const failEntry = addTeamNotebookEntry({
+          problem: `${task.problemTitle} [${candidate.id}]`,
+          evidence: `Eșec/fallback: ${lastError}`,
+          discoveredBy: candidate.name,
+          status: 'respinsă',
+        });
+        updateTeamNotebookStatus(failEntry.id, 'respinsă', { verifiedBy: `Eșec automat (${lastError.slice(0, 60)})` });
+      }
+
+      if (!succeeded) {
+        task.status = 'failed';
+        task.evidence = lastError;
+        task.updatedAt = new Date().toISOString();
+        continue;
+      }
+
+      const nbEntry = addTeamNotebookEntry({
+        problem: task.problemTitle,
+        evidence: outputText.slice(0, 260),
+        discoveredBy: actualProvider.name,
+        status: 'propusă',
+        proposedSolution: outputText,
+      });
+      task.notebookEntryId = nbEntry.id;
+      task.evidence = outputText.slice(0, 260);
+      task.proposal = outputText;
+
+      const verdict = await deps.remyVerify(task, outputText);
+      task.remyVerdict = sanitizeTextForClassroom(redactSecretsBeforeAi(verdict.reason)).slice(0, 180);
+      if (verdict.ok) {
+        task.status = 'confirmed';
+        updateTeamNotebookStatus(nbEntry.id, 'confirmată', {
+          verifiedBy: `Remy: ${task.remyVerdict}`,
+        });
+        setAgentThoughtBubble('remy', 'Remy (Verificator)', `Verificat pentru "${task.problemTitle}". Așteaptă aprobarea lui Alexandru.`);
+      } else {
+        task.status = 'rejected';
+        updateTeamNotebookStatus(nbEntry.id, 'respinsă', {
+          verifiedBy: `Remy (Respins): ${task.remyVerdict}`,
+        });
+        setAgentThoughtBubble('remy', 'Remy (Verificator)', `Respins "${task.problemTitle}": ${task.remyVerdict}`);
+      }
+      task.updatedAt = new Date().toISOString();
+    }
+
+    currentTeamPlan.updatedAt = new Date().toISOString();
+    await persistTeamNotebook(deps.persistSetting, deps.workspaceRoot);
+    await persistTeamGovernanceState(deps.persistSetting, deps.workspaceRoot);
+
+    const confirmedCount = assignments.filter((a) => a.status === 'confirmed').length;
+    return {
+      ok: true,
+      message: `Echipa a finalizat rularea: ${confirmedCount}/${assignments.length} propuneri confirmate de Remy (nimic nu se aplică fără aprobarea ta). Apeluri: ${callsUsed}/${maxCalls}.`,
+      assignments: assignments.map((a) => ({ ...a })),
+      callsUsed,
+    };
+  } finally {
+    cleanup();
+  }
 }
 
 export function approveTeamPlan(approver: string = 'Alexandru (Catedră)'): TeamPlan | null {
@@ -1856,7 +2137,7 @@ export function approveTeamPlan(approver: string = 'Alexandru (Catedră)'): Team
     updatedAt: now,
     rejectReason: undefined,
   };
-  return { ...currentTeamPlan };
+  return getTeamPlan();
 }
 
 export function rejectTeamPlan(reason: string = 'Respins de proprietar'): TeamPlan | null {
@@ -1867,7 +2148,7 @@ export function rejectTeamPlan(reason: string = 'Respins de proprietar'): TeamPl
     rejectReason: sanitizeTextForClassroom(redactSecretsBeforeAi(reason)).slice(0, 160),
     updatedAt: new Date().toISOString(),
   };
-  return { ...currentTeamPlan };
+  return getTeamPlan();
 }
 
 export function buildSpecialistBrief(params: {

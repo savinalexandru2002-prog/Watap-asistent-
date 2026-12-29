@@ -479,6 +479,7 @@ export class TelegramManager {
         byteLength: it.buffer.length,
       }));
       saveSafeLocalFallbackSnapshot(process.cwd(), 'telegram_media_queue_v1', items);
+      void setSetting('telegram_media_queue_v1', JSON.stringify(items)).catch(() => {});
     } catch {}
   }
 

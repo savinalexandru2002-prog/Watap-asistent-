@@ -171,7 +171,8 @@ import {
   runBauCommitVerification,
   createLinkedBauAbortController,
   getTeamPlan,
-  createTeamPlan,
+  createStructuredBauPlan,
+  dispatchApprovedTeamPlan,
   approveTeamPlan,
   rejectTeamPlan,
   getTeamNotebook,
@@ -184,6 +185,8 @@ import {
   persistTeamGovernanceState,
   initTeamGovernanceState,
   runSelfSecurityScan,
+  LiveProblemDescriptor,
+  ConfiguredProviderForTeam,
   BauCycleDeps,
 } from './src/lib/bauAutonomousEngine.ts';
 import {
@@ -5951,10 +5954,31 @@ export function registerAutonomousApprovalAndBackupRoutes(
   });
 }
 
+export const LIVE_TEAM_PROBLEMS: LiveProblemDescriptor[] = [
+  { id: 'wa-health', title: 'WhatsApp reconectare, scor stabil și banner cinstit', defaultTier: 'cheap' },
+  { id: 'tg-409', title: 'Telegram conflict 409 și polling unic curat', defaultTier: 'cheap' },
+  { id: 'zrok-401', title: 'Zrok eroare 401 și pauză auto-start', defaultTier: 'cheap' },
+  { id: 'approvals-ui', title: 'Pagină Aprobări conturi și izolare spații', defaultTier: 'cheap' },
+  { id: 'google-media', title: 'Google/media STOP netrimis, coadă persistentă și backup mascat', defaultTier: 'strong' },
+  { id: 'real-music', title: 'Muzica adevărată link oficial verificat și favorite', defaultTier: 'cheap' },
+];
+
 export function registerTeamNotebookRoutes(
   app: express.Express,
   adminMiddleware: express.RequestHandler
 ) {
+  const getTeamProvidersSnapshot = (): ConfiguredProviderForTeam[] =>
+    getWorldAiProvidersStatus()
+      .filter((p) => p.id !== 'swarm')
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        model: p.model,
+        isConfigured: Boolean(p.isDirectKeyConfigured),
+        verifiedWorking: Boolean(p.verifiedWorking),
+        errorCode: p.errorCode || null,
+      }));
+
   app.get('/api/autonomous/team/state', adminMiddleware, (_req, res) => {
     const bauSnap = getBauStatusSnapshot();
     res.json({
@@ -5965,17 +5989,29 @@ export function registerTeamNotebookRoutes(
       bubbles: getAgentThoughtBubbles(),
       voiceEnabled: isClassroomVoiceEnabled(),
       voiceActive: isClassroomVoiceActive(),
+      problems: LIVE_TEAM_PROBLEMS,
+      providers: getTeamProvidersSnapshot(),
     });
   });
 
   app.post('/api/autonomous/team/plan', adminMiddleware, async (req, res) => {
-    const title = String(req.body?.title || 'Plan echipă AI').trim();
-    const budgetMaxCalls = Number(req.body?.budgetMaxCalls ?? 4);
-    const allowedActions = Array.isArray(req.body?.allowedActions) ? req.body.allowedActions.map(String) : undefined;
-    const stopConditions = Array.isArray(req.body?.stopConditions) ? req.body.stopConditions.map(String) : undefined;
-    const plan = createTeamPlan({ title, budgetMaxCalls, allowedActions, stopConditions });
+    const title = String(req.body?.title || '').trim() || undefined;
+    const budgetMaxCalls = req.body?.budgetMaxCalls !== undefined ? Number(req.body.budgetMaxCalls) : undefined;
+    const providers = getTeamProvidersSnapshot();
+    const { plan, unassignedProblems, skippedProviders } = createStructuredBauPlan({
+      title,
+      problems: LIVE_TEAM_PROBLEMS,
+      providers,
+      budgetMaxCalls,
+    });
     await persistTeamGovernanceState(persistSettingWithLocalFallback);
-    res.json({ success: true, plan });
+    res.json({
+      success: true,
+      plan,
+      unassignedProblems,
+      skippedProviders,
+      configuredCount: providers.filter((p) => p.isConfigured).length,
+    });
   });
 
   app.post('/api/autonomous/team/plan/approve', adminMiddleware, async (_req, res) => {
@@ -5990,6 +6026,64 @@ export function registerTeamNotebookRoutes(
     if (!plan) return res.status(404).json({ success: false, error: 'Nu există un plan Bau de respins.' });
     await persistTeamGovernanceState(persistSettingWithLocalFallback);
     res.json({ success: true, plan });
+  });
+
+  app.post('/api/autonomous/team/dispatch', adminMiddleware, async (_req, res) => {
+    const bauSnap = getBauStatusSnapshot();
+    if (bauSnap.status === 'paused') {
+      return res.status(409).json({
+        success: false,
+        error: 'Bau este pe Pauză. Echipa și vocea rămân oprite (răspunsurile WA/TG merg normal).',
+      });
+    }
+    const plan = getTeamPlan();
+    if (!plan || plan.status !== 'approved') {
+      return res.status(400).json({
+        success: false,
+        error: 'Fără plan Bau aprobat de Alexandru la catedră, echipa nu pornește.',
+      });
+    }
+    const result = await dispatchApprovedTeamPlan({
+      configuredProviders: getTeamProvidersSnapshot(),
+      callProvider: async (providerId, brief, signal) => {
+        try {
+          const out = await runSingleAiReply({
+            prompt:
+              `${brief}\nRăspunde scurt (maxim 3 propoziții, în română): ` +
+              `1) cauza probabilă, 2) dovada de verificat, 3) propunerea sigură (fără cod periculos și fără secrete).`,
+            systemInstruction:
+              'Ești specialist în echipa lui Bau. Fără secrete, fără hacking, fără ștergeri, fără cod copiat.',
+            ai,
+            unavailableIds: unavailableModelIds,
+            maxBudgetCalls: 1,
+            profile: 'destept',
+            preferredProviderId: providerId,
+            signal,
+          });
+          if (out?.text && out.text.trim()) {
+            return { ok: true, text: out.text, modelUsed: out.modelUsed || providerId };
+          }
+          return { ok: false, error: 'Răspuns gol sau cotă epuizată.' };
+        } catch (err: any) {
+          return { ok: false, error: redactSecretsBeforeAi(err?.message || 'Eroare furnizor AI') };
+        }
+      },
+      remyVerify: async (_assignment, outputText) => {
+        if (!outputText || outputText.trim().length < 15) {
+          return { ok: false, reason: 'Răspuns prea scurt / fără dovadă.' };
+        }
+        if (containsUnmaskedSecretOrPhone(outputText)) {
+          return { ok: false, reason: 'Propunerea conține date nemascate — respinsă.' };
+        }
+        if (/\b(rm\s+-rf|drop\s+table|delete\s+from|process\.env\.|eval\()\b/i.test(outputText)) {
+          return { ok: false, reason: 'Acțiune periculoasă detectată — blocată.' };
+        }
+        return { ok: true, reason: 'Fără secrete, fără comenzi distructive, dovadă clară.' };
+      },
+      persistSetting: persistSettingWithLocalFallback,
+      workspaceRoot: __dirname,
+    });
+    res.status(result.ok ? 200 : 400).json({ success: result.ok, ...result, plan: getTeamPlan() });
   });
 
   app.post('/api/autonomous/team/voice', adminMiddleware, async (req, res) => {

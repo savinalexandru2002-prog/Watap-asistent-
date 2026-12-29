@@ -10853,3 +10853,90 @@ test('Point 13 integration: team plan approval gate, NVIDIA/Z.ai honest registry
     await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
   }
 });
+
+test('Point 14 integration: structured Bau plan assigns ONLY configured AIs (cheap-first), blocks unapproved/paused dispatch, and auto-fallbacks on quota exhaustion while recording failures', async () => {
+  const expressMod = await import('express');
+  const httpMod = await import('http');
+  const serverMod = await import('../server.ts');
+  const bauMod = await import('../src/lib/bauAutonomousEngine.ts');
+
+  const dbMem = new Map<string, string>();
+  __setSettingsAdapterForTest({
+    readFromDb: async (k: string) => dbMem.get(k) ?? null,
+    writeToDb: async (k: string, v: string) => {
+      dbMem.set(k, v);
+    },
+  });
+  bauMod.clearTeamNotebookForTest();
+
+  const testApp = expressMod.default();
+  testApp.use(expressMod.default.json());
+  const passAdmin = (_req: any, _res: any, next: () => void) => next();
+  serverMod.registerTeamNotebookRoutes(testApp, passAdmin);
+  const httpSrv = httpMod.createServer(testApp);
+  await new Promise<void>((resolve) => httpSrv.listen(0, '127.0.0.1', () => resolve()));
+  const port = (httpSrv.address() as any).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Structured plan assigns ONLY configured providers; unconfigured skipped completely
+    const providers = [
+      { id: 'nvidia', name: 'NVIDIA NIM', model: 'llama-3.3', isConfigured: false },
+      { id: 'gemini', name: 'Gemini', model: 'gemini-3.5-flash-lite', isConfigured: true },
+      { id: 'groq', name: 'Groq', model: 'llama-3.3-70b', isConfigured: true },
+    ];
+    const built = bauMod.createStructuredBauPlan({
+      problems: serverMod.LIVE_TEAM_PROBLEMS.slice(0, 2),
+      providers,
+      budgetMaxCalls: 6,
+    });
+    assert.ok(built.skippedProviders.includes('nvidia'));
+    assert.equal(built.plan.assignments?.some((a) => a.providerId === 'nvidia'), false, 'Unconfigured AI must NOT receive work');
+    assert.equal(built.plan.assignments?.[0]?.providerId, 'groq', 'Cheap/fast provider must be assigned first');
+
+    // 2. HTTP dispatch refuses without approved plan (400)
+    await bauMod.startBauAutonomy('Alexandru');
+    const unapprovedRes = await fetch(`${baseUrl}/api/autonomous/team/dispatch`, { method: 'POST' });
+    assert.equal(unapprovedRes.status, 400);
+
+    // 3. Approve plan, then verify Pause blocks dispatch (409)
+    bauMod.approveTeamPlan('Alexandru (Catedră)');
+    await bauMod.pauseBauAutonomy('Alexandru');
+    const pausedRes = await fetch(`${baseUrl}/api/autonomous/team/dispatch`, { method: 'POST' });
+    assert.equal(pausedRes.status, 409);
+
+    // 4. Resume Bau & verify automatic fallback from quota-exhausted Groq -> Gemini with failure recorded
+    await bauMod.startBauAutonomy('Alexandru');
+    const called: string[] = [];
+    const dispatchRes = await bauMod.dispatchApprovedTeamPlan({
+      configuredProviders: providers,
+      callProvider: async (providerId) => {
+        called.push(providerId);
+        if (providerId === 'groq') {
+          return { ok: false, error: 'HTTP 429 quota exhausted' };
+        }
+        return {
+          ok: true,
+          text: 'Verificat: scorul folosește o singură sursă getHonestSystemHealth.',
+          modelUsed: 'gemini-3.5-flash-lite',
+        };
+      },
+      remyVerify: async (_a, txt) => ({ ok: txt.length > 20, reason: 'Dovadă verificată.' }),
+    });
+    assert.equal(dispatchRes.ok, true);
+    assert.ok(called.includes('groq') && called.includes('gemini'), 'Must fall back automatically to next configured AI');
+    assert.equal(dispatchRes.assignments[0].status, 'confirmed');
+    assert.equal(dispatchRes.assignments[0].fallbackFrom, 'groq');
+    assert.ok(
+      bauMod.getTeamNotebook().some((e) => e.status === 'respinsă' && e.evidence.includes('429')),
+      'Quota failure must be recorded in team notebook'
+    );
+  } finally {
+    bauMod.clearTeamNotebookForTest();
+    bauMod.resetBauStateForTest();
+    __setSettingsAdapterForTest(null);
+    __clearMemorySettingsForTest();
+    await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
+  }
+});
+
