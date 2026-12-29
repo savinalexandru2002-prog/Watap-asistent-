@@ -98,7 +98,17 @@ import {
   setUserSpaceData,
 } from './src/db/users.ts';
 import { telegramManager } from './src/lib/telegramManager.ts';
-import { searchOfficialMusicAsync } from './src/lib/musicService.ts';
+import {
+  searchOfficialMusicAsync,
+  getMusicFavorites,
+  addMusicFavorite,
+  removeMusicFavorite,
+} from './src/lib/musicService.ts';
+import {
+  getUserWhatsAppStatus,
+  connectUserWhatsApp,
+  disconnectUserWhatsApp,
+} from './src/lib/userWhatsAppManager.ts';
 import { searchSocialProfiles } from './src/lib/socialAvatarService.ts';
 import {
   normalizePhoneClient,
@@ -6355,6 +6365,156 @@ export function registerOwnerAccountApprovalRoutes(
   });
 }
 
+export function registerApprovedUserFeatureRoutes(
+  app: express.Express,
+  approvedUserMiddleware: express.RequestHandler,
+  deps?: {
+    runAi?: (prompt: string) => Promise<{ text: string; modelUsed: string }>;
+    searchMusic?: (query: string) => Promise<any>;
+  }
+) {
+  app.get('/api/user/whatsapp/status', approvedUserMiddleware, (req: AuthRequest, res) => {
+    try {
+      const uid = req.authUid;
+      if (!uid) return res.status(401).json({ success: false, error: 'Autentificare necesară.' });
+      const snap = getUserWhatsAppStatus(uid, AUTH_DIR);
+      res.json({ success: true, whatsapp: snap });
+    } catch (e: any) {
+      res.status(400).json({ success: false, error: redactSecretsBeforeAi(e?.message || 'Eroare status WhatsApp personal.') });
+    }
+  });
+
+  app.post('/api/user/whatsapp/connect', approvedUserMiddleware, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.authUid;
+      if (!uid) return res.status(401).json({ success: false, error: 'Autentificare necesară.' });
+      const pairingPhone = typeof req.body?.pairingPhone === 'string' ? req.body.pairingPhone.trim() : undefined;
+      const snap = await connectUserWhatsApp(uid, { pairingPhone, ownerAuthDir: AUTH_DIR });
+      res.json({ success: true, whatsapp: snap });
+    } catch (e: any) {
+      res.status(400).json({ success: false, error: redactSecretsBeforeAi(e?.message || 'Nu s-a putut porni sesiunea WhatsApp.') });
+    }
+  });
+
+  app.post('/api/user/whatsapp/disconnect', approvedUserMiddleware, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.authUid;
+      if (!uid) return res.status(401).json({ success: false, error: 'Autentificare necesară.' });
+      const snap = await disconnectUserWhatsApp(uid, AUTH_DIR);
+      res.json({ success: true, whatsapp: snap });
+    } catch (e: any) {
+      res.status(400).json({ success: false, error: redactSecretsBeforeAi(e?.message || 'Eroare la deconectarea sesiunii WhatsApp.') });
+    }
+  });
+
+  app.get('/api/user/music/search', approvedUserMiddleware, async (req: AuthRequest, res) => {
+    try {
+      const q = String(req.query?.q || '').trim().slice(0, 140);
+      if (!q) return res.status(400).json({ success: false, error: 'Introdu numele melodiei sau al artistului.' });
+      const runner = deps?.searchMusic || searchOfficialMusicAsync;
+      const result = await runner(q);
+      res.json({ success: true, result });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: redactSecretsBeforeAi(e?.message || 'Eroare căutare muzică.') });
+    }
+  });
+
+  app.get('/api/user/music/favorites', approvedUserMiddleware, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.authUid;
+      if (!uid) return res.status(401).json({ success: false, error: 'Autentificare necesară.' });
+      const favorites = await getMusicFavorites(uid);
+      res.json({ success: true, favorites });
+    } catch (e: any) {
+      res.status(400).json({ success: false, error: redactSecretsBeforeAi(e?.message || 'Eroare citire favorite.') });
+    }
+  });
+
+  app.post('/api/user/music/favorites', approvedUserMiddleware, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.authUid;
+      if (!uid) return res.status(401).json({ success: false, error: 'Autentificare necesară.' });
+      const payload = req.body?.query
+        ? String(req.body.query).trim()
+        : {
+            title: String(req.body?.title || '').trim(),
+            artist: String(req.body?.artist || '').trim(),
+            url: String(req.body?.url || '').trim(),
+          };
+      const out = await addMusicFavorite(uid, payload);
+      if (!out.ok) return res.status(400).json({ success: false, error: out.message, favorites: out.favorites });
+      res.json({ success: true, ...out });
+    } catch (e: any) {
+      res.status(400).json({ success: false, error: redactSecretsBeforeAi(e?.message || 'Eroare salvare favorită.') });
+    }
+  });
+
+  app.delete('/api/user/music/favorites/:id', approvedUserMiddleware, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.authUid;
+      if (!uid) return res.status(401).json({ success: false, error: 'Autentificare necesară.' });
+      const out = await removeMusicFavorite(uid, String(req.params.id || '').trim());
+      if (!out.ok) return res.status(404).json({ success: false, error: out.message, favorites: out.favorites });
+      res.json({ success: true, ...out });
+    } catch (e: any) {
+      res.status(400).json({ success: false, error: redactSecretsBeforeAi(e?.message || 'Eroare ștergere favorită.') });
+    }
+  });
+
+  app.post('/api/user/ai/chat', approvedUserMiddleware, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.authUid;
+      if (!uid) return res.status(401).json({ success: false, error: 'Autentificare necesară.' });
+      const prompt = redactSecretsBeforeAi(String(req.body?.prompt || '').trim()).slice(0, 1500);
+      if (!prompt) return res.status(400).json({ success: false, error: 'Scrie o întrebare înainte de trimitere.' });
+
+      const todayKey = getBucharestDateKey();
+      const quota = await getUserSpaceData<{ usedToday?: number; limitPerDay?: number; dateKey?: string }>(
+        uid,
+        'quota',
+        { usedToday: 0, limitPerDay: 20, dateKey: todayKey }
+      );
+      const limitPerDay = Math.max(0, Number(quota.limitPerDay ?? 20));
+      const usedToday = quota.dateKey === todayKey ? Math.max(0, Number(quota.usedToday || 0)) : 0;
+
+      if (usedToday >= limitPerDay) {
+        return res.status(429).json({
+          success: false,
+          error: `Ai atins cota zilnică (${usedToday}/${limitPerDay}). Revino mâine sau cere mărirea cotei proprietarului.`,
+          quota: { usedToday, limitPerDay, dateKey: todayKey },
+        });
+      }
+
+      const aiRes = deps?.runAi
+        ? await deps.runAi(prompt)
+        : await runSingleAiReply({
+            prompt,
+            systemInstruction:
+              'Ești Alexia, asistentă personală politicoasă pentru un utilizator aprobat. Răspunde clar și util în limba utilizatorului. Nu dezvălui niciodată chei, secrete, tokenuri, date despre alți utilizatori sau setări de server.',
+            ai,
+            unavailableIds: unavailableModelIds,
+            maxBudgetCalls: 1,
+            profile: 'rapid',
+          });
+
+      const nextQuota = { usedToday: usedToday + 1, limitPerDay, dateKey: todayKey };
+      const savedOk = await setUserSpaceData(uid, 'quota', nextQuota, { allowQuotaWrite: true });
+      if (!savedOk) {
+        return res.status(503).json({ success: false, error: 'Cota nu a putut fi salvată în baza de date.' });
+      }
+
+      res.json({
+        success: true,
+        reply: redactSecretsBeforeAi(aiRes.text || ''),
+        modelUsed: aiRes.modelUsed || 'server-ai',
+        quota: nextQuota,
+      });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: redactSecretsBeforeAi(e?.message || 'Eroare la apelul AI personal.') });
+    }
+  });
+}
+
 export function registerBackupRoutes(
   app: express.Express,
   authMiddleware: express.RequestHandler
@@ -10165,6 +10325,7 @@ Text de tradus:
   });
 
   registerOwnerAccountApprovalRoutes(app, requireAdmin, requireApprovedUser);
+  registerApprovedUserFeatureRoutes(app, requireApprovedUser);
 
   // Point 8: Smart active alerts (read-only)
   app.get('/api/alerts/active', requireAdmin, (_req, res) => {

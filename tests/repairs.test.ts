@@ -11033,3 +11033,131 @@ test('Point 14 integration: structured Bau plan assigns ONLY configured AIs (che
   }
 });
 
+test('Point 15 integration: approved non-owner accounts get isolated WhatsApp, Music, and AI Classroom within their own quota while pending/blocked are denied and owner Telegram/approvals stay restricted', async () => {
+  const expressMod = await import('express');
+  const httpMod = await import('http');
+  const serverMod = await import('../server.ts');
+  const userWaMod = await import('../src/lib/userWhatsAppManager.ts');
+
+  const dbMem = new Map<string, string>();
+  __setSettingsAdapterForTest({
+    readFromDb: async (k: string) => dbMem.get(k) ?? null,
+    writeToDb: async (k: string, v: string) => {
+      dbMem.set(k, v);
+    },
+  });
+  resetManagedUsersCacheForTest();
+  userWaMod.resetUserWhatsAppSessionsForTest();
+
+  const uidAna = `ana-full-${Date.now()}`;
+  const uidBob = `bob-full-${Date.now()}`;
+  const uidPending = `pend-full-${Date.now()}`;
+  await ensureManagedUser({ uid: uidAna, email: 'ana@full.test', displayName: 'Ana' });
+  await ensureManagedUser({ uid: uidBob, email: 'bob@full.test', displayName: 'Bob' });
+  await ensureManagedUser({ uid: uidPending, email: 'pend@full.test', displayName: 'Pending' });
+  await setManagedUserStatus(uidAna, 'approved');
+  await setManagedUserStatus(uidBob, 'approved');
+  await setUserSpaceData(uidAna, 'quota', { usedToday: 0, limitPerDay: 2, dateKey: getBucharestDateKey() }, { allowQuotaWrite: true });
+  await setUserSpaceData(uidBob, 'quota', { usedToday: 0, limitPerDay: 5, dateKey: getBucharestDateKey() }, { allowQuotaWrite: true });
+
+  const testApp = expressMod.default();
+  testApp.use(expressMod.default.json());
+  const adminMw = (req: any, res: any, next: () => void) => {
+    if (req.headers['x-test-uid'] !== 'owner') return res.status(403).json({ error: 'Owner only' });
+    req.authRole = 'owner';
+    req.authUid = 'owner';
+    next();
+  };
+  const approvedMw = async (req: any, res: any, next: () => void) => {
+    const uid = String(req.headers['x-test-uid'] || '').trim();
+    const role = uid === 'owner' ? 'owner' : await getManagedUserStatus(uid);
+    if (role !== 'owner' && role !== 'approved') return res.status(403).json({ error: 'Account not approved' });
+    req.authRole = role;
+    req.authUid = uid;
+    next();
+  };
+
+  serverMod.registerOwnerAccountApprovalRoutes(testApp, adminMw, approvedMw);
+  serverMod.registerApprovedUserFeatureRoutes(testApp, approvedMw, {
+    runAi: async (prompt) => ({ text: `Răspuns izolat pentru: ${prompt}`, modelUsed: 'test-gemini-lite' }),
+    searchMusic: async (q) => ({
+      found: true,
+      verified: true,
+      title: q,
+      artist: 'Artist Oficial',
+      officialUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      musicUrl: 'https://music.youtube.com/watch?v=dQw4w9WgXcQ',
+      message: 'ok',
+    }),
+  });
+
+  const httpSrv = httpMod.createServer(testApp);
+  await new Promise<void>((resolve) => httpSrv.listen(0, '127.0.0.1', () => resolve()));
+  const baseUrl = `http://127.0.0.1:${(httpSrv.address() as any).port}`;
+
+  try {
+    // 1. Pending user denied everywhere
+    assert.equal((await fetch(`${baseUrl}/api/user/whatsapp/status`, { headers: { 'x-test-uid': uidPending } })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/api/user/music/favorites`, { headers: { 'x-test-uid': uidPending } })).status, 403);
+    assert.equal(
+      (await fetch(`${baseUrl}/api/user/ai/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-test-uid': uidPending },
+        body: JSON.stringify({ prompt: 'Salut' }),
+      })).status,
+      403
+    );
+
+    // 2. Approved user denied owner-only approvals endpoint
+    assert.equal((await fetch(`${baseUrl}/api/owner/users`, { headers: { 'x-test-uid': uidAna } })).status, 403);
+
+    // 3. Strictly separate WhatsApp auth dirs per user (and separate from owner)
+    const dirAna = userWaMod.resolveUserWaAuthDir(uidAna, '/baileys_auth').authDir;
+    const dirBob = userWaMod.resolveUserWaAuthDir(uidBob, '/baileys_auth').authDir;
+    assert.notEqual(dirAna, dirBob);
+    assert.equal((await fetch(`${baseUrl}/api/user/whatsapp/status`, { headers: { 'x-test-uid': uidAna } })).status, 200);
+
+    // 4. Isolated music favorites per user
+    const addAna = await fetch(`${baseUrl}/api/user/music/favorites`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-uid': uidAna },
+      body: JSON.stringify({ title: 'Piesa Ana', artist: 'Artist A', url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' }),
+    });
+    assert.equal(addAna.status, 200);
+    const bobFavs: any = await (await fetch(`${baseUrl}/api/user/music/favorites`, { headers: { 'x-test-uid': uidBob } })).json();
+    assert.equal(bobFavs.favorites.length, 0, 'Bob must NOT see Ana favorites');
+
+    // 5. Personal AI Classroom consumes ONLY user's own quota & enforces 429 at limit
+    const chat1: any = await (await fetch(`${baseUrl}/api/user/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-uid': uidAna },
+      body: JSON.stringify({ prompt: 'Test 1' }),
+    })).json();
+    assert.equal(chat1.success, true);
+    assert.equal(chat1.quota.usedToday, 1);
+
+    const chat2 = await fetch(`${baseUrl}/api/user/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-uid': uidAna },
+      body: JSON.stringify({ prompt: 'Test 2' }),
+    });
+    assert.equal(chat2.status, 200);
+
+    const chat3 = await fetch(`${baseUrl}/api/user/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-uid': uidAna },
+      body: JSON.stringify({ prompt: 'Test 3 over limit' }),
+    });
+    assert.equal(chat3.status, 429, 'Ana must hit 429 after reaching her own quota');
+
+    const bobQuota = await getUserSpaceData<any>(uidBob, 'quota', { usedToday: 0, limitPerDay: 5 });
+    assert.equal(bobQuota.usedToday, 0, 'Bob quota must remain untouched');
+  } finally {
+    userWaMod.resetUserWhatsAppSessionsForTest();
+    resetManagedUsersCacheForTest();
+    __setSettingsAdapterForTest(null);
+    __clearMemorySettingsForTest();
+    await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
+  }
+});
+

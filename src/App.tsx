@@ -56,6 +56,7 @@ import { TelegramPanel } from './components/TelegramPanel.tsx';
 import { GoogleTasksPanel } from './components/GoogleTasksPanel.tsx';
 import { SocialAvatarLookup } from './components/SocialAvatarLookup.tsx';
 import { AccountApprovalsPanel } from './components/AccountApprovalsPanel.tsx';
+import { UserPersonalWorkspaceTabs } from './components/UserPersonalWorkspaceTabs.tsx';
 import adminAvatar2027 from './assets/images/admin_avatar_2027_1797006931562.jpg';
 
 export interface AppUser {
@@ -2570,6 +2571,8 @@ export default function App() {
                   {isEn ? 'Refresh' : 'Actualizează'}
                 </button>
               </div>
+
+              <UserPersonalWorkspaceTabs isEn={isEn} onQuotaUpdated={refreshUserSpaceQuota} />
 
               <div className={`${userSpaceCompact ? 'p-3' : 'p-4'} rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2`}>
                 <div className="text-xs font-semibold text-white">{isEn ? 'Personal background theme' : 'Temă fundal personală'}</div>
