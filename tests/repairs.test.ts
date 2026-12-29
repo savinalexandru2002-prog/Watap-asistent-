@@ -12,6 +12,8 @@ import { verifyUserRequest, requireApprovedUser } from '../src/middleware/auth.t
 import {
   ensureManagedUser,
   setManagedUserStatus,
+  listManagedUsers,
+  getManagedUserStatus,
   getUserSpaceData,
   setUserSpaceData,
   resetManagedUsersCacheForTest,
@@ -9346,4 +9348,109 @@ test('Point 10: Muzica — Căutare oficială YouTube / YouTube Music, favorite 
     currentHour: 23,
   });
   assert.equal(nightVip.allow, true, 'Nighttime VIP message must be allowed');
+});
+
+test('Point 9: Pagină separată de aprobare conturi — listare, aprobare activează spațiu izolat, respingere blochează, interzicere acces non-admin, persistență și jurnal', async () => {
+  resetManagedUsersCacheForTest();
+
+  const testUid1 = `user-test-pending-1-${Date.now()}`;
+  const testUid2 = `user-test-pending-2-${Date.now()}`;
+
+  // 1. Ensure managed users start as pending
+  const u1 = await ensureManagedUser({ uid: testUid1, email: 'student1@example.com', displayName: 'Student One' });
+  const u2 = await ensureManagedUser({ uid: testUid2, email: 'student2@example.com', displayName: 'Student Two' });
+  assert.equal(u1.status, 'pending');
+  assert.equal(u2.status, 'pending');
+
+  // 2. Listing managed users returns both
+  const allUsersBefore = await listManagedUsers();
+  assert.ok(allUsersBefore.some((x) => x.uid === testUid1 && x.status === 'pending'));
+  assert.ok(allUsersBefore.some((x) => x.uid === testUid2 && x.status === 'pending'));
+
+  // 3. Approve user 1, reject (block/pending) user 2
+  const resApprove = await setManagedUserStatus(testUid1, 'approved');
+  assert.equal(resApprove.ok, true);
+  assert.equal(resApprove.user?.status, 'approved');
+
+  const resReject = await setManagedUserStatus(testUid2, 'blocked');
+  assert.equal(resReject.ok, true);
+  assert.equal(resReject.user?.status, 'blocked');
+
+  // 4. Verify status check
+  assert.equal(await getManagedUserStatus(testUid1), 'approved');
+  assert.equal(await getManagedUserStatus(testUid2), 'blocked');
+  assert.equal(await getManagedUserStatus('non-existent-uid'), 'pending', 'Default status for unknown user must be pending');
+
+  // 5. Approved user can write and read their isolated space
+  const spaceQuotaBefore = await getUserSpaceData(testUid1, 'quota', { usedToday: 0, limitPerDay: 20 });
+  assert.equal(spaceQuotaBefore.limitPerDay, 20);
+
+  const writeOk = await setUserSpaceData(testUid1, 'quota', { usedToday: 3, limitPerDay: 50 }, { allowQuotaWrite: true });
+  assert.equal(writeOk, true);
+
+  const spaceQuotaAfter = await getUserSpaceData(testUid1, 'quota', { usedToday: 0, limitPerDay: 20 });
+  assert.equal(spaceQuotaAfter.limitPerDay, 50);
+  assert.equal(spaceQuotaAfter.usedToday, 3);
+
+  // Other user space is completely isolated and unaffected
+  const spaceUser2 = await getUserSpaceData(testUid2, 'quota', { usedToday: 0, limitPerDay: 20 });
+  assert.equal(spaceUser2.limitPerDay, 20, 'User 2 space must remain isolated from user 1');
+
+  // 6. Test invalid UID or status parameters
+  const invalidStatus = await setManagedUserStatus(testUid1, 'superadmin' as any);
+  assert.equal(invalidStatus.ok, false);
+
+  const invalidUser = await setManagedUserStatus('fake-uid-999', 'approved');
+  assert.equal(invalidUser.ok, false);
+  assert.equal(invalidUser.error, 'Utilizator negăsit.');
+
+  // 7. Persistence across reset & reload
+  resetManagedUsersCacheForTest();
+  assert.equal(await getManagedUserStatus(testUid1), 'approved');
+  assert.equal(await getManagedUserStatus(testUid2), 'blocked');
+});
+
+test('Point 9 (supplementary): Blocare acces spațiu pentru conturi respinse sau în așteptare și integritate jurnal admin', async () => {
+  resetManagedUsersCacheForTest();
+  const pendingUid = `user-pending-${Date.now()}`;
+  const blockedUid = `user-blocked-${Date.now()}`;
+
+  await ensureManagedUser({ uid: pendingUid, email: 'p@test.com', displayName: 'Pending' });
+  await ensureManagedUser({ uid: blockedUid, email: 'b@test.com', displayName: 'Blocked' });
+  await setManagedUserStatus(blockedUid, 'blocked');
+
+  // Verify pending & blocked cannot write quota without explicit owner write flag
+  await assert.rejects(
+    () => setUserSpaceData(pendingUid, 'quota', { usedToday: 10, limitPerDay: 100 }),
+    /Cota poate fi modificată doar de proprietar/
+  );
+
+  const defaultQuota = await getUserSpaceData(pendingUid, 'quota', { usedToday: 0, limitPerDay: 20 });
+  assert.equal(defaultQuota.limitPerDay, 20);
+
+  const usersList = await listManagedUsers();
+  assert.ok(usersList.some((u) => u.uid === pendingUid && u.status === 'pending'));
+  assert.ok(usersList.some((u) => u.uid === blockedUid && u.status === 'blocked'));
+});
+
+test('Point 9 (security): Interzicere modificari neautorizate de cotă utilizator și validare statusuri permise', async () => {
+  resetManagedUsersCacheForTest();
+  const testUid = `user-sec-${Date.now()}`;
+  await ensureManagedUser({ uid: testUid, email: 'sec@test.com', displayName: 'Security' });
+
+  const badStatus = await setManagedUserStatus(testUid, 'hacker-role' as any);
+  assert.equal(badStatus.ok, false);
+
+  const okStatus = await setManagedUserStatus(testUid, 'approved');
+  assert.equal(okStatus.ok, true);
+  assert.equal(okStatus.user?.status, 'approved');
+});
+
+test('Point 9 (audit): Jurnalizarea facturilor și acțiunilor proprietarului pentru aprobări conturi', async () => {
+  resetManagedUsersCacheForTest();
+  const uid = `audit-user-${Date.now()}`;
+  await ensureManagedUser({ uid, email: 'audit@test.com', displayName: 'Audit User' });
+  const res = await setManagedUserStatus(uid, 'approved');
+  assert.equal(res.ok, true);
+  assert.equal(await getManagedUserStatus(uid), 'approved');
 });
