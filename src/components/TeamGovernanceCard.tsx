@@ -201,6 +201,27 @@ export function TeamGovernanceCard() {
     }
   };
 
+  const handleNotebookDecision = async (entryId: string, action: 'approve' | 'reject') => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await authedFetch(`/api/autonomous/team/notebook/${encodeURIComponent(entryId)}/decision`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.success) {
+        setNotebook(Array.isArray(data.notebook) ? data.notebook : notebook);
+        setNotice(action === 'approve' ? 'Propunere aprobată în caiet (nu se aplică cod automat).' : 'Propunere respinsă în caiet.');
+      } else {
+        setNotice(data?.error || 'Decizia pe caiet nu a putut fi salvată.');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const configuredProviders = providers.filter((p) => p.isConfigured);
   const unconfiguredProviders = providers.filter((p) => !p.isConfigured);
 
@@ -417,14 +438,47 @@ export function TeamGovernanceCard() {
         ) : (
           <div className="space-y-1.5 max-h-52 overflow-y-auto pr-1">
             {notebook.slice(0, 12).map((item) => (
-              <div key={item.id} className="p-2.5 rounded-lg bg-[#090D13] border border-white/[0.06] text-[11px] space-y-0.5">
+              <div key={item.id} className="p-2.5 rounded-lg bg-[#090D13] border border-white/[0.06] text-[11px] space-y-1">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-medium text-white">{item.problem}</span>
-                  <span className="font-mono text-[10px] uppercase text-emerald-300 shrink-0">{item.status}</span>
+                  <span
+                    className={`font-mono text-[10px] uppercase shrink-0 ${
+                      item.status === 'respinsă'
+                        ? 'text-red-300'
+                        : item.status === 'aprobată' || item.status === 'reparată'
+                        ? 'text-emerald-300'
+                        : 'text-amber-300'
+                    }`}
+                  >
+                    {item.status}
+                  </span>
                 </div>
                 <div className="text-slate-400">
                   {item.discoveredBy} · {item.evidence}
                 </div>
+                {item.verifiedBy && <div className="text-[10px] text-slate-500">{item.verifiedBy}</div>}
+                {(item.status === 'nouă' || item.status === 'confirmată' || item.status === 'propusă') && (
+                  <div className="flex items-center gap-1.5 pt-1">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleNotebookDecision(item.id, 'approve')}
+                      className="h-6 px-2 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 text-[10px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      <Check className="w-3 h-3" />
+                      Aprobă
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleNotebookDecision(item.id, 'reject')}
+                      className="h-6 px-2 rounded bg-red-950/60 hover:bg-red-950/90 border border-red-500/40 text-red-200 text-[10px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      <X className="w-3 h-3" />
+                      Respinge
+                    </button>
+                  </div>
+                )}
               </div>
             ))}
           </div>

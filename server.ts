@@ -176,6 +176,7 @@ import {
   approveTeamPlan,
   rejectTeamPlan,
   getTeamNotebook,
+  updateTeamNotebookStatus,
   getAgentThoughtBubbles,
   isClassroomVoiceEnabled,
   isClassroomVoiceActive,
@@ -6083,7 +6084,30 @@ export function registerTeamNotebookRoutes(
       persistSetting: persistSettingWithLocalFallback,
       workspaceRoot: __dirname,
     });
-    res.status(result.ok ? 200 : 400).json({ success: result.ok, ...result, plan: getTeamPlan() });
+    res.status(result.ok ? 200 : result.busy ? 429 : 400).json({ success: result.ok, ...result, plan: getTeamPlan() });
+  });
+
+  app.post('/api/autonomous/team/notebook/:id/decision', adminMiddleware, async (req, res) => {
+    const id = String(req.params?.id || '').trim();
+    const action = String(req.body?.action || '').trim().toLowerCase();
+    const note = String(req.body?.note || '').trim().slice(0, 140);
+    const statusMap: Record<string, 'aprobată' | 'respinsă' | 'reparată'> = {
+      approve: 'aprobată',
+      reject: 'respinsă',
+      repaired: 'reparată',
+    };
+    const nextStatus = statusMap[action];
+    if (!nextStatus) {
+      return res.status(400).json({ success: false, error: 'Acțiune invalidă. Permise: approve, reject, repaired.' });
+    }
+    const updated = updateTeamNotebookStatus(id, nextStatus, {
+      verifiedBy: note ? `Alexandru: ${note}` : `Alexandru (Catedră) — ${nextStatus}`,
+    });
+    if (!updated) {
+      return res.status(404).json({ success: false, error: 'Intrarea din caietul echipei nu există.' });
+    }
+    await persistTeamNotebook(persistSettingWithLocalFallback, __dirname);
+    res.json({ success: true, entry: updated, notebook: getTeamNotebook() });
   });
 
   app.post('/api/autonomous/team/voice', adminMiddleware, async (req, res) => {

@@ -1954,6 +1954,15 @@ export function createStructuredBauPlan(params: {
   return { plan, unassignedProblems, skippedProviders };
 }
 
+export const TEAM_DISPATCH_COOLDOWN_MS = 10_000;
+let isTeamDispatchRunning = false;
+let lastTeamDispatchFinishedAt = 0;
+
+export function resetTeamDispatchGuardForTest(): void {
+  isTeamDispatchRunning = false;
+  lastTeamDispatchFinishedAt = 0;
+}
+
 export async function dispatchApprovedTeamPlan(deps: {
   configuredProviders: ConfiguredProviderForTeam[];
   callProvider: (
@@ -1964,8 +1973,10 @@ export async function dispatchApprovedTeamPlan(deps: {
   remyVerify: (assignment: TeamAssignment, outputText: string) => Promise<{ ok: boolean; reason: string }>;
   persistSetting?: PersistBauFn | ((key: string, val: string) => Promise<boolean>);
   workspaceRoot?: string;
+  cooldownMs?: number;
 }): Promise<{
   ok: boolean;
+  busy?: boolean;
   message: string;
   assignments: TeamAssignment[];
   callsUsed: number;
@@ -2000,10 +2011,33 @@ export async function dispatchApprovedTeamPlan(deps: {
     };
   }
 
+  if (isTeamDispatchRunning) {
+    return {
+      ok: false,
+      busy: true,
+      message: 'Echipa rulează deja un ciclu aprobat. Așteaptă finalizarea pentru a evita dublurile.',
+      assignments: currentTeamPlan.assignments || [],
+      callsUsed: 0,
+    };
+  }
+  const cooldownMs = deps.cooldownMs ?? TEAM_DISPATCH_COOLDOWN_MS;
+  const elapsed = Date.now() - lastTeamDispatchFinishedAt;
+  if (cooldownMs > 0 && lastTeamDispatchFinishedAt > 0 && elapsed < cooldownMs) {
+    const waitSec = Math.ceil((cooldownMs - elapsed) / 1000);
+    return {
+      ok: false,
+      busy: true,
+      message: `Odihnă între cicluri: așteaptă ${waitSec}s înainte de o nouă rulare a echipei.`,
+      assignments: currentTeamPlan.assignments || [],
+      callsUsed: 0,
+    };
+  }
+
   const assignments = currentTeamPlan.assignments || [];
   let callsUsed = 0;
   const maxCalls = currentTeamPlan.budgetMaxCalls || 6;
   const { signal, cleanup } = createLinkedBauAbortController();
+  isTeamDispatchRunning = true;
 
   try {
     for (const task of assignments) {
@@ -2122,6 +2156,8 @@ export async function dispatchApprovedTeamPlan(deps: {
       callsUsed,
     };
   } finally {
+    isTeamDispatchRunning = false;
+    lastTeamDispatchFinishedAt = Date.now();
     cleanup();
   }
 }

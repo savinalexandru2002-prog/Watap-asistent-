@@ -10931,7 +10931,47 @@ test('Point 14 integration: structured Bau plan assigns ONLY configured AIs (che
       bauMod.getTeamNotebook().some((e) => e.status === 'respinsă' && e.evidence.includes('429')),
       'Quota failure must be recorded in team notebook'
     );
+
+    // 5. Cooldown guard prevents rapid duplicate team dispatch
+    const cooldownRes = await bauMod.dispatchApprovedTeamPlan({
+      configuredProviders: providers,
+      callProvider: async () => ({ ok: true, text: 'Should not run during cooldown' }),
+      remyVerify: async () => ({ ok: true, reason: 'ok' }),
+      cooldownMs: 10_000,
+    });
+    assert.equal(cooldownRes.ok, false);
+    assert.equal(cooldownRes.busy, true, 'Rapid re-dispatch must be blocked by rest cooldown');
+
+    // 6. Owner decision route approves/rejects notebook entries & validates ID/action
+    const confirmedEntry = bauMod.getTeamNotebook().find((e) => e.status === 'confirmată');
+    assert.ok(confirmedEntry, 'Expected a confirmed notebook entry to decide on');
+
+    const badActionRes = await fetch(`${baseUrl}/api/autonomous/team/notebook/${confirmedEntry.id}/decision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'delete' }),
+    });
+    assert.equal(badActionRes.status, 400);
+
+    const fakeEntryRes = await fetch(`${baseUrl}/api/autonomous/team/notebook/nonexistent-id-999/decision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'approve' }),
+    });
+    assert.equal(fakeEntryRes.status, 404);
+
+    const approveEntryRes = await fetch(`${baseUrl}/api/autonomous/team/notebook/${confirmedEntry.id}/decision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'approve', note: 'Verificat la catedră' }),
+    });
+    assert.equal(approveEntryRes.status, 200);
+    const approveEntryJson: any = await approveEntryRes.json();
+    assert.equal(approveEntryJson.entry.status, 'aprobată');
+    const rawNb = dbMem.get('bau_team_notebook_v1');
+    assert.ok(rawNb && rawNb.includes(confirmedEntry.id) && rawNb.includes('aprobată'), 'Approved notebook decision must persist in DB');
   } finally {
+    bauMod.resetTeamDispatchGuardForTest();
     bauMod.clearTeamNotebookForTest();
     bauMod.resetBauStateForTest();
     __setSettingsAdapterForTest(null);
