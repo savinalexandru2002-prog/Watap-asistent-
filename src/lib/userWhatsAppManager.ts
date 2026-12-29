@@ -22,8 +22,16 @@ export interface UserWhatsAppSnapshot {
   userName: string | null;
   connectedAt: string | null;
   lastError: string | null;
+  autoReplyEnabled: boolean;
+  autoRepliesSent: number;
   checkedAtRo: string;
 }
+
+export type UserWaIncomingHandler = (params: {
+  uid: string;
+  text: string;
+  senderJid: string;
+}) => Promise<{ reply: string | null }>;
 
 interface InternalUserWaSession {
   uid: string;
@@ -37,6 +45,9 @@ interface InternalUserWaSession {
   userName: string | null;
   connectedAt: string | null;
   lastError: string | null;
+  autoReplyEnabled: boolean;
+  autoRepliesSent: number;
+  incomingHandler: UserWaIncomingHandler | null;
   lastTouchMs: number;
   instanceGen: number;
 }
@@ -122,6 +133,9 @@ function getOrCreateSessionRecord(rawUid: string, ownerAuthDir?: string): Intern
       userName: null,
       connectedAt: null,
       lastError: null,
+      autoReplyEnabled: true,
+      autoRepliesSent: 0,
+      incomingHandler: null,
       lastTouchMs: Date.now(),
       instanceGen: 0,
     };
@@ -155,8 +169,40 @@ function buildSnapshot(rec: InternalUserWaSession): UserWhatsAppSnapshot {
     userName: rec.userName,
     connectedAt: rec.connectedAt,
     lastError: rec.lastError,
+    autoReplyEnabled: rec.autoReplyEnabled,
+    autoRepliesSent: rec.autoRepliesSent,
     checkedAtRo: formatRoNow(),
   };
+}
+
+export function setUserWhatsAppAutoReply(
+  rawUid: string,
+  enabled: boolean,
+  ownerAuthDir?: string
+): UserWhatsAppSnapshot {
+  const rec = getOrCreateSessionRecord(rawUid, ownerAuthDir);
+  rec.autoReplyEnabled = Boolean(enabled);
+  return buildSnapshot(rec);
+}
+
+export async function processUserWaIncomingMessageForTest(
+  rawUid: string,
+  text: string,
+  senderJid: string,
+  handler: UserWaIncomingHandler,
+  ownerAuthDir?: string
+): Promise<{ replied: boolean; reply: string | null }> {
+  const rec = getOrCreateSessionRecord(rawUid, ownerAuthDir);
+  if (!rec.autoReplyEnabled) return { replied: false, reply: null };
+  if (!senderJid || senderJid.endsWith('@g.us') || senderJid === 'status@broadcast') {
+    return { replied: false, reply: null };
+  }
+  const out = await handler({ uid: rawUid, text: String(text || '').trim(), senderJid });
+  if (out.reply && out.reply.trim()) {
+    rec.autoRepliesSent += 1;
+    return { replied: true, reply: out.reply.trim() };
+  }
+  return { replied: false, reply: null };
 }
 
 export function getUserWhatsAppStatus(rawUid: string, ownerAuthDir?: string): UserWhatsAppSnapshot {
@@ -166,9 +212,12 @@ export function getUserWhatsAppStatus(rawUid: string, ownerAuthDir?: string): Us
 
 export async function connectUserWhatsApp(
   rawUid: string,
-  opts?: { pairingPhone?: string; ownerAuthDir?: string }
+  opts?: { pairingPhone?: string; ownerAuthDir?: string; onIncomingMessage?: UserWaIncomingHandler }
 ): Promise<UserWhatsAppSnapshot> {
   const rec = getOrCreateSessionRecord(rawUid, opts?.ownerAuthDir);
+  if (opts?.onIncomingMessage) {
+    rec.incomingHandler = opts.onIncomingMessage;
+  }
   if (rec.status === 'connected' && rec.sock) {
     return buildSnapshot(rec);
   }
@@ -247,6 +296,27 @@ export async function connectUserWhatsApp(
         rec.status = 'disconnected';
         rec.lastError = `Conexiune închisă (${code || 'eroare rețea'}).`;
       }
+    }
+  });
+
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (rec.instanceGen !== myGen || type !== 'notify' || !rec.autoReplyEnabled || !rec.incomingHandler) return;
+    for (const msg of messages || []) {
+      try {
+        if (!msg || msg.key?.fromMe) continue;
+        const jid = String(msg.key?.remoteJid || '');
+        if (!jid || jid.endsWith('@g.us') || jid === 'status@broadcast') continue;
+        const text =
+          msg.message?.conversation ||
+          msg.message?.extendedTextMessage?.text ||
+          '';
+        if (!text || !text.trim()) continue;
+        const res = await rec.incomingHandler({ uid: rawUid, text: text.trim().slice(0, 1200), senderJid: jid });
+        if (res?.reply && res.reply.trim() && rec.instanceGen === myGen && rec.sock === sock) {
+          await sock.sendMessage(jid, { text: res.reply.trim().slice(0, 1500) });
+          rec.autoRepliesSent += 1;
+        }
+      } catch {}
     }
   });
 

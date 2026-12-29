@@ -1971,6 +1971,7 @@ export async function dispatchApprovedTeamPlan(deps: {
     signal: AbortSignal
   ) => Promise<{ ok: boolean; text?: string; modelUsed?: string; error?: string }>;
   remyVerify: (assignment: TeamAssignment, outputText: string) => Promise<{ ok: boolean; reason: string }>;
+  remyAutoRepair?: (assignment: TeamAssignment) => Promise<{ attempted: boolean; ok: boolean; proof: string }>;
   persistSetting?: PersistBauFn | ((key: string, val: string) => Promise<boolean>);
   workspaceRoot?: string;
   cooldownMs?: number;
@@ -2130,10 +2131,32 @@ export async function dispatchApprovedTeamPlan(deps: {
       task.remyVerdict = sanitizeTextForClassroom(redactSecretsBeforeAi(verdict.reason)).slice(0, 180);
       if (verdict.ok) {
         task.status = 'confirmed';
-        updateTeamNotebookStatus(nbEntry.id, 'confirmată', {
-          verifiedBy: `Remy: ${task.remyVerdict}`,
-        });
-        setAgentThoughtBubble('remy', 'Remy (Verificator)', `Verificat pentru "${task.problemTitle}". Așteaptă aprobarea lui Alexandru.`);
+        let autoRepairedNote = '';
+        if (deps.remyAutoRepair && !isBauPausedNow()) {
+          try {
+            const rep = await deps.remyAutoRepair(task);
+            if (rep.attempted && rep.ok) {
+              task.evidence = sanitizeTextForClassroom(redactSecretsBeforeAi(rep.proof)).slice(0, 260);
+              updateTeamNotebookStatus(nbEntry.id, 'reparată', {
+                verifiedBy: `Remy (auto-aprobat mică reparație): ${task.evidence}`,
+              });
+              autoRepairedNote = ` · reparat direct (${task.evidence})`;
+            } else {
+              updateTeamNotebookStatus(nbEntry.id, 'confirmată', {
+                verifiedBy: `Remy: ${task.remyVerdict}${rep.proof ? ` · ${rep.proof}` : ''}`,
+              });
+            }
+          } catch {
+            updateTeamNotebookStatus(nbEntry.id, 'confirmată', {
+              verifiedBy: `Remy: ${task.remyVerdict}`,
+            });
+          }
+        } else {
+          updateTeamNotebookStatus(nbEntry.id, 'confirmată', {
+            verifiedBy: `Remy: ${task.remyVerdict}`,
+          });
+        }
+        setAgentThoughtBubble('remy', 'Remy (Verificator)', `Verificat "${task.problemTitle}"${autoRepairedNote}.`);
       } else {
         task.status = 'rejected';
         updateTeamNotebookStatus(nbEntry.id, 'respinsă', {

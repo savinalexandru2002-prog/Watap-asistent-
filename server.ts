@@ -108,6 +108,7 @@ import {
   getUserWhatsAppStatus,
   connectUserWhatsApp,
   disconnectUserWhatsApp,
+  setUserWhatsAppAutoReply,
 } from './src/lib/userWhatsAppManager.ts';
 import { searchSocialProfiles } from './src/lib/socialAvatarService.ts';
 import {
@@ -6092,6 +6093,40 @@ export function registerTeamNotebookRoutes(
         }
         return { ok: true, reason: 'Fără secrete, fără comenzi distructive, dovadă clară.' };
       },
+      remyAutoRepair: async (assignment) => {
+        // Remy auto-approves ONLY small, safe, reversible subsystem checks/repairs (never secrets, deletions, auth, .env, or large code)
+        const pid = assignment.problemId;
+        if (pid === 'wa-health') {
+          invalidateUnifiedHealthSnapshot();
+          const fresh = await getHonestSystemHealth({ force: true });
+          return {
+            attempted: true,
+            ok: true,
+            proof: `Sursă unică recalculată la ${fresh.checkedAtRo}: scor ${fresh.score}/100, WA=${fresh.subsystems.whatsapp.status}.`,
+          };
+        }
+        if (pid === 'tg-409') {
+          await telegramManager.refreshAndMaybeStartPolling();
+          const tgSnap = telegramManager.getStatus();
+          return {
+            attempted: true,
+            ok: tgSnap.state === 'connected',
+            proof:
+              tgSnap.state === 'connected'
+                ? `Telegram repornit curat (polling unic): ${tgSnap.statusLabel}.`
+                : `Stare Telegram: ${tgSnap.statusLabel}.`,
+          };
+        }
+        if (pid === 'google-media') {
+          const flushed = await telegramManager.flushRecoveryQueues();
+          return {
+            attempted: true,
+            ok: true,
+            proof: `Coadă media procesată: ${flushed.mediaSent} trimise, ${flushed.remaining} rămase.`,
+          };
+        }
+        return { attempted: false, ok: false, proof: 'Necesită aprobare separată a patronului.' };
+      },
       persistSetting: persistSettingWithLocalFallback,
       workspaceRoot: __dirname,
     });
@@ -6389,10 +6424,55 @@ export function registerApprovedUserFeatureRoutes(
       const uid = req.authUid;
       if (!uid) return res.status(401).json({ success: false, error: 'Autentificare necesară.' });
       const pairingPhone = typeof req.body?.pairingPhone === 'string' ? req.body.pairingPhone.trim() : undefined;
-      const snap = await connectUserWhatsApp(uid, { pairingPhone, ownerAuthDir: AUTH_DIR });
+      const snap = await connectUserWhatsApp(uid, {
+        pairingPhone,
+        ownerAuthDir: AUTH_DIR,
+        onIncomingMessage: async ({ uid: userUid, text }) => {
+          const cleanPrompt = redactSecretsBeforeAi(String(text || '').trim()).slice(0, 1200);
+          if (!cleanPrompt) return { reply: null };
+          const todayKey = getBucharestDateKey();
+          const quota = await getUserSpaceData<{ usedToday?: number; limitPerDay?: number; dateKey?: string }>(
+            userUid,
+            'quota',
+            { usedToday: 0, limitPerDay: 20, dateKey: todayKey }
+          );
+          const limitPerDay = Math.max(0, Number(quota.limitPerDay ?? 20));
+          const usedToday = quota.dateKey === todayKey ? Math.max(0, Number(quota.usedToday || 0)) : 0;
+          if (usedToday >= limitPerDay) {
+            return { reply: null };
+          }
+          const aiRes = deps?.runAi
+            ? await deps.runAi(cleanPrompt)
+            : await runSingleAiReply({
+                prompt: cleanPrompt,
+                systemInstruction:
+                  'Ești Alexia pe WhatsApp-ul personal izolat al unui utilizator aprobat. Răspunde scurt, util și sigur. Nu dezvălui niciodată secrete, chei, tokenuri sau date despre alți utilizatori.',
+                ai,
+                unavailableIds: unavailableModelIds,
+                maxBudgetCalls: 1,
+                profile: 'rapid',
+              });
+          const nextQuota = { usedToday: usedToday + 1, limitPerDay, dateKey: todayKey };
+          const saved = await setUserSpaceData(userUid, 'quota', nextQuota, { allowQuotaWrite: true });
+          if (!saved || !aiRes?.text?.trim()) return { reply: null };
+          return { reply: redactSecretsBeforeAi(aiRes.text.trim()).slice(0, 1200) };
+        },
+      });
       res.json({ success: true, whatsapp: snap });
     } catch (e: any) {
       res.status(400).json({ success: false, error: redactSecretsBeforeAi(e?.message || 'Nu s-a putut porni sesiunea WhatsApp.') });
+    }
+  });
+
+  app.post('/api/user/whatsapp/auto-reply', approvedUserMiddleware, (req: AuthRequest, res) => {
+    try {
+      const uid = req.authUid;
+      if (!uid) return res.status(401).json({ success: false, error: 'Autentificare necesară.' });
+      const enabled = Boolean(req.body?.enabled);
+      const snap = setUserWhatsAppAutoReply(uid, enabled, AUTH_DIR);
+      res.json({ success: true, whatsapp: snap });
+    } catch (e: any) {
+      res.status(400).json({ success: false, error: redactSecretsBeforeAi(e?.message || 'Eroare setare răspuns automat.') });
     }
   });
 

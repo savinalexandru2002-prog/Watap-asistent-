@@ -13,6 +13,8 @@ interface UserWaStatus {
   userName: string | null;
   connectedAt: string | null;
   lastError: string | null;
+  autoReplyEnabled?: boolean;
+  autoRepliesSent?: number;
   checkedAtRo: string;
 }
 
@@ -127,6 +129,29 @@ export function UserPersonalWorkspaceTabs({ isEn, onQuotaUpdated }: Props) {
       if (res.ok && data?.success) {
         setWaStatus(data.whatsapp || null);
         setWaNotice(isEn ? 'Your WhatsApp session was disconnected.' : 'Sesiunea ta WhatsApp a fost deconectată.');
+      }
+    } finally {
+      setWaBusy(false);
+    }
+  };
+
+  const handleToggleAutoReply = async (next: boolean) => {
+    setWaBusy(true);
+    setWaNotice(null);
+    try {
+      const res = await authedFetch('/api/user/whatsapp/auto-reply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: next }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.success) {
+        setWaStatus(data.whatsapp || null);
+        setWaNotice(
+          next
+            ? isEn ? 'Auto-reply enabled (private chats only, uses your quota).' : 'Răspunsul automat a fost pornit (doar privat, pe cota ta).'
+            : isEn ? 'Auto-reply paused.' : 'Răspunsul automat a fost oprit.'
+        );
       }
     } finally {
       setWaBusy(false);
@@ -279,6 +304,20 @@ export function UserPersonalWorkspaceTabs({ isEn, onQuotaUpdated }: Props) {
                 {waStatus.lastError}
               </div>
             )}
+
+            <label className="inline-flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={waBusy}
+                checked={waStatus?.autoReplyEnabled !== false}
+                onChange={(e) => handleToggleAutoReply(e.target.checked)}
+              />
+              <span>
+                {isEn
+                  ? `Private auto-reply (uses your daily quota · sent: ${waStatus?.autoRepliesSent ?? 0})`
+                  : `Răspuns automat privat (folosește cota ta · trimise: ${waStatus?.autoRepliesSent ?? 0})`}
+              </span>
+            </label>
 
             <div className="flex flex-wrap items-center gap-2">
               <button
