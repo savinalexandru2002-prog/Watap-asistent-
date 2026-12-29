@@ -10970,6 +10970,59 @@ test('Point 14 integration: structured Bau plan assigns ONLY configured AIs (che
     assert.equal(approveEntryJson.entry.status, 'aprobată');
     const rawNb = dbMem.get('bau_team_notebook_v1');
     assert.ok(rawNb && rawNb.includes(confirmedEntry.id) && rawNb.includes('aprobată'), 'Approved notebook decision must persist in DB');
+
+    // 7. Team actually repairs safe subsystem (`wa-health`) and records real proof,
+    // and honestly reports `repaired: false` on `tg-409` when Telegram token is absent
+    const waEntry = bauMod.getTeamNotebook().find((e) => e.status === 'confirmată' && e.problem.toLowerCase().includes('whatsapp'))
+      || bauMod.getTeamNotebook().find((e) => e.problem.toLowerCase().includes('whatsapp'));
+    assert.ok(waEntry, 'Expected a WhatsApp notebook entry to repair');
+    const repairRes = await fetch(`${baseUrl}/api/autonomous/team/notebook/${waEntry.id}/decision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'repair' }),
+    });
+    assert.equal(repairRes.status, 200);
+    const repairJson: any = await repairRes.json();
+    assert.equal(repairJson.repaired, true);
+    assert.equal(repairJson.entry.status, 'reparată');
+    assert.ok(typeof repairJson.proof === 'string' && repairJson.proof.includes('scor'));
+
+    const tgEntry = bauMod.getTeamNotebook().find((e) => e.problem.toLowerCase().includes('telegram'));
+    if (tgEntry) {
+      const tgRepairRes = await fetch(`${baseUrl}/api/autonomous/team/notebook/${tgEntry.id}/decision`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'repair' }),
+      });
+      assert.equal(tgRepairRes.status, 200);
+      const tgRepairJson: any = await tgRepairRes.json();
+      assert.equal(tgRepairJson.repaired, false, 'Must NOT fake repaired=true when Telegram is not connected');
+    }
+
+    // 8. Zrok effective token prefers newly updated Secrets env var over stale DB token
+    const zrokMod = await import('../src/lib/zrokManager.ts');
+    const prevZrokEnv = process.env.ZROK_TOKEN;
+    try {
+      process.env.ZROK_TOKEN = 'new-env-token-xyz-999';
+      const resolvedChanged = zrokMod.resolveEffectiveZrokToken('old-stale-db-token-111');
+      assert.equal(resolvedChanged.token, 'new-env-token-xyz-999');
+      assert.equal(resolvedChanged.envTokenChanged, true);
+
+      const resolvedSame = zrokMod.resolveEffectiveZrokToken('new-env-token-xyz-999');
+      assert.equal(resolvedSame.envTokenChanged, false);
+    } finally {
+      if (prevZrokEnv === undefined) delete process.env.ZROK_TOKEN;
+      else process.env.ZROK_TOKEN = prevZrokEnv;
+    }
+
+    // 9. Concurrent Telegram refreshAndMaybeStartPolling calls are serialized by mutex (no overlapping starts)
+    const { telegramManager } = await import('../src/lib/telegramManager.ts');
+    telegramManager.configureForTest({ enabled: false, hooks: null, ownerChatId: null });
+    await Promise.all([
+      telegramManager.refreshAndMaybeStartPolling(),
+      telegramManager.refreshAndMaybeStartPolling(),
+    ]);
+    assert.equal(telegramManager.isPollingActiveForTest(), false);
   } finally {
     bauMod.resetTeamDispatchGuardForTest();
     bauMod.clearTeamNotebookForTest();

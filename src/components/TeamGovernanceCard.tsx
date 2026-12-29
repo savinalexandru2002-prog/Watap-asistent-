@@ -201,7 +201,7 @@ export function TeamGovernanceCard() {
     }
   };
 
-  const handleNotebookDecision = async (entryId: string, action: 'approve' | 'reject') => {
+  const handleNotebookDecision = async (entryId: string, action: 'approve' | 'reject' | 'repair') => {
     setBusy(true);
     setNotice(null);
     try {
@@ -213,7 +213,11 @@ export function TeamGovernanceCard() {
       const data = await res.json().catch(() => ({}));
       if (res.ok && data?.success) {
         setNotebook(Array.isArray(data.notebook) ? data.notebook : notebook);
-        setNotice(action === 'approve' ? 'Propunere aprobată în caiet (nu se aplică cod automat).' : 'Propunere respinsă în caiet.');
+        if (action === 'repair') {
+          setNotice(data.proof || (data.repaired ? 'Reparație sigură finalizată.' : 'Verificat — necesită acțiune manuală.'));
+        } else {
+          setNotice(action === 'approve' ? 'Propunere aprobată în caiet (poți rula reparația sigură).' : 'Propunere respinsă în caiet.');
+        }
       } else {
         setNotice(data?.error || 'Decizia pe caiet nu a putut fi salvată.');
       }
@@ -457,16 +461,27 @@ export function TeamGovernanceCard() {
                   {item.discoveredBy} · {item.evidence}
                 </div>
                 {item.verifiedBy && <div className="text-[10px] text-slate-500">{item.verifiedBy}</div>}
-                {(item.status === 'nouă' || item.status === 'confirmată' || item.status === 'propusă') && (
-                  <div className="flex items-center gap-1.5 pt-1">
+                {(item.status === 'nouă' || item.status === 'confirmată' || item.status === 'propusă' || item.status === 'aprobată') && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    {item.status !== 'aprobată' && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleNotebookDecision(item.id, 'approve')}
+                        className="h-6 px-2 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 text-[10px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      >
+                        <Check className="w-3 h-3" />
+                        Aprobă
+                      </button>
+                    )}
                     <button
                       type="button"
-                      disabled={busy}
-                      onClick={() => handleNotebookDecision(item.id, 'approve')}
-                      className="h-6 px-2 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 text-[10px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      disabled={busy || bauPaused}
+                      onClick={() => handleNotebookDecision(item.id, 'repair')}
+                      className="h-6 px-2 rounded bg-sky-500/20 hover:bg-sky-500/30 border border-sky-500/40 text-sky-200 text-[10px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
                     >
-                      <Check className="w-3 h-3" />
-                      Aprobă
+                      <Play className="w-3 h-3" />
+                      Repară acum
                     </button>
                     <button
                       type="button"

@@ -233,6 +233,19 @@ export async function clearZrokAuthPauseAsync(): Promise<void> {
   await saveZrokSettings({ authPauseUntilMs: 0 });
 }
 
+export function resolveEffectiveZrokToken(settingsToken?: string | null): { token: string; envTokenChanged: boolean } {
+  const dbToken = String(settingsToken || '').trim();
+  const envToken = String(process.env.ZROK_TOKEN || '').trim();
+  if (envToken && dbToken && envToken !== dbToken) {
+    // Owner updated ZROK_TOKEN in Secrets; prefer the fresh env secret over stale saved token
+    return { token: envToken, envTokenChanged: true };
+  }
+  if (envToken && lastFailedAuthToken && envToken !== lastFailedAuthToken) {
+    return { token: envToken, envTokenChanged: true };
+  }
+  return { token: dbToken || envToken, envTokenChanged: false };
+}
+
 export function clearZrokAuthPause(): void {
   void clearZrokAuthPauseAsync().catch(() => {});
 }
@@ -1430,19 +1443,24 @@ async function startZrokTunnelInternal(
 ): Promise<ZrokStatusSnapshot> {
   registerZrokShutdownHooks();
   const settings = await loadZrokSettings();
-  const pausedUntil = Math.max(zrokRetryAfterMs, Number(settings.authPauseUntilMs || 0));
-  if (!opts?.token?.trim() && pausedUntil > Date.now()) {
+  const resolved = resolveEffectiveZrokToken(settings.token);
+  const effectiveTokenOverride = opts?.token?.trim() || (resolved.envTokenChanged ? resolved.token : '');
+  if (effectiveTokenOverride && effectiveTokenOverride !== lastFailedAuthToken) {
+    await clearZrokAuthPauseAsync();
+  }
+  const pausedUntil = Math.max(zrokRetryAfterMs, Number(zrokSettingsCache.authPauseUntilMs || 0));
+  if (!effectiveTokenOverride && pausedUntil > Date.now()) {
     throw new Error(zrokLastError || buildZrokAuthPausedMessage());
   }
   await ensureZrokBinary();
 
-  if (opts?.token && opts.token.trim()) {
-    const enRes = await enableZrok(opts.token.trim(), ZROK_ENV_DESC, { fallbackPort: port });
+  if (effectiveTokenOverride) {
+    const enRes = await enableZrok(effectiveTokenOverride, ZROK_ENV_DESC, { fallbackPort: port });
     if (enRes.tunnelProvider === 'cloudflare' && enRes.isRunning) {
       return enRes;
     }
   } else {
-    const savedToken = (settings.token || process.env.ZROK_TOKEN || '').trim();
+    const savedToken = resolved.token;
     const localEnv = readLocalZrokEnv();
 
     if (!localEnv) {
@@ -1834,10 +1852,15 @@ async function startZrokTunnelInternal(
 export async function autoStartZrokIfConfigured(port: number = 3000): Promise<void> {
   registerZrokShutdownHooks();
   const settings = await loadZrokSettings();
-  const token = (settings.token || process.env.ZROK_TOKEN || '').trim();
-  const pausedUntil = Math.max(zrokRetryAfterMs, Number(settings.authPauseUntilMs || 0));
+  const resolved = resolveEffectiveZrokToken(settings.token);
+  const token = resolved.token;
+  if (resolved.envTokenChanged && token) {
+    await clearZrokAuthPauseAsync();
+    pushZrokLog('Detectat ZROK_TOKEN nou în Secrets — pauza 401 a fost ridicată pentru re-activare.');
+  }
+  const pausedUntil = Math.max(zrokRetryAfterMs, Number(zrokSettingsCache.authPauseUntilMs || 0));
 
-  // Always keep .zrok2 environment synced with latest DB token even when autoStart is disabled
+  // Always keep .zrok2 environment synced with latest DB/env token even when autoStart is disabled
   if (token && pausedUntil <= Date.now()) {
     try {
       await syncLocalEnvWithSettings();

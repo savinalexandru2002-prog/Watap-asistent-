@@ -353,6 +353,8 @@ export class TelegramManager {
   private pollGeneration: number = 0;
   private activePollAbort: AbortController | null = null;
   private activePollPromise: Promise<void> | null = null;
+  private refreshInFlight: Promise<void> | null = null;
+  private conflictRetryCancel: (() => void) | null = null;
   private conflictRetryDelayMs: number = 1500;
   private lastCheckAt: string | null = null;
   private lastCheckAtRo: string | null = null;
@@ -699,6 +701,12 @@ export class TelegramManager {
   public async stopPollingCleanly(waitTimeoutMs: number = 1500): Promise<void> {
     this.pollGeneration += 1;
     this.isPollingActive = false;
+    if (this.conflictRetryCancel) {
+      try {
+        this.conflictRetryCancel();
+      } catch {}
+      this.conflictRetryCancel = null;
+    }
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
@@ -719,6 +727,21 @@ export class TelegramManager {
   }
 
   public async refreshAndMaybeStartPolling(): Promise<void> {
+    // Serialize concurrent refresh calls so two polling loops can NEVER start simultaneously (prevents self-inflicted 409)
+    if (this.refreshInFlight) {
+      await this.refreshInFlight.catch(() => {});
+      return;
+    }
+    const run = this.refreshAndMaybeStartPollingInner().finally(() => {
+      if (this.refreshInFlight === run) {
+        this.refreshInFlight = null;
+      }
+    });
+    this.refreshInFlight = run;
+    return run;
+  }
+
+  private async refreshAndMaybeStartPollingInner(): Promise<void> {
     // Always stop any previous polling loop & in-flight getUpdates BEFORE starting a new one (prevents 409 overlaps)
     await this.stopPollingCleanly();
 
@@ -1031,9 +1054,22 @@ export class TelegramManager {
               /\b409\b|conflict|terminated by other getUpdates/i.test(res.description || '');
 
             if (is409) {
-              // 409 Conflict auto-resolution: stop duplicate/overlapping reads, wait briefly, retry strictly ONCE (never loop)
+              // 409 Conflict auto-resolution: clear any stale webhook cleanly, abortable wait, retry strictly ONCE (never loop)
+              await this.callTelegramApi('deleteWebhook', { drop_pending_updates: false }, 5000).catch(() => null);
+              if (myGen !== this.pollGeneration || !this.isPollingActive || this.isShuttingDown || !this.enabledByAdmin) {
+                return;
+              }
               if (this.conflictRetryDelayMs > 0) {
-                await new Promise<void>((resolve) => setTimeout(resolve, this.conflictRetryDelayMs));
+                await new Promise<void>((resolve) => {
+                  const timer = setTimeout(() => {
+                    this.conflictRetryCancel = null;
+                    resolve();
+                  }, this.conflictRetryDelayMs);
+                  this.conflictRetryCancel = () => {
+                    clearTimeout(timer);
+                    resolve();
+                  };
+                });
               }
               if (myGen !== this.pollGeneration || !this.isPollingActive || this.isShuttingDown || !this.enabledByAdmin) {
                 return;

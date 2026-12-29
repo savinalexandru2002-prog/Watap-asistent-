@@ -3113,7 +3113,7 @@ export function formatBucharestTimeHms(date: Date = new Date()): string {
   }
 }
 
-const UNIFIED_HEALTH_CACHE_TTL_MS = 2500;
+const UNIFIED_HEALTH_CACHE_TTL_MS = 4000;
 let unifiedHealthSnapshotCache: { report: HonestHealthReport; atMs: number; key: string } | null = null;
 let unifiedHealthInFlight: Promise<HonestHealthReport> | null = null;
 
@@ -3122,7 +3122,8 @@ export function invalidateUnifiedHealthSnapshot(): void {
 }
 
 function getUnifiedWaStateKey(): string {
-  return `${waState.status}|${waState.userPhone || ''}|${Boolean(waState.qrCodeUrl)}|${Boolean(waState.pairingCode)}`;
+  const verifiedCount = getVerifiedWorkingProviders().length;
+  return `${waState.status}|${waState.userPhone || ''}|${Boolean(waState.qrCodeUrl)}|${Boolean(waState.pairingCode)}|ai:${verifiedCount}`;
 }
 
 export function buildUnifiedWhatsAppStatus(healthSnapshot?: HonestHealthReport | null) {
@@ -6091,6 +6092,74 @@ export function registerTeamNotebookRoutes(
     const id = String(req.params?.id || '').trim();
     const action = String(req.body?.action || '').trim().toLowerCase();
     const note = String(req.body?.note || '').trim().slice(0, 140);
+    const existing = getTeamNotebook().find((e) => e.id === id);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Intrarea din caietul echipei nu există.' });
+    }
+
+    if (action === 'repair') {
+      if (getBauStatusSnapshot().status === 'paused') {
+        return res.status(409).json({
+          success: false,
+          error: 'Bau este pe Pauză. Reparațiile echipei rămân oprite (răspunsurile WA/TG merg normal).',
+        });
+      }
+      const probLower = existing.problem.toLowerCase();
+      let repairedOk = false;
+      let repairProof = '';
+
+      if (probLower.includes('whatsapp') || probLower.includes('scor') || probLower.includes('banner')) {
+        invalidateUnifiedHealthSnapshot();
+        const fresh = await getHonestSystemHealth({ force: true });
+        repairedOk = true;
+        repairProof = `Sursă unică recalculată la ${fresh.checkedAtRo}: scor ${fresh.score}/100, WA=${fresh.subsystems.whatsapp.status}.`;
+      } else if (probLower.includes('telegram') || probLower.includes('409')) {
+        await telegramManager.refreshAndMaybeStartPolling();
+        const tgSnap = telegramManager.getStatus();
+        repairedOk = tgSnap.state === 'connected';
+        repairProof = repairedOk
+          ? `Telegram repornit curat (polling unic): ${tgSnap.statusLabel}.`
+          : `Repornire încercată, dar starea actuală este "${tgSnap.statusLabel}"${tgSnap.lastError ? `: ${tgSnap.lastError.slice(0, 90)}` : ''}.`;
+      } else if (probLower.includes('zrok') || probLower.includes('401')) {
+        const zSnap = await getZrokStatus();
+        if (zSnap.isRunning) {
+          repairedOk = true;
+          repairProof = `Tunel deja activ (${zSnap.statusLabel}).`;
+        } else if (zSnap.authPaused) {
+          repairedOk = false;
+          repairProof = 'Zrok este în pauză HTTP 401 — actualizează ZROK_TOKEN în Secrets pentru a ridica pauza fără buclă.';
+        } else if (zSnap.stoppedByOwner) {
+          repairedOk = false;
+          repairProof = 'Zrok este oprit manual de proprietar; nu se repornește automat.';
+        } else {
+          repairedOk = false;
+          repairProof = `Stare Zrok: ${zSnap.statusLabel}. Pornește explicit din panoul Zrok.`;
+        }
+      } else if (probLower.includes('google') || probLower.includes('media') || probLower.includes('coadă') || probLower.includes('backup')) {
+        const flushed = await telegramManager.flushRecoveryQueues();
+        repairedOk = true;
+        repairProof = `Coadă media verificată și retrimisă: ${flushed.mediaSent} trimise, ${flushed.remaining} rămase.`;
+      } else {
+        return res.status(400).json({
+          success: false,
+          error: 'Această intrare necesită intervenție de cod cu confirmare separată și backup (nu se aplică automat).',
+        });
+      }
+
+      const nextStatus: 'reparată' | 'aprobată' = repairedOk ? 'reparată' : 'aprobată';
+      const updated = updateTeamNotebookStatus(id, nextStatus, {
+        verifiedBy: `Alexandru → Execuție sigură: ${repairProof}`,
+      });
+      await persistTeamNotebook(persistSettingWithLocalFallback, __dirname);
+      return res.json({
+        success: true,
+        repaired: repairedOk,
+        proof: repairProof,
+        entry: updated,
+        notebook: getTeamNotebook(),
+      });
+    }
+
     const statusMap: Record<string, 'aprobată' | 'respinsă' | 'reparată'> = {
       approve: 'aprobată',
       reject: 'respinsă',
@@ -6098,14 +6167,11 @@ export function registerTeamNotebookRoutes(
     };
     const nextStatus = statusMap[action];
     if (!nextStatus) {
-      return res.status(400).json({ success: false, error: 'Acțiune invalidă. Permise: approve, reject, repaired.' });
+      return res.status(400).json({ success: false, error: 'Acțiune invalidă. Permise: approve, reject, repaired, repair.' });
     }
     const updated = updateTeamNotebookStatus(id, nextStatus, {
       verifiedBy: note ? `Alexandru: ${note}` : `Alexandru (Catedră) — ${nextStatus}`,
     });
-    if (!updated) {
-      return res.status(404).json({ success: false, error: 'Intrarea din caietul echipei nu există.' });
-    }
     await persistTeamNotebook(persistSettingWithLocalFallback, __dirname);
     res.json({ success: true, entry: updated, notebook: getTeamNotebook() });
   });
