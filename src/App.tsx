@@ -58,6 +58,7 @@ import { GoogleTasksPanel } from './components/GoogleTasksPanel.tsx';
 import { SocialAvatarLookup } from './components/SocialAvatarLookup.tsx';
 import { AccountApprovalsPanel } from './components/AccountApprovalsPanel.tsx';
 import { UserPersonalWorkspaceTabs } from './components/UserPersonalWorkspaceTabs.tsx';
+import { KaliDefenseLabPage } from './components/KaliDefenseLabPage.tsx';
 import adminAvatar2027 from './assets/images/admin_avatar_2027_1797006931562.jpg';
 
 export interface AppUser {
@@ -192,7 +193,7 @@ export interface SystemVerificationReportData {
 }
 
 type DailySyncPageId = 'connect' | 'avatar' | 'ai' | 'scp' | 'cd' | 'zrok';
-type AppPageId = DailySyncPageId | 'alphabet' | 'autonomous' | 'telegram' | 'tasks' | 'approvals';
+type AppPageId = DailySyncPageId | 'alphabet' | 'autonomous' | 'telegram' | 'tasks' | 'approvals' | 'kali';
 
 interface DailyGlobalSyncData {
   dateKey: string;
@@ -2841,6 +2842,13 @@ export default function App() {
       icon: UserCheck,
     },
     {
+      id: 'kali',
+      label: 'Kali Apărare',
+      mobileLabel: 'Kali',
+      hint: 'Proprietar',
+      icon: Shield,
+    },
+    {
       id: 'tasks',
       label: 'Sarcini Locale',
       mobileLabel: 'Tasks',
@@ -3390,10 +3398,16 @@ export default function App() {
                   <h2 className="font-display text-lg font-bold text-white">📱 Control Rapid Alexia</h2>
                   <p className="text-xs text-slate-400">Ecran simplu optimizat pentru telefon</p>
                 </div>
-                <span className={`font-mono text-sm font-bold ${
-                  (dailySummary?.healthScore || 0) >= 85 ? 'text-emerald-400' : 'text-amber-400'
+                <span className={`font-mono tabular-nums text-sm font-bold ${
+                  !dailySummary
+                    ? 'text-slate-400'
+                    : dailySummary.healthScore >= 85 && dailySummary.healthStatus === 'OPTIMAL'
+                    ? 'text-emerald-400'
+                    : dailySummary.healthScore >= 50
+                    ? 'text-amber-400'
+                    : 'text-rose-400'
                 }`}>
-                  🛡️ {dailySummary?.healthScore ?? '--'}/100
+                  🛡️ {dailySummary ? `${dailySummary.healthScore}/100 (${dailySummary.healthStatus})${dailySummary.checkedAtRo ? ` · ${dailySummary.checkedAtRo}` : ''}` : '--/100 NEVERIFICAT'}
                 </span>
               </div>
 
@@ -3514,8 +3528,14 @@ export default function App() {
             {dailySummary && (
               <div className="text-xs text-slate-300 pt-2 border-t border-white/[0.06] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <span>📋 {dailySummary.summaryText}</span>
-                <span className="font-mono text-[11px] text-emerald-400 shrink-0">
-                  Sănătate: {dailySummary.healthScore}/100 ({dailySummary.healthStatus})
+                <span className={`font-mono tabular-nums text-[11px] shrink-0 ${
+                  dailySummary.healthScore >= 85 && dailySummary.healthStatus === 'OPTIMAL'
+                    ? 'text-emerald-400'
+                    : dailySummary.healthScore >= 50
+                    ? 'text-amber-400'
+                    : 'text-rose-400'
+                }`}>
+                  Sănătate: {dailySummary.healthScore}/100 ({dailySummary.healthStatus}){dailySummary.checkedAtRo ? ` · ${dailySummary.checkedAtRo}` : ''}
                 </span>
               </div>
             )}
@@ -5900,10 +5920,10 @@ export default function App() {
                           <div className="text-[10px] text-slate-400">Ciclu orar automat activ</div>
                         </div>
                       </div>
-                      <span className={`font-mono text-[10px] font-semibold px-2 py-0.5 rounded ${
+                      <span className={`font-mono tabular-nums text-[10px] font-semibold px-2 py-0.5 rounded ${
                         !dailySummary
                           ? 'text-slate-400 bg-white/[0.05]'
-                          : dailySummary.healthScore >= 85
+                          : dailySummary.healthScore >= 85 && dailySummary.healthStatus === 'OPTIMAL'
                           ? 'text-emerald-400 bg-emerald-500/10'
                           : dailySummary.healthScore >= 50
                           ? 'text-amber-400 bg-amber-500/10'
@@ -6338,6 +6358,13 @@ export default function App() {
           {activeTab === 'approvals' && (
             <div className="space-y-6 animate-fadeIn">
               <AccountApprovalsPanel />
+            </div>
+          )}
+
+          {/* ==================== TAB KALI: LABORATOR DE APĂRARE (DOAR PROPRIETAR) ==================== */}
+          {activeTab === 'kali' && (
+            <div className="space-y-6 animate-fadeIn">
+              <KaliDefenseLabPage />
             </div>
           )}
 

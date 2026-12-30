@@ -8,6 +8,7 @@ import {
   FirestoreProjectFileDoc,
   FirestoreAppMemoryDoc,
   checkFirestoreBackupReady,
+  verifyOwnerConfigDoc,
   syncBackupToFirestore,
   syncMemoryFilesToFirestore,
   listFirestoreBackups,
@@ -39,6 +40,7 @@ function formatRo(iso?: string): string {
 
 export function FirestoreBackupCard() {
   const [status, setStatus] = useState<{ ok: boolean; message: string } | null>(null);
+  const [ownerDocStatus, setOwnerDocStatus] = useState<{ ok: boolean; exists: boolean; matchesUid: boolean; message: string } | null>(null);
   const [backups, setBackups] = useState<FirestoreBackupItem[]>([]);
   const [providers, setProviders] = useState<FirestoreGlobalProviderEntry[]>([]);
   const [projectFiles, setProjectFiles] = useState<FirestoreProjectFileDoc[]>([]);
@@ -55,8 +57,12 @@ export function FirestoreBackupCard() {
   const loadFirestoreState = useCallback(async (append = false, cursor?: QueryDocumentSnapshot<DocumentData> | null) => {
     setBusy('load');
     try {
-      const ready = await checkFirestoreBackupReady();
+      const [ready, ownerCheck] = await Promise.all([
+        checkFirestoreBackupReady(),
+        verifyOwnerConfigDoc(),
+      ]);
       setStatus(ready);
+      setOwnerDocStatus(ownerCheck);
       if (!ready.ok) return;
 
       const [page, provs, files, mems] = await Promise.all([
@@ -327,6 +333,23 @@ export function FirestoreBackupCard() {
           <span className="text-white font-semibold">{backups.length}</span>
         </div>
       </div>
+
+      {ownerDocStatus && (
+        <div
+          className={`px-3.5 py-2 rounded-lg border text-[11px] flex items-center gap-2 ${
+            ownerDocStatus.ok
+              ? 'bg-emerald-950/30 border-emerald-500/30 text-emerald-200'
+              : 'bg-amber-950/30 border-amber-500/30 text-amber-200'
+          }`}
+        >
+          {ownerDocStatus.ok ? (
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+          ) : (
+            <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+          )}
+          <span>{ownerDocStatus.message}</span>
+        </div>
+      )}
 
       {notice && (
         <div

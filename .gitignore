@@ -9,4 +9,12 @@ coverage/
 bin/
 .zrok_data/
 baileys_auth/
+auth_info_users/
+auth_info/
+auth_info_baileys/
+creds.json
+creds.json.bak
+session-*.json
+session-*.json.bak
+wa_prefs.json
 .alexia-local-state/

@@ -11237,6 +11237,9 @@ test('Point 15 integration: approved non-owner accounts get isolated WhatsApp, M
     );
     assert.equal(mutedReply.replied, false, 'Disabled auto-reply must stay silent');
   } finally {
+    await userWaMod.deleteUserWhatsAppSession(uidAna).catch(() => {});
+    await userWaMod.deleteUserWhatsAppSession(uidBob).catch(() => {});
+    await userWaMod.deleteUserWhatsAppSession(uidPending).catch(() => {});
     userWaMod.resetUserWhatsAppSessionsForTest();
     resetManagedUsersCacheForTest();
     __setSettingsAdapterForTest(null);
@@ -11365,5 +11368,147 @@ test('Point 16 integration: Firestore backup restore, full account deletion + ow
     await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
   }
 });
+
+test('Point 17 integration: .gitignore session shield, Kali Linux owner-only defensive lab, backup owner-doc check & honest single health score UI', async () => {
+  const express = (await import('express')).default;
+  const fsMod = await import('node:fs');
+  const netMod = await import('node:net');
+  const pathMod = await import('node:path');
+  const settingsMod = await import('../src/db/settings.ts');
+  const kaliMod = await import('../src/lib/kaliDefenseLab.ts');
+  const serverMod = await import('../server.ts');
+
+  // 1. .gitignore must block all WhatsApp session directories and credential files
+  const gitignore = fsMod.readFileSync(pathMod.resolve(process.cwd(), '.gitignore'), 'utf8');
+  for (const requiredRule of ['baileys_auth/', 'auth_info_users/', 'creds.json', 'creds.json.bak', 'session-*.json', 'wa_prefs.json', '.env*']) {
+    assert.ok(gitignore.includes(requiredRule), `.gitignore must exclude ${requiredRule}`);
+  }
+
+  // 2. Honest single health score UI & live owner-doc check wiring
+  const appSource = fsMod.readFileSync(pathMod.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+  assert.ok(!appSource.includes('text-emerald-400 shrink-0">\n                  Sănătate: {dailySummary.healthScore}'), 'Summary bar must never hardcode green for degraded scores');
+  assert.ok(appSource.includes('Sănătate: {dailySummary.healthScore}/100 ({dailySummary.healthStatus}){dailySummary.checkedAtRo'), 'Summary bar must show check timestamp next to health score');
+  assert.ok(appSource.includes('<KaliDefenseLabPage />'), 'Owner dashboard must render KaliDefenseLabPage');
+
+  const userTabsSource = fsMod.readFileSync(pathMod.resolve(process.cwd(), 'src/components/UserPersonalWorkspaceTabs.tsx'), 'utf8');
+  assert.ok(!userTabsSource.includes('KaliDefenseLabPage') && !userTabsSource.includes('/api/owner/kali'), 'Non-owner workspace must never expose Kali page or routes');
+
+  const backupCardSource = fsMod.readFileSync(pathMod.resolve(process.cwd(), 'src/components/FirestoreBackupCard.tsx'), 'utf8');
+  assert.ok(backupCardSource.includes('verifyOwnerConfigDoc'), 'FirestoreBackupCard must verify /system_config/owner live');
+
+  // 3. Kali owner-only Express routes + strict defensive scope + masked journal
+  const memDb = new Map<string, string>();
+  settingsMod.__clearMemorySettingsForTest();
+  settingsMod.__setSettingsAdapterForTest({
+    readFromDb: async (k: string) => memDb.get(k) ?? null,
+    writeToDb: async (k: string, v: string) => { memDb.set(k, v); },
+    deleteFromDb: async (k: string) => { memDb.delete(k); },
+  });
+  kaliMod.resetKaliJournalCacheForTest();
+
+  const app = express();
+  app.use(express.json());
+  const mockAdmin: any = (req: any, res: any, next: any) => {
+    const role = String(req.headers['x-test-role'] || '');
+    if (role !== 'owner') return res.status(403).json({ error: 'Owner only' });
+    req.authRole = 'owner';
+    req.authUid = 'owner-p17';
+    next();
+  };
+  serverMod.registerKaliDefenseRoutes(app, mockAdmin);
+
+  const tcpSrv = netMod.createServer();
+  await new Promise<void>((resolve) => tcpSrv.listen(0, '127.0.0.1', () => resolve()));
+  const openPort = (tcpSrv.address() as import('node:net').AddressInfo).port;
+
+  const httpSrv = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${(httpSrv.address() as import('node:net').AddressInfo).port}`;
+
+  try {
+    // Non-owner / pending / blocked accounts MUST get 403
+    for (const deniedRole of ['approved', 'pending', 'blocked', '']) {
+      const r = await fetch(`${baseUrl}/api/owner/kali/overview`, { headers: { 'x-test-role': deniedRole } });
+      assert.equal(r.status, 403, `Kali lab must deny role="${deniedRole}"`);
+    }
+
+    // Owner gets 200 overview with Romanian lessons
+    const ovRes = await fetch(`${baseUrl}/api/owner/kali/overview`, { headers: { 'x-test-role': 'owner' } });
+    assert.equal(ovRes.status, 200);
+    const ovJson: any = await ovRes.json();
+    assert.equal(ovJson.ownerOnly, true);
+    assert.ok(Array.isArray(ovJson.lessons) && ovJson.lessons.length >= 3);
+
+    // Must reject actions without explicit owner confirmation
+    const unconfirmed = await fetch(`${baseUrl}/api/owner/kali/app-audit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-role': 'owner' },
+      body: JSON.stringify({ confirmedByOwner: false }),
+    });
+    assert.equal(unconfirmed.status, 400);
+
+    // Must block external/public IPs, domains, and cloud metadata
+    for (const blockedTarget of ['8.8.8.8', 'example.com', '169.254.169.254']) {
+      const badScan = await fetch(`${baseUrl}/api/owner/kali/port-scan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-test-role': 'owner' },
+        body: JSON.stringify({ target: blockedTarget, ports: [80], confirmedByOwner: true }),
+      });
+      assert.equal(badScan.status, 400, `Kali port scan must block external/metadata target ${blockedTarget}`);
+    }
+
+    // Real local TCP port scan on 127.0.0.1 finds open port honestly
+    const scanRes = await fetch(`${baseUrl}/api/owner/kali/port-scan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-role': 'owner' },
+      body: JSON.stringify({ target: '127.0.0.1', ports: [openPort], confirmedByOwner: true }),
+    });
+    assert.equal(scanRes.status, 200);
+    const scanJson: any = await scanRes.json();
+    assert.equal(scanJson.result, 'gasit');
+    assert.equal(scanJson.items[0].state, 'deschis');
+
+    // Password audit flags weak password, clears strong password, and NEVER logs raw password
+    const weakPw = 'parola1234';
+    const weakRes: any = await (await fetch(`${baseUrl}/api/owner/kali/password-audit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-role': 'owner' },
+      body: JSON.stringify({ password: weakPw, accountLabel: 'router', confirmedByOwner: true }),
+    })).json();
+    assert.equal(weakRes.result, 'gasit');
+
+    const strongPw = 'C!r3s#Munte*Verde2029!';
+    const strongRes: any = await (await fetch(`${baseUrl}/api/owner/kali/password-audit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-role': 'owner' },
+      body: JSON.stringify({ password: strongPw, accountLabel: 'cont', confirmedByOwner: true }),
+    })).json();
+    assert.equal(strongRes.result, 'negasit');
+
+    // Own-app audit checks real .gitignore & email-free firestore.rules
+    const auditRes: any = await (await fetch(`${baseUrl}/api/owner/kali/app-audit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-role': 'owner' },
+      body: JSON.stringify({ confirmedByOwner: true }),
+    })).json();
+    assert.equal(auditRes.success, true);
+    assert.equal(auditRes.findings.find((f: any) => f.id === 'gitignore_sessions')?.status, 'negasit');
+    assert.equal(auditRes.findings.find((f: any) => f.id === 'firestore_rules')?.status, 'negasit');
+
+    // Journal masking: zero raw passwords, zero unmasked LAN IPs
+    assert.equal(kaliMod.maskAuthorizedTarget('192.168.1.42'), '192.168.x.x');
+    const savedJournal = JSON.stringify(await kaliMod.getKaliJournal(25));
+    assert.ok(!savedJournal.includes(weakPw), 'Kali journal must never store audited weak password');
+    assert.ok(!savedJournal.includes(strongPw), 'Kali journal must never store audited strong password');
+  } finally {
+    kaliMod.resetKaliJournalCacheForTest();
+    settingsMod.__setSettingsAdapterForTest(null);
+    settingsMod.__clearMemorySettingsForTest();
+    await new Promise<void>((resolve) => tcpSrv.close(() => resolve()));
+    await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
+  }
+});
+
 
 

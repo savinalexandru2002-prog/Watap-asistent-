@@ -115,6 +115,8 @@ import {
   setUserWhatsAppAutoReply,
 } from './src/lib/userWhatsAppManager.ts';
 import { searchSocialProfiles } from './src/lib/socialAvatarService.ts';
+import { registerKaliDefenseRoutes } from './src/lib/kaliDefenseLab.ts';
+export { registerKaliDefenseRoutes };
 import {
   normalizePhoneClient,
   getBucharestHour,
@@ -10608,6 +10610,7 @@ Text de tradus:
 
   registerOwnerAccountApprovalRoutes(app, requireAdmin, requireApprovedUser);
   registerApprovedUserFeatureRoutes(app, requireApprovedUser);
+  registerKaliDefenseRoutes(app, requireAdmin);
 
   // Point 8: Smart active alerts (read-only)
   app.get('/api/alerts/active', requireAdmin, (_req, res) => {

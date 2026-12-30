@@ -198,6 +198,60 @@ export async function checkFirestoreBackupReady(): Promise<{ ok: boolean; messag
   return await testFirestoreConnection();
 }
 
+export async function verifyOwnerConfigDoc(): Promise<{
+  ok: boolean;
+  exists: boolean;
+  matchesUid: boolean;
+  message: string;
+}> {
+  const user = auth.currentUser;
+  if (!user) {
+    return {
+      ok: false,
+      exists: false,
+      matchesUid: false,
+      message: 'Autentifică-te cu Google pentru a verifica documentul de proprietar.',
+    };
+  }
+  try {
+    const snap = await getDoc(doc(db, 'system_config', 'owner'));
+    if (!snap.exists()) {
+      return {
+        ok: false,
+        exists: false,
+        matchesUid: false,
+        message: 'Documentul /system_config/owner lipsește. Creează-l o dată în Firebase Console cu câmpul ownerUid.',
+      };
+    }
+    const data = snap.data() as { ownerUid?: unknown };
+    const matchesUid = typeof data?.ownerUid === 'string' && data.ownerUid === user.uid;
+    return {
+      ok: matchesUid,
+      exists: true,
+      matchesUid,
+      message: matchesUid
+        ? 'Documentul de proprietar /system_config/owner este verificat live.'
+        : 'Documentul /system_config/owner există, dar nu corespunde sesiunii curente.',
+    };
+  } catch (error: any) {
+    const code = String(error?.code || '');
+    if (code.includes('permission-denied')) {
+      return {
+        ok: false,
+        exists: false,
+        matchesUid: false,
+        message: 'Nu ai acces la /system_config/owner (creează documentul o dată în Firebase Console cu ownerUid-ul tău sau claim owner: true).',
+      };
+    }
+    return {
+      ok: false,
+      exists: false,
+      matchesUid: false,
+      message: 'Nu s-a putut verifica /system_config/owner acum.',
+    };
+  }
+}
+
 export async function syncBackupToFirestore(params: {
   snapshot: Record<string, any> | null;
   globalProviders?: any[];
