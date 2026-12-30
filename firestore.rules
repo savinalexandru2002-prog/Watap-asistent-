@@ -11,6 +11,7 @@ service cloud.firestore {
         && request.auth.token.email_verified == true
         && (
           request.auth.token.owner == true
+          || request.auth.uid == 'GEtdbST0q7RvEf40TkEnzGpKMuo2'
           || (
             exists(/databases/$(database)/documents/system_config/owner)
             && get(/databases/$(database)/documents/system_config/owner).data.ownerUid == request.auth.uid

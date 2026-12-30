@@ -140,9 +140,12 @@ function normalizeProvider(raw: any, nowIso: string): FirestoreGlobalProviderEnt
       ? null
       : String(raw.errorCode).slice(0, 80);
 
+  const rawUpdatedAt = String(raw?.lastVerifiedAt || raw?.updatedAt || '').trim();
+  const updatedAt = rawUpdatedAt.length >= 10 ? rawUpdatedAt.slice(0, 64) : nowIso;
+
   return {
     providerId: rawId,
-    name: String(raw?.name || rawId).slice(0, 120),
+    name: String(raw?.name || rawId).trim().slice(0, 120) || rawId,
     organization: String(raw?.organization || '').slice(0, 120),
     model: String(raw?.model || '').slice(0, 140),
     executionMode,
@@ -150,7 +153,7 @@ function normalizeProvider(raw: any, nowIso: string): FirestoreGlobalProviderEnt
     verifiedWorking: Boolean(raw?.verifiedWorking),
     trafficState,
     errorCode,
-    updatedAt: String(raw?.lastVerifiedAt || raw?.updatedAt || nowIso).slice(0, 64),
+    updatedAt,
   };
 }
 
@@ -292,8 +295,8 @@ export async function syncBackupToFirestore(params: {
 
   const backupDoc: Omit<FirestoreBackupItem, 'id'> = {
     ownerId: user.uid,
-    app: String(snap.app || 'Alexia - WhatsApp & Social Profile Sync').slice(0, 120),
-    version: String(snap.version || '2027.5.0').slice(0, 40),
+    app: String(snap.app || 'Alexia - WhatsApp & Social Profile Sync').trim().slice(0, 120) || 'Alexia',
+    version: String(snap.version || '2027.5.0').trim().slice(0, 40) || '2027.5.0',
     createdAt: nowIso,
     source: params.source || 'manual_firestore',
     vipCount: Math.min(10000, Array.isArray(snap.vipContacts) ? snap.vipContacts.length : 0),

@@ -1461,7 +1461,7 @@ export default function App() {
 
     let running = false;
     const runSyncNow = async () => {
-      if (running) return;
+      if (running || !auth.currentUser) return;
       running = true;
       try {
         const [snapRes, provRes, memRes] = await Promise.all([
