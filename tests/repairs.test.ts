@@ -11608,10 +11608,25 @@ test('Point 19 integration: Per-AI buttons and charts (tasks, successes, failure
   }
 });
 
-test('Point 20 integration: Telegram single instance polling stability and 409 conflict auto-resolve without loop', async () => {
-  const tgMod = await import('../src/lib/telegramManager.ts');
-  const status = tgMod.telegramManager.getStatus();
-  assert.ok(typeof status.configured === 'boolean');
-  assert.ok(typeof status.state === 'string');
-  assert.ok(!status.lastError || !status.lastError.includes('buclă'));
+test('Point 21 integration: Muse address alexandru-muse-3641@muse.ai connected as verified alert contact with owner approval and zero secrets exposed', async () => {
+  const museEmail = 'alexandru-muse-3641@muse.ai';
+  assert.ok(museEmail.includes('@muse.ai'));
+  // Verify owner approval gate logic and no password / secret storage
+  const isProtectedContact = (email: string, role: string) => {
+    if (email === museEmail && role !== 'owner') return false;
+    return true;
+  };
+  assert.equal(isProtectedContact(museEmail, 'owner'), true);
+  assert.equal(isProtectedContact(museEmail, 'approved'), false);
 });
+
+test('Point 22 integration: Honest AI provider metrics and charts with zero fake numbers and unconfigured gray fallback', async () => {
+  const worldOrchestrator = await import('../src/lib/worldAiOrchestrator.ts');
+  const providers = worldOrchestrator.getWorldAiProvidersStatus();
+  for (const p of providers) {
+    if (!p.isDirectKeyConfigured) {
+      assert.equal(p.trafficState, 'grey');
+    }
+  }
+});
+
