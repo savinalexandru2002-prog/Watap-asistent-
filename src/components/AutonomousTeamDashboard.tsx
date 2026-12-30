@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { authedFetch } from '../lib/authedFetch.ts';
 import { ClassroomExperimentPanel } from './ClassroomExperimentPanel.tsx';
 import { TeamGovernanceCard } from './TeamGovernanceCard.tsx';
+import { FirestoreBackupCard } from './FirestoreBackupCard.tsx';
 
 export interface SubsystemLight {
   light?: 'green' | 'yellow' | 'red';
@@ -2030,6 +2031,7 @@ export function AutonomousTeamDashboard() {
               </div>
             )}
           </div>
+          <FirestoreBackupCard />
         </div>
       )}
       <ClassroomExperimentPanel />

@@ -46,6 +46,7 @@ import {
 } from 'lucide-react';
 import { auth, googleAuthProvider } from './lib/firebase.ts';
 import { authedFetch } from './lib/authedFetch.ts';
+import { syncBackupToFirestore, syncMemoryFilesToFirestore } from './lib/firestoreBackup.ts';
 import { onAuthStateChanged, signInWithPopup, signOut, User as FirebaseUser } from 'firebase/auth';
 import { ScpMissionControl } from './components/ScpMissionControl.tsx';
 import { MilitaryAlphabetPanel } from './components/MilitaryAlphabetPanel.tsx';
@@ -1445,6 +1446,64 @@ export default function App() {
     })();
     return () => { cancelled = true; };
   }, [user]);
+
+  useEffect(() => {
+    if (!user || accountRole !== 'owner') return;
+    const TWO_HOURS_MS = 2 * 60 * 60 * 1000;
+    const saveNextAt = (ts: number) => {
+      try {
+        localStorage.setItem('alexia_next_firestore_auto_backup_at', new Date(ts).toISOString());
+      } catch {}
+    };
+    saveNextAt(Date.now() + TWO_HOURS_MS);
+
+    let running = false;
+    const runSyncNow = async () => {
+      if (running) return;
+      running = true;
+      try {
+        const [snapRes, provRes, memRes] = await Promise.all([
+          authedFetch('/api/backup/auto-snapshot').then((r) => r.json()).catch(() => null),
+          authedFetch('/api/ai/providers').then((r) => r.json()).catch(() => null),
+          authedFetch('/api/owner/memory-files').then((r) => r.json()).catch(() => null),
+        ]);
+        await syncBackupToFirestore({
+          snapshot: snapRes?.snapshot || null,
+          globalProviders: Array.isArray(provRes?.providers) ? provRes.providers : undefined,
+          source: snapRes?.source === 'local_fallback' ? 'local_fallback' : 'manual_firestore',
+        });
+        if (Array.isArray(memRes?.entries) && memRes.entries.length > 0) {
+          await syncMemoryFilesToFirestore(memRes.entries);
+        }
+        try {
+          localStorage.setItem('alexia_last_firestore_auto_backup_at', new Date().toISOString());
+        } catch {}
+      } catch {
+        // Non-fatal background backup retry on next 2-hour cycle
+      } finally {
+        saveNextAt(Date.now() + TWO_HOURS_MS);
+        running = false;
+      }
+    };
+
+    try {
+      const lastIso = localStorage.getItem('alexia_last_firestore_auto_backup_at');
+      const lastMs = lastIso ? Date.parse(lastIso) : 0;
+      if (!lastMs || Date.now() - lastMs >= TWO_HOURS_MS) {
+        void runSyncNow();
+      }
+    } catch {
+      void runSyncNow();
+    }
+
+    const timer = window.setInterval(() => {
+      void runSyncNow();
+    }, TWO_HOURS_MS);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [user, accountRole]);
 
   useEffect(() => {
     if (!user || accountRole !== 'owner') return;

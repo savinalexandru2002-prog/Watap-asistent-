@@ -94,6 +94,8 @@ import { requireAdmin, requireUser, requireApprovedUser, AuthRequest } from './s
 import {
   listManagedUsers,
   setManagedUserStatus,
+  deleteManagedUser,
+  purgeSyntheticTestManagedUsers,
   getUserSpaceData,
   setUserSpaceData,
 } from './src/db/users.ts';
@@ -3526,6 +3528,18 @@ async function createBackupSnapshotObject() {
     telegramOwnerMemory: JSON.parse(tgMemRaw || '{}'),
     systemReminders: JSON.parse(remRaw || '[]'),
     repairHistory: JSON.parse(repairRaw || '[]'),
+    globalAiProviders: getWorldAiProvidersStatus().map((p) => ({
+      id: p.id,
+      name: p.name,
+      organization: p.organization,
+      model: p.model,
+      executionMode: p.executionMode,
+      isConfigured: Boolean(p.isDirectKeyConfigured),
+      verifiedWorking: Boolean(p.verifiedWorking),
+      trafficState: p.trafficState || (p.verifiedWorking ? 'green' : p.isDirectKeyConfigured ? 'yellow' : 'grey'),
+      errorCode: p.errorCode || null,
+      lastVerifiedAt: p.lastVerifiedAt || null,
+    })),
     consecutiveGoodDays,
     lastKnownGithubSha,
   }) as Record<string, any>;
@@ -6337,6 +6351,58 @@ export function registerOwnerAccountApprovalRoutes(
     });
   });
 
+  app.post('/api/owner/users/cleanup-tests', adminMiddleware, async (_req, res) => {
+    const out = await purgeSyntheticTestManagedUsers();
+    if (!out.persistOk) {
+      return res.status(503).json({ success: false, error: 'Curățarea conturilor de test nu a putut fi salvată persistent.' });
+    }
+    const roNow = formatRoTimestamp();
+    recordFactJournal(
+      'Proprietar',
+      'users:cleanup-tests',
+      `Curățare conturi de test: șterse ${out.removedCount}, păstrate ${out.keptCount} (${roNow} România)`
+    );
+    const remaining = await listManagedUsers();
+    res.json({
+      success: true,
+      removedCount: out.removedCount,
+      keptCount: out.keptCount,
+      users: remaining.map((u) => ({
+        uid: u.uid,
+        email: u.email,
+        displayName: u.displayName,
+        photoUrl: u.photoUrl,
+        status: u.status,
+        createdAt: u.createdAt,
+        updatedAt: u.updatedAt,
+        requestedAtRo: formatRoTimestamp(u.createdAt),
+      })),
+      loggedAtRo: roNow,
+    });
+  });
+
+  app.delete('/api/owner/users/:uid', adminMiddleware, async (req, res) => {
+    const targetUid = String(req.params.uid || '').trim();
+    if (!targetUid) {
+      return res.status(400).json({ success: false, error: 'ID cont invalid.' });
+    }
+    const out = await deleteManagedUser(targetUid);
+    if (!out.ok) {
+      return res.status(out.error === 'Utilizator negăsit.' ? 404 : 400).json({ success: false, error: out.error });
+    }
+    if (out.persistOk === false) {
+      return res.status(503).json({ success: false, error: 'Ștergerea contului nu a putut fi salvată persistent.' });
+    }
+    const roNow = formatRoTimestamp();
+    recordFactJournal('Proprietar', 'users:delete', `Cont șters ${maskUidForJournal(targetUid)} (${roNow} România)`);
+    res.json({
+      success: true,
+      deletedUid: targetUid,
+      persistOk: Boolean(out.persistOk),
+      loggedAtRo: roNow,
+    });
+  });
+
   app.get('/api/user/space/:section', approvedUserMiddleware, async (req: AuthRequest, res) => {
     try {
       const uid = req.authUid;
@@ -6926,6 +6992,131 @@ export function registerJournalAndContactsRoutes(
   app.get('/api/memory/contacts', authMiddleware, (_req, res) => {
     const contacts = Array.from(contactMemoriesMap.values()).map((c) => maskContactMemoryForDisplay(c));
     res.json({ success: true, contacts });
+  });
+
+  app.get('/api/owner/memory-files', authMiddleware, (_req, res) => {
+    const entries: Array<{
+      id: string;
+      kind: 'file' | 'memory';
+      path: string;
+      sizeBytes: number;
+      excerpt: string;
+      explanation: string;
+      updatedAt: string;
+    }> = [];
+    const seen = new Set<string>();
+    const SKIP_DIRS = new Set(['node_modules', 'dist', '.git', 'auth_info', 'auth_info_users', '.aistudio', 'public']);
+    const ALLOWED_EXT = /\.(ts|tsx|js|mjs|json|md|rules|html|css)$/i;
+    const DENY_NAME = /(^\.env|firebase-applet-config|service[_-]?account|bun\.lock|package-lock|creds|secret|token|id_rsa)/i;
+
+    const toEntryId = (prefix: string, rawPath: string): string => {
+      const slug = rawPath.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').slice(0, 96);
+      return `${prefix}_${slug || 'item'}`.slice(0, 120);
+    };
+
+    const explainWorkspaceFile = (relPath: string): string => {
+      const p = relPath.toLowerCase();
+      if (p === 'server.ts') return 'Serverul principal Express: rute API, WhatsApp, Telegram, securitate și backup.';
+      if (p === 'firestore.rules') return 'Reguli de securitate Firebase Firestore (doar proprietar și profil propriu).';
+      if (p === 'firestore.indexes.json') return 'Indecși compoziți Firestore pentru listări rapide și paginate.';
+      if (p === 'firebase-blueprint.json') return 'Schema și structura colecțiilor Firebase Firestore ale aplicației.';
+      if (p === 'package.json') return 'Lista de dependențe și comenzi de build/test ale proiectului.';
+      if (p === 'tsconfig.json' || p === 'vite.config.ts') return 'Configurare compilare TypeScript și build frontend Vite.';
+      if (p === 'index.html') return 'Pagina HTML de pornire a interfeței web.';
+      if (p === 'readme.md') return 'Documentația principală a proiectului.';
+      if (p === 'src/app.tsx') return 'Interfața principală React: navigare, panouri și spațiul personal izolat.';
+      if (p.includes('firestorebackup')) return 'Logică și interfață pentru backup, fișiere separate și curățare Firestore.';
+      if (p.includes('accountapprovals')) return 'Pagina proprietarului „Aprobări conturi”: aprobare, respingere și ștergere.';
+      if (p.includes('autonomousteam')) return 'Panoul echipei autonome AI: cotă, backup, jurnal și guvernanță.';
+      if (p.includes('teamgovernance')) return 'Card de guvernanță AI: planuri, furnizori și aprobări echipă.';
+      if (p.includes('userwhatsapp')) return 'Gestionar WhatsApp izolat per utilizator aprobat (QR și răspuns automat privat).';
+      if (p.includes('telegrammanager')) return 'Botul Telegram al proprietarului, polling fără conflict 409 și coadă media.';
+      if (p.includes('zrokmanager')) return 'Management tunel extern zrok cu protecție la 401 și mascare secrete.';
+      if (p.includes('bauautonomous')) return 'Motorul autonom Bau: planificare, pauză, verificări și caietul echipei.';
+      if (p.includes('worldaiorchestrator') || p.includes('globalairegistry')) return 'Registrul și orchestratorul tuturor furnizorilor AI global.';
+      if (p.includes('musicservice')) return 'Căutare muzică YouTube/YouTube Music verificată și favorite persistente.';
+      if (p.includes('secretredactor')) return 'Curăță automat chei, tokenuri și numere de telefon din loguri și backup.';
+      if (p.startsWith('src/db/')) return 'Acces la baza de date PostgreSQL (Drizzle): tabele, setări, mesaje și conturi.';
+      if (p.startsWith('src/middleware/')) return 'Verificare autentificare Google/Firebase și separare rol proprietar/utilizator.';
+      if (p.startsWith('src/components/')) return 'Componentă vizuală React din interfața aplicației.';
+      if (p.startsWith('src/lib/firebase')) return 'Inițializare Firebase Auth & Firestore și tratarea erorilor.';
+      if (p.startsWith('src/lib/')) return 'Modul intern de logică backend/frontend al aplicației.';
+      if (p.startsWith('tests/')) return 'Suită de teste automate de securitate, izolare și funcționalitate.';
+      return 'Fișier al proiectului inclus în indexul de backup Firestore (fără secrete).';
+    };
+
+    const walk = (dir: string, depth: number) => {
+      if (depth > 3 || entries.length >= 90) return;
+      let dirents: fs.Dirent[] = [];
+      try {
+        dirents = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of dirents) {
+        if (entries.length >= 90) break;
+        const name = ent.name;
+        if (SKIP_DIRS.has(name) || DENY_NAME.test(name)) continue;
+        const full = path.join(dir, name);
+        const rel = path.relative(__dirname, full).replace(/\\/g, '/');
+        if (ent.isDirectory()) {
+          walk(full, depth + 1);
+          continue;
+        }
+        if (!ALLOWED_EXT.test(name)) continue;
+        if (!isConfinedSafeWorkspaceFile(__dirname, rel).ok) continue;
+        try {
+          const stat = fs.statSync(full);
+          if (!stat.isFile() || stat.size > 2_000_000) continue;
+          const rawHead = fs.readFileSync(full, 'utf8').slice(0, 600);
+          const safeExcerpt = redactJournalText(rawHead.replace(/\s+/g, ' ').trim()).slice(0, 380);
+          const id = toEntryId('file', rel);
+          if (seen.has(id)) continue;
+          seen.add(id);
+          entries.push({
+            id,
+            kind: 'file',
+            path: rel.slice(0, 240),
+            sizeBytes: Math.max(0, Math.floor(stat.size)),
+            excerpt: safeExcerpt,
+            explanation: explainWorkspaceFile(rel).slice(0, 280),
+            updatedAt: stat.mtime.toISOString(),
+          });
+        } catch {}
+      }
+    };
+
+    walk(__dirname, 0);
+
+    // Also include masked contact memories (never raw phone numbers or secrets)
+    for (const rawMem of Array.from(contactMemoriesMap.values()).slice(0, 40)) {
+      const safeMem = maskContactMemoryForDisplay(rawMem);
+      const ref = String(safeMem.contactRef || 'contact').slice(0, 80);
+      const factCount = Array.isArray(safeMem.facts) ? safeMem.facts.length : 0;
+      const factsPreview = Array.isArray(safeMem.facts)
+        ? safeMem.facts
+            .slice(0, 6)
+            .map((f: any) => `${String(f.label || 'nota')}: ${String(f.value || '')}`)
+            .join(' · ')
+        : '';
+      const id = toEntryId('mem', ref);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const excerpt = redactJournalText(factsPreview || safeMem.name || 'Memorie contact salvată').slice(0, 380);
+      entries.push({
+        id,
+        kind: 'memory',
+        path: `memory/contacts/${ref}`.slice(0, 240),
+        sizeBytes: Buffer.byteLength(excerpt, 'utf8'),
+        excerpt,
+        explanation: `Memorie mascată pentru contact (${factCount} notițe salvate, fără număr real de telefon).`.slice(0, 280),
+        updatedAt: String(safeMem.lastInteractionAt || new Date().toISOString()),
+      });
+    }
+
+    const files = entries.filter((e) => e.kind === 'file');
+    const memories = entries.filter((e) => e.kind === 'memory');
+    res.json({ success: true, count: entries.length, files, memories, entries });
   });
 
   app.post('/api/memory/contacts/:key/facts', authMiddleware, async (req, res) => {
@@ -11924,6 +12115,32 @@ Text de tradus:
       if (isShuttingDownServer) return;
       runHourlyTotalSystemVerificationAndTest().catch(() => {});
     }, 3600_000));
+
+    // Automatic full sanitized backup (settings, VIPs, memories & all global AI providers) every 2 hours from server startup
+    let isAutoBackup2hInFlight = false;
+    backgroundTimers.push(setInterval(async () => {
+      if (isAutoBackup2hInFlight || isShuttingDownServer) return;
+      isAutoBackup2hInFlight = true;
+      try {
+        const snap = await createBackupSnapshotObject();
+        const saved = await persistSettingWithLocalFallback(
+          'daily_auto_backup',
+          JSON.stringify(snap),
+          snap,
+          'daily_auto_backup'
+        );
+        const roNow = new Date().toLocaleString('ro-RO', { timeZone: 'Europe/Bucharest', hour12: false });
+        recordFactJournal(
+          'Sistem',
+          'backup:auto-2h',
+          `Backup automat la 2h salvat (${saved.dbOk ? 'DB' : 'copie locală'}) · ${Array.isArray(snap.globalAiProviders) ? snap.globalAiProviders.length : 0} AI global · ${roNow}`
+        );
+      } catch (e: any) {
+        addWaLog(`Backup automat la 2h: ${e?.message || 'eroare'}`);
+      } finally {
+        isAutoBackup2hInFlight = false;
+      }
+    }, 2 * 60 * 60 * 1000));
 
     // Auto-avatar automat: o dată pe minut se verifică dacă a trecut
     // intervalul din setări (minute) de la ultima schimbare de poză.

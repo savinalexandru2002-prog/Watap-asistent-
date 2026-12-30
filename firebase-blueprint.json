@@ -1,0 +1,231 @@
+{
+  "entities": {
+    "OwnerBackup": {
+      "title": "OwnerBackup",
+      "description": "Sanitized owner backup snapshot containing app counts and global AI provider summary metadata (never secrets, API keys, tokens, or raw phone numbers).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "app": {
+          "type": "string",
+          "description": "Application identifier.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "version": {
+          "type": "string",
+          "description": "Snapshot schema version.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO timestamp when backup snapshot was recorded.",
+          "minLength": 10,
+          "maxLength": 64
+        },
+        "source": {
+          "type": "string",
+          "enum": ["database", "local_fallback", "manual_firestore"],
+          "description": "Origin of the snapshot."
+        },
+        "vipCount": {
+          "type": "integer",
+          "description": "Number of VIP contacts included in the backup."
+        },
+        "memoriesCount": {
+          "type": "integer",
+          "description": "Number of saved memory entries."
+        },
+        "cyclesCount": {
+          "type": "integer",
+          "description": "Number of autonomous cycle history records."
+        },
+        "globalAiTotal": {
+          "type": "integer",
+          "description": "Total global AI providers tracked."
+        },
+        "globalAiConfigured": {
+          "type": "integer",
+          "description": "Number of configured global AI providers."
+        },
+        "globalAiWorking": {
+          "type": "integer",
+          "description": "Number of verified working global AI providers."
+        },
+        "summaryJson": {
+          "type": "string",
+          "description": "Compact secret-scrubbed JSON snapshot capped at 180 KB.",
+          "minLength": 2,
+          "maxLength": 180000
+        }
+      },
+      "required": [
+        "ownerId",
+        "app",
+        "version",
+        "createdAt",
+        "source",
+        "vipCount",
+        "memoriesCount",
+        "cyclesCount",
+        "globalAiTotal",
+        "globalAiConfigured",
+        "globalAiWorking",
+        "summaryJson"
+      ]
+    },
+    "GlobalAiProviderSnapshot": {
+      "title": "GlobalAiProviderSnapshot",
+      "description": "Sanitized metadata snapshot for a single global AI provider (no API keys, tokens, or secrets).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "providerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "organization": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "model": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 140
+        },
+        "executionMode": {
+          "type": "string",
+          "enum": ["direct-api", "gemini-primary", "open-gateway", "universal-router"]
+        },
+        "isConfigured": {
+          "type": "boolean"
+        },
+        "verifiedWorking": {
+          "type": "boolean"
+        },
+        "trafficState": {
+          "type": "string",
+          "enum": ["green", "yellow", "grey"]
+        },
+        "errorCode": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "minLength": 10,
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "ownerId",
+        "providerId",
+        "name",
+        "organization",
+        "model",
+        "executionMode",
+        "isConfigured",
+        "verifiedWorking",
+        "trafficState",
+        "updatedAt"
+      ]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Minimal per-user profile document isolated to the authenticated user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "minLength": 10,
+          "maxLength": 64
+        }
+      },
+      "required": ["uid", "updatedAt"]
+    },
+    "ProjectFileEntry": {
+      "title": "ProjectFileEntry",
+      "description": "Sanitized metadata and redacted preview for an individual project file stored separately in Firestore (no secrets, API keys, tokens, or binary files).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "entryId": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "path": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "sizeBytes": { "type": "integer" },
+        "excerpt": { "type": "string", "maxLength": 500 },
+        "explanation": { "type": "string", "maxLength": 300 },
+        "updatedAt": { "type": "string", "format": "date-time", "minLength": 10, "maxLength": 64 }
+      },
+      "required": ["ownerId", "entryId", "path", "sizeBytes", "excerpt", "explanation", "updatedAt"]
+    },
+    "AppMemoryEntry": {
+      "title": "AppMemoryEntry",
+      "description": "Masked contact memory record stored separately in Firestore (no raw phone numbers or secrets).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "entryId": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "excerpt": { "type": "string", "maxLength": 500 },
+        "explanation": { "type": "string", "maxLength": 300 },
+        "updatedAt": { "type": "string", "format": "date-time", "minLength": 10, "maxLength": 64 }
+      },
+      "required": ["ownerId", "entryId", "label", "excerpt", "explanation", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/owner_backups/{backupId}": {
+      "schema": { "$ref": "OwnerBackup" },
+      "description": "Owner-only sanitized backup snapshots synced from PostgreSQL and all global AI providers."
+    },
+    "/global_ai_providers/{providerId}": {
+      "schema": { "$ref": "GlobalAiProviderSnapshot" },
+      "description": "Owner-only registry snapshots for all global AI providers (status, model, verification state; zero secrets)."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "UserProfile" },
+      "description": "Self-only minimal user profile document."
+    },
+    "/test/{docId}": {
+      "schema": { "$ref": "UserProfile" },
+      "description": "Owner-only connectivity check and cleanup collection for stale test documents."
+    },
+    "/project_files/{entryId}": {
+      "schema": { "$ref": "ProjectFileEntry" },
+      "description": "Owner-only separate collection for individual project file documents."
+    },
+    "/app_memory/{entryId}": {
+      "schema": { "$ref": "AppMemoryEntry" },
+      "description": "Owner-only separate collection for masked app memory documents."
+    }
+  }
+}

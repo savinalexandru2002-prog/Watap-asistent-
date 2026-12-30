@@ -147,6 +147,67 @@ export async function setManagedUserStatus(
   return { ok: true, user: updated, persistOk };
 }
 
+export function isSyntheticTestManagedUser(user: Pick<ManagedUserRecord, 'uid' | 'email'>): boolean {
+  const uid = String(user?.uid || '').trim().toLowerCase();
+  const email = String(user?.email || '').trim().toLowerCase();
+  if (email.endsWith('@example.test') || email.endsWith('@test.local') || email.endsWith('.test')) {
+    return true;
+  }
+  return (
+    uid.startsWith('user-test-') ||
+    uid.startsWith('user-pending-') ||
+    uid.startsWith('user-blocked-') ||
+    uid.startsWith('user-sec-') ||
+    uid.startsWith('audit-user-') ||
+    uid === 'uid-a' ||
+    uid === 'uid-b' ||
+    uid === 'uid-atomic-q' ||
+    uid === 'uid-user-a' ||
+    uid === 'uid-user-b'
+  );
+}
+
+export async function deleteManagedUser(
+  uid: string
+): Promise<{ ok: boolean; deleted?: ManagedUserRecord; persistOk?: boolean; error?: string }> {
+  const cleanUid = String(uid || '').trim();
+  if (!cleanUid) {
+    return { ok: false, error: 'ID cont invalid.' };
+  }
+  const map = { ...(await loadUserRolesMap()) };
+  const existing = map[cleanUid];
+  if (!existing) {
+    return { ok: false, error: 'Utilizator negăsit.' };
+  }
+  delete map[cleanUid];
+  const persistOk = await saveUserRolesMap(map);
+  return { ok: true, deleted: existing, persistOk };
+}
+
+export async function purgeSyntheticTestManagedUsers(): Promise<{
+  ok: boolean;
+  removedCount: number;
+  keptCount: number;
+  persistOk: boolean;
+}> {
+  const map = await loadUserRolesMap();
+  const next: Record<string, ManagedUserRecord> = {};
+  let removedCount = 0;
+  for (const [uid, record] of Object.entries(map)) {
+    if (isSyntheticTestManagedUser(record)) {
+      removedCount += 1;
+    } else {
+      next[uid] = record;
+    }
+  }
+  if (removedCount === 0) {
+    return { ok: true, removedCount: 0, keptCount: Object.keys(next).length, persistOk: true };
+  }
+  const persistOk = await saveUserRolesMap(next);
+  return { ok: true, removedCount, keptCount: Object.keys(next).length, persistOk };
+}
+
+
 function normalizeSpaceUid(uid: string): string {
   return String(uid || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 96);
 }

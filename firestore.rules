@@ -1,0 +1,199 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner() {
+      return isAuthenticated()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'savinalexandru2002@gmail.com';
+    }
+
+    function isSelf(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidIsoTimestamp(val) {
+      return isValidString(val, 10, 64);
+    }
+
+    function isValidBackup(data) {
+      return data.keys().hasOnly([
+          'ownerId',
+          'app',
+          'version',
+          'createdAt',
+          'source',
+          'vipCount',
+          'memoriesCount',
+          'cyclesCount',
+          'globalAiTotal',
+          'globalAiConfigured',
+          'globalAiWorking',
+          'summaryJson'
+        ])
+        && data.ownerId == request.auth.uid
+        && isValidString(data.app, 1, 120)
+        && isValidString(data.version, 1, 40)
+        && isValidIsoTimestamp(data.createdAt)
+        && data.source in ['database', 'local_fallback', 'manual_firestore']
+        && data.vipCount is int && data.vipCount >= 0 && data.vipCount <= 10000
+        && data.memoriesCount is int && data.memoriesCount >= 0 && data.memoriesCount <= 50000
+        && data.cyclesCount is int && data.cyclesCount >= 0 && data.cyclesCount <= 50000
+        && data.globalAiTotal is int && data.globalAiTotal >= 0 && data.globalAiTotal <= 500
+        && data.globalAiConfigured is int && data.globalAiConfigured >= 0 && data.globalAiConfigured <= 500
+        && data.globalAiWorking is int && data.globalAiWorking >= 0 && data.globalAiWorking <= 500
+        && isValidString(data.summaryJson, 2, 180000);
+    }
+
+    function isValidGlobalProvider(data) {
+      return data.keys().hasOnly([
+          'ownerId',
+          'providerId',
+          'name',
+          'organization',
+          'model',
+          'executionMode',
+          'isConfigured',
+          'verifiedWorking',
+          'trafficState',
+          'errorCode',
+          'updatedAt'
+        ])
+        && data.ownerId == request.auth.uid
+        && isValidString(data.providerId, 1, 80)
+        && isValidString(data.name, 1, 120)
+        && isValidString(data.organization, 0, 120)
+        && isValidString(data.model, 0, 140)
+        && data.executionMode in ['direct-api', 'gemini-primary', 'open-gateway', 'universal-router']
+        && data.isConfigured is bool
+        && data.verifiedWorking is bool
+        && data.trafficState in ['green', 'yellow', 'grey']
+        && (!('errorCode' in data) || data.errorCode == null || isValidString(data.errorCode, 0, 80))
+        && isValidIsoTimestamp(data.updatedAt);
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasOnly(['uid', 'displayName', 'updatedAt'])
+        && data.uid == userId
+        && (!('displayName' in data) || data.displayName == null || isValidString(data.displayName, 0, 120))
+        && isValidIsoTimestamp(data.updatedAt);
+    }
+
+    function isValidProjectFile(data, entryId) {
+      return data.keys().hasOnly([
+          'ownerId',
+          'entryId',
+          'path',
+          'sizeBytes',
+          'excerpt',
+          'explanation',
+          'updatedAt'
+        ])
+        && data.ownerId == request.auth.uid
+        && data.entryId == entryId
+        && isValidString(data.entryId, 1, 120)
+        && isValidString(data.path, 1, 240)
+        && data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 50000000
+        && isValidString(data.excerpt, 0, 500)
+        && isValidString(data.explanation, 0, 300)
+        && isValidIsoTimestamp(data.updatedAt);
+    }
+
+    function isValidAppMemory(data, entryId) {
+      return data.keys().hasOnly([
+          'ownerId',
+          'entryId',
+          'label',
+          'excerpt',
+          'explanation',
+          'updatedAt'
+        ])
+        && data.ownerId == request.auth.uid
+        && data.entryId == entryId
+        && isValidString(data.entryId, 1, 120)
+        && isValidString(data.label, 1, 180)
+        && isValidString(data.excerpt, 0, 500)
+        && isValidString(data.explanation, 0, 300)
+        && isValidIsoTimestamp(data.updatedAt);
+    }
+
+    // Owner-only sanitized backups (including global AI provider summaries, never secrets).
+    match /owner_backups/{backupId} {
+      allow get, list, delete: if isOwner();
+      allow create: if isOwner() && isValidBackup(request.resource.data);
+      allow update: if isOwner()
+        && resource.data.ownerId == request.auth.uid
+        && request.resource.data.ownerId == resource.data.ownerId
+        && isValidBackup(request.resource.data);
+    }
+
+    // Owner-only global AI provider registry metadata snapshots.
+    match /global_ai_providers/{providerId} {
+      allow get, list, delete: if isOwner();
+      allow create: if isOwner()
+        && isValidGlobalProvider(request.resource.data)
+        && providerId == request.resource.data.providerId;
+      allow update: if isOwner()
+        && resource.data.ownerId == request.auth.uid
+        && request.resource.data.ownerId == resource.data.ownerId
+        && isValidGlobalProvider(request.resource.data)
+        && providerId == request.resource.data.providerId;
+    }
+
+    // Users can only access and edit their own minimal profile doc.
+    match /users/{userId} {
+      allow get, delete: if isSelf(userId) || isOwner();
+      allow list: if isOwner();
+      allow create: if isSelf(userId) && isValidUserProfile(request.resource.data, userId);
+      allow update: if isSelf(userId)
+        && resource.data.uid == userId
+        && request.resource.data.uid == userId
+        && isValidUserProfile(request.resource.data, userId);
+    }
+
+    // Owner-only separate collection for project files.
+    match /project_files/{entryId} {
+      allow get, list, delete: if isOwner();
+      allow create: if isOwner() && isValidProjectFile(request.resource.data, entryId);
+      allow update: if isOwner()
+        && resource.data.ownerId == request.auth.uid
+        && request.resource.data.ownerId == resource.data.ownerId
+        && isValidProjectFile(request.resource.data, entryId);
+    }
+
+    // Owner-only separate collection for masked app memory records.
+    match /app_memory/{entryId} {
+      allow get, list, delete: if isOwner();
+      allow create: if isOwner() && isValidAppMemory(request.resource.data, entryId);
+      allow update: if isOwner()
+        && resource.data.ownerId == request.auth.uid
+        && request.resource.data.ownerId == resource.data.ownerId
+        && isValidAppMemory(request.resource.data, entryId);
+    }
+
+    // Legacy combined collection kept deletable only by owner for cleanup.
+    match /app_memory_files/{entryId} {
+      allow get, list, delete: if isOwner();
+      allow create, update: if false;
+    }
+
+    // Owner-only cleanup access for leftover connectivity/test documents (e.g. test/connection).
+    match /test/{docId} {
+      allow get, list, delete: if isOwner();
+      allow create, update: if false;
+    }
+
+    // Default deny-all fallback.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useCallback } from 'react';
-import { Check, X, RefreshCw, Shield, Clock, UserCheck, UserX } from 'lucide-react';
+import { Check, X, RefreshCw, Shield, Clock, UserCheck, UserX, Trash2 } from 'lucide-react';
 import { authedFetch } from '../lib/authedFetch.ts';
 
 interface ManagedAccountItem {
@@ -36,6 +36,8 @@ export function AccountApprovalsPanel() {
   const [users, setUsers] = useState<ManagedAccountItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyUid, setBusyUid] = useState<string | null>(null);
+  const [confirmDeleteUid, setConfirmDeleteUid] = useState<string | null>(null);
+  const [cleaningTests, setCleaningTests] = useState(false);
   const [filter, setFilter] = useState<StatusFilter>('pending');
   const [notice, setNotice] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
 
@@ -101,6 +103,72 @@ export function AccountApprovalsPanel() {
     }
   };
 
+  const handleDelete = async (uid: string) => {
+    if (confirmDeleteUid !== uid) {
+      setConfirmDeleteUid(uid);
+      return;
+    }
+    setConfirmDeleteUid(null);
+    setBusyUid(uid);
+    setNotice(null);
+    try {
+      const res = await authedFetch(`/api/owner/users/${encodeURIComponent(uid)}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        setNotice({
+          kind: 'error',
+          text: data?.error || 'Contul nu a putut fi șters.',
+        });
+        return;
+      }
+      setUsers((prev) => prev.filter((u) => u.uid !== uid));
+      setNotice({
+        kind: 'ok',
+        text: 'Cont șters definitiv din lista de aprobări.',
+      });
+    } catch {
+      setNotice({ kind: 'error', text: 'Eroare de rețea la ștergerea contului.' });
+    } finally {
+      setBusyUid(null);
+    }
+  };
+
+  const handleCleanupTests = async () => {
+    setCleaningTests(true);
+    setNotice(null);
+    try {
+      const res = await authedFetch('/api/owner/users/cleanup-tests', {
+        method: 'POST',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        setNotice({
+          kind: 'error',
+          text: data?.error || 'Curățarea conturilor de test a eșuat.',
+        });
+        return;
+      }
+      if (Array.isArray(data.users)) {
+        setUsers(data.users);
+      } else {
+        await loadUsers();
+      }
+      setNotice({
+        kind: 'ok',
+        text:
+          data.removedCount > 0
+            ? `Curățat: ${data.removedCount} conturi vechi de test șterse, ${data.keptCount} conturi reale păstrate.`
+            : 'Nu există conturi vechi de test de șters.',
+      });
+    } catch {
+      setNotice({ kind: 'error', text: 'Eroare de rețea la curățarea testelor vechi.' });
+    } finally {
+      setCleaningTests(false);
+    }
+  };
+
   const pendingCount = users.filter((u) => u.status === 'pending').length;
   const approvedCount = users.filter((u) => u.status === 'approved').length;
   const blockedCount = users.filter((u) => u.status === 'blocked').length;
@@ -124,15 +192,26 @@ export function AccountApprovalsPanel() {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={loadUsers}
-          disabled={loading}
-          className="h-9 px-3.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-xs font-medium text-slate-200 flex items-center gap-2 self-start sm:self-center cursor-pointer disabled:opacity-50"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Reîmprospătează
-        </button>
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-center">
+          <button
+            type="button"
+            onClick={handleCleanupTests}
+            disabled={cleaningTests || loading}
+            className="h-9 px-3.5 rounded-lg bg-red-950/50 hover:bg-red-900/60 border border-red-500/35 text-xs font-medium text-red-200 flex items-center gap-2 cursor-pointer disabled:opacity-50"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            {cleaningTests ? 'Se curăță...' : 'Curăță testele'}
+          </button>
+          <button
+            type="button"
+            onClick={loadUsers}
+            disabled={loading}
+            className="h-9 px-3.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-xs font-medium text-slate-200 flex items-center gap-2 cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Reîmprospătează
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -266,6 +345,22 @@ export function AccountApprovalsPanel() {
                         Respinge
                       </button>
                     )}
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => handleDelete(account.uid)}
+                      onBlur={() => {
+                        if (confirmDeleteUid === account.uid) setConfirmDeleteUid(null);
+                      }}
+                      className={`h-9 px-3 rounded-lg border text-xs font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors ${
+                        confirmDeleteUid === account.uid
+                          ? 'bg-red-600 hover:bg-red-500 border-red-400 text-white'
+                          : 'bg-white/[0.04] hover:bg-red-950/60 border-white/[0.12] hover:border-red-500/40 text-slate-300 hover:text-red-200'
+                      }`}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      {confirmDeleteUid === account.uid ? 'Confirmă' : 'Șterge'}
+                    </button>
                   </div>
                 </div>
               );
