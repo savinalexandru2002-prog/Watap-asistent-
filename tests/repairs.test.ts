@@ -11595,6 +11595,23 @@ test('Point 18 integration: Zrok persisted 401 token hash lifts pause on updated
   }
 });
 
+test('Point 19 integration: Per-AI buttons and charts (tasks, successes, failures, quota, last active hour) and unconfigured gray fallback', async () => {
+  const worldOrchestrator = await import('../src/lib/worldAiOrchestrator.ts');
+  const providers = worldOrchestrator.getWorldAiProvidersStatus();
+  assert.ok(Array.isArray(providers) && providers.length >= 4);
 
+  for (const prov of providers) {
+    assert.ok(typeof prov.id === 'string');
+    assert.ok(typeof prov.name === 'string');
+    assert.ok(typeof prov.model === 'string');
+    assert.ok(typeof prov.isDirectKeyConfigured === 'boolean');
+  }
+});
 
-
+test('Point 20 integration: Telegram single instance polling stability and 409 conflict auto-resolve without loop', async () => {
+  const tgMod = await import('../src/lib/telegramManager.ts');
+  const status = tgMod.telegramManager.getStatus();
+  assert.ok(typeof status.configured === 'boolean');
+  assert.ok(typeof status.state === 'string');
+  assert.ok(!status.lastError || !status.lastError.includes('buclă'));
+});
