@@ -11510,5 +11510,75 @@ test('Point 17 integration: .gitignore session shield, Kali Linux owner-only def
   }
 });
 
+test('Point 18 integration: Zrok persisted 401 token hash lifts pause on updated env secret, supports ZROK_ENABLE_TOKEN & masks URLs in status snapshots', async () => {
+  const settingsMod = await import('../src/db/settings.ts');
+  const zrokMod = await import('../src/lib/zrokManager.ts');
+
+  const memDb = new Map<string, string>();
+  const prevTok = process.env.ZROK_TOKEN;
+  const prevEnableTok = process.env.ZROK_ENABLE_TOKEN;
+  const prevAdminTok = process.env.ADMIN_API_TOKEN;
+  const prevSess = process.env.SESSION_SECRET;
+
+  delete process.env.ADMIN_API_TOKEN;
+  delete process.env.SESSION_SECRET;
+  settingsMod.__clearMemorySettingsForTest();
+  settingsMod.__setSettingsAdapterForTest({
+    readFromDb: async (k: string) => memDb.get(k) ?? null,
+    writeToDb: async (k: string, v: string) => { memDb.set(k, v); },
+    deleteFromDb: async (k: string) => { memDb.delete(k); },
+  });
+
+  try {
+    // 1. ZROK_ENABLE_TOKEN fallback works when ZROK_TOKEN is absent
+    delete process.env.ZROK_TOKEN;
+    process.env.ZROK_ENABLE_TOKEN = 'env-enable-tok-401-old';
+    assert.equal(zrokMod.getEnvZrokToken(), 'env-enable-tok-401-old');
+
+    // 2. Mark 401 pause and verify hash (never raw token) is persisted without encryption key
+    zrokMod.resetZrokSettingsForTest();
+    zrokMod.markZrokAuthPause('env-enable-tok-401-old');
+    await new Promise((r) => setTimeout(r, 40));
+    const storedRaw = memDb.get('zrok_settings') || '';
+    assert.ok(storedRaw.includes('lastFailedAuthTokenHash'), 'DB must persist one-way hash fingerprint of failed 401 token');
+    assert.ok(!storedRaw.includes('env-enable-tok-401-old'), 'DB must never store raw failed Zrok token');
+
+    // 3. Simulate restart with SAME failed token: pause stays active
+    zrokMod.resetZrokSettingsForTest();
+    const snapSame = await zrokMod.getZrokStatus();
+    assert.equal(snapSame.authPaused, true, '401 pause must persist across restart for same failed token');
+    assert.equal(zrokMod.resolveEffectiveZrokToken('').envTokenChanged, false);
+
+    // 4. Simulate owner updating ZROK_ENABLE_TOKEN in Secrets: change is detected even with empty DB token!
+    process.env.ZROK_ENABLE_TOKEN = 'env-enable-tok-new-valid';
+    const resolved = zrokMod.resolveEffectiveZrokToken('');
+    assert.equal(resolved.envTokenChanged, true, 'New ZROK_ENABLE_TOKEN must lift stale 401 pause even without DB encryption key');
+    assert.equal(resolved.token, 'env-enable-tok-new-valid');
+
+    // 5. buildStatusSnapshot / getZrokStatus always masks tunnel URLs inside status.logs
+    zrokMod.clearZrokLogsForTest();
+    zrokMod.pushZrokLog('Live test https://private-tunnel.shares.zrok.io and https://tmp-cf.trycloudflare.com');
+    const snapMasked = await zrokMod.getZrokStatus();
+    const joined = snapMasked.logs.join('\n');
+    assert.ok(!joined.includes('shares.zrok.io'), 'getZrokStatus().logs must never expose shares.zrok.io URL');
+    assert.ok(!joined.includes('trycloudflare.com'), 'getZrokStatus().logs must never expose trycloudflare.com URL');
+    assert.ok(joined.includes('[ADRESA_ASCUNSA]'));
+  } finally {
+    if (prevTok === undefined) delete process.env.ZROK_TOKEN;
+    else process.env.ZROK_TOKEN = prevTok;
+    if (prevEnableTok === undefined) delete process.env.ZROK_ENABLE_TOKEN;
+    else process.env.ZROK_ENABLE_TOKEN = prevEnableTok;
+    if (prevAdminTok === undefined) delete process.env.ADMIN_API_TOKEN;
+    else process.env.ADMIN_API_TOKEN = prevAdminTok;
+    if (prevSess === undefined) delete process.env.SESSION_SECRET;
+    else process.env.SESSION_SECRET = prevSess;
+    zrokMod.clearZrokLogsForTest();
+    zrokMod.resetZrokSettingsForTest();
+    settingsMod.__setSettingsAdapterForTest(null);
+    settingsMod.__clearMemorySettingsForTest();
+  }
+});
+
+
 
 

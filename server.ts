@@ -59,6 +59,8 @@ import {
   disableZrok,
   startZrokTunnel,
   stopZrokTunnel,
+  getEnvZrokToken,
+  resolveEffectiveZrokToken,
   updateZrokPreferences,
   runZrokDiagnostics,
   autoStartZrokIfConfigured,
@@ -5792,7 +5794,8 @@ export function registerZrokRoutes(
 
   app.post('/api/zrok/enable', authMiddleware, async (req, res) => {
     try {
-      const { token } = req.body || {};
+      const supplied = String(req.body?.token || '').trim();
+      const token = supplied || getEnvZrokToken();
       const status = await enableZrok(token, undefined, { fallbackPort: Number(getPort()) });
       res.json({ success: true, status });
     } catch (e: any) {
@@ -7260,8 +7263,12 @@ async function startServer() {
       },
       repairTunnel: async () => {
         const preSnap = await getZrokStatus().catch(() => null);
-        if (preSnap?.authPauseUntilMs && preSnap.authPauseUntilMs > Date.now()) {
-          return { ok: false, detail: 'Tunelul Zrok este pe pauză de 6h după eroare 401 — reînnoiește tokenul.' };
+        if (preSnap?.stoppedByOwner) {
+          return { ok: false, detail: 'Tunelul a fost oprit de proprietar; nu repornește automat.' };
+        }
+        const resolved = resolveEffectiveZrokToken(null);
+        if (preSnap?.authPauseUntilMs && preSnap.authPauseUntilMs > Date.now() && !resolved.envTokenChanged) {
+          return { ok: false, detail: 'Tunelul Zrok este pe pauză de 6h după eroare 401 — actualizează ZROK_TOKEN/ZROK_ENABLE_TOKEN în Secrets.' };
         }
         await startZrokTunnel(Number(process.env.PORT || 3000), { fromWatchdog: true }).catch(() => null);
         const snap = await getZrokStatus().catch(() => null);
