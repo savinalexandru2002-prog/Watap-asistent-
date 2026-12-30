@@ -291,6 +291,8 @@ import {
   getZrokStatus,
   autoStartZrokIfConfigured,
   resetZrokSettingsForTest,
+  clearZrokAuthPauseAsync,
+  flushZrokSettingsPersistForTest,
   validateZrokBasicAuthFormat,
   setZrokBasicAuthCacheForTest,
 } from '../src/lib/zrokManager.ts';
@@ -7692,11 +7694,16 @@ test('Point 2: Bau Pause aborts in-flight AI call immediately and daytime group 
 
 test('Point 3: Zrok encrypts basicAuth in DB, alerts dead tunnel once per incident, and enforces 401 pause without new token', async () => {
   const memDb = new Map<string, string>();
+  const prevTok = process.env.ZROK_TOKEN;
+  const prevEnableTok = process.env.ZROK_ENABLE_TOKEN;
+  delete process.env.ZROK_TOKEN;
+  delete process.env.ZROK_ENABLE_TOKEN;
   __clearMemorySettingsForTest();
   __setSettingsAdapterForTest({
     readFromDb: async (k: string) => memDb.get(k) ?? null,
     writeToDb: async (k: string, v: string) => { memDb.set(k, v); },
   });
+  resetZrokSettingsForTest();
   try {
     const plainBasicAuth = ['admin:', 'Secr', 'etPass', '99!'].join('');
     await updateZrokPreferences({ basicAuth: plainBasicAuth, customName: 'test-sub' });
@@ -7720,12 +7727,19 @@ test('Point 3: Zrok encrypts basicAuth in DB, alerts dead tunnel once per incide
 
     // 401 pause blocks manual startZrokTunnel() when no explicit new token is provided
     markZrokAuthPause();
+    await flushZrokSettingsPersistForTest();
     await assert.rejects(() => startZrokTunnel(3000), /401|pauz|token/i);
-    clearZrokAuthPause();
+    await clearZrokAuthPauseAsync();
   } finally {
     setZrokDeadTunnelAlertHandler(null);
-    clearZrokAuthPause();
+    await clearZrokAuthPauseAsync();
+    await flushZrokSettingsPersistForTest();
     resetZrokDeadTunnelIncidentForTest();
+    resetZrokSettingsForTest();
+    if (prevTok === undefined) delete process.env.ZROK_TOKEN;
+    else process.env.ZROK_TOKEN = prevTok;
+    if (prevEnableTok === undefined) delete process.env.ZROK_ENABLE_TOKEN;
+    else process.env.ZROK_ENABLE_TOKEN = prevEnableTok;
     __setSettingsAdapterForTest(null);
     __clearMemorySettingsForTest();
   }
@@ -9949,7 +9963,8 @@ test('Point 3 deep integration: Zrok env-only enable token, persisted 401 pause 
     else process.env.ADMIN_EMAIL = prevAdminEmail;
     setZrokBasicAuthCacheForTest('');
     setZrokDeadTunnelAlertHandler(null);
-    clearZrokAuthPause();
+    await clearZrokAuthPauseAsync();
+    await flushZrokSettingsPersistForTest();
     resetZrokDeadTunnelIncidentForTest();
     resetZrokSettingsForTest();
     clearZrokLogsForTest();
@@ -11538,7 +11553,7 @@ test('Point 18 integration: Zrok persisted 401 token hash lifts pause on updated
     // 2. Mark 401 pause and verify hash (never raw token) is persisted without encryption key
     zrokMod.resetZrokSettingsForTest();
     zrokMod.markZrokAuthPause('env-enable-tok-401-old');
-    await new Promise((r) => setTimeout(r, 40));
+    await zrokMod.flushZrokSettingsPersistForTest();
     const storedRaw = memDb.get('zrok_settings') || '';
     assert.ok(storedRaw.includes('lastFailedAuthTokenHash'), 'DB must persist one-way hash fingerprint of failed 401 token');
     assert.ok(!storedRaw.includes('env-enable-tok-401-old'), 'DB must never store raw failed Zrok token');
@@ -11564,6 +11579,7 @@ test('Point 18 integration: Zrok persisted 401 token hash lifts pause on updated
     assert.ok(!joined.includes('trycloudflare.com'), 'getZrokStatus().logs must never expose trycloudflare.com URL');
     assert.ok(joined.includes('[ADRESA_ASCUNSA]'));
   } finally {
+    await zrokMod.flushZrokSettingsPersistForTest();
     if (prevTok === undefined) delete process.env.ZROK_TOKEN;
     else process.env.ZROK_TOKEN = prevTok;
     if (prevEnableTok === undefined) delete process.env.ZROK_ENABLE_TOKEN;

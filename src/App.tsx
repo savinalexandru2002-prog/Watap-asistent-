@@ -59,6 +59,7 @@ import { SocialAvatarLookup } from './components/SocialAvatarLookup.tsx';
 import { AccountApprovalsPanel } from './components/AccountApprovalsPanel.tsx';
 import { UserPersonalWorkspaceTabs } from './components/UserPersonalWorkspaceTabs.tsx';
 import { KaliDefenseLabPage } from './components/KaliDefenseLabPage.tsx';
+import { OwnerDesktopPage } from './components/OwnerDesktopPage.tsx';
 import adminAvatar2027 from './assets/images/admin_avatar_2027_1797006931562.jpg';
 
 export interface AppUser {
@@ -193,7 +194,7 @@ export interface SystemVerificationReportData {
 }
 
 type DailySyncPageId = 'connect' | 'avatar' | 'ai' | 'scp' | 'cd' | 'zrok';
-type AppPageId = DailySyncPageId | 'alphabet' | 'autonomous' | 'telegram' | 'tasks' | 'approvals' | 'kali';
+type AppPageId = DailySyncPageId | 'alphabet' | 'autonomous' | 'telegram' | 'tasks' | 'approvals' | 'kali' | 'pc';
 
 interface DailyGlobalSyncData {
   dateKey: string;
@@ -2847,6 +2848,13 @@ export default function App() {
       mobileLabel: 'Kali',
       hint: 'Proprietar',
       icon: Shield,
+    },
+    {
+      id: 'pc',
+      label: 'PC Virtual',
+      mobileLabel: 'PC',
+      hint: 'Proprietar',
+      icon: Monitor,
     },
     {
       id: 'tasks',
@@ -6365,6 +6373,13 @@ export default function App() {
           {activeTab === 'kali' && (
             <div className="space-y-6 animate-fadeIn">
               <KaliDefenseLabPage />
+            </div>
+          )}
+
+          {/* ==================== TAB PC: BIROU VIRTUAL (DOAR PROPRIETAR) ==================== */}
+          {activeTab === 'pc' && (
+            <div className="space-y-6 animate-fadeIn">
+              <OwnerDesktopPage />
             </div>
           )}
 

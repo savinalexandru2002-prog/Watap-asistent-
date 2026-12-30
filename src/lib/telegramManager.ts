@@ -355,7 +355,7 @@ export class TelegramManager {
   private activePollPromise: Promise<void> | null = null;
   private refreshInFlight: Promise<void> | null = null;
   private conflictRetryCancel: (() => void) | null = null;
-  private conflictRetryDelayMs: number = 1500;
+  private conflictRetryDelayMs: number = 4500;
   private lastCheckAt: string | null = null;
   private lastCheckAtRo: string | null = null;
   private pendingUpdatesCount: number = 0;

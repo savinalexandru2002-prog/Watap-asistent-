@@ -822,6 +822,10 @@ export function resetZrokSettingsForTest(): void {
   setZrokLastError(null);
 }
 
+export async function flushZrokSettingsPersistForTest(): Promise<void> {
+  await settingsPersistChain.catch(() => {});
+}
+
 async function loadZrokSettings(): Promise<ZrokSettings> {
   if (settingsLoaded) return zrokSettingsCache;
   try {
