@@ -605,7 +605,7 @@ async function startCloudflareFallbackTunnel(port: number, reason: string): Prom
           zrokRunning = true;
           activeTunnelProvider = 'cloudflare';
           setZrokLastError(null);
-          pushZrokLog(`[FAILOVER_LIVE] Tunelul de rezervă Cloudflare este LIVE 24/7 la: ${cfUrl}`);
+          pushZrokLog('[FAILOVER_LIVE] Tunelul de rezervă Cloudflare este LIVE 24/7 ([ADRESA_ASCUNSA]).');
           saveZrokSettings({ lastPublicUrl: cfUrl })
             .catch(() => {})
             .finally(async () => {
@@ -673,6 +673,16 @@ export function pushZrokLog(line: string, extraSecrets: string[] = []) {
   if (zrokLogs.length > 80) {
     zrokLogs = zrokLogs.slice(-80);
   }
+}
+
+export function maskZrokUrlsInLog(line: string): string {
+  return String(line || '')
+    .replace(/https?:\/\/[a-zA-Z0-9._-]+(?:\.shares?\.zrok\.io|\.trycloudflare\.com)(?:\/[^\s"'<>]*)?/gi, '[ADRESA_ASCUNSA]')
+    .replace(/https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/[^\s"'<>]*)?/gi, '[LOCALHOST]');
+}
+
+export function getMaskedZrokJournalForDisplay(): string[] {
+  return zrokLogs.map((l) => maskZrokUrlsInLog(l));
 }
 
 function getZrokEnv(): NodeJS.ProcessEnv {
@@ -1544,7 +1554,7 @@ async function startZrokTunnelInternal(
     const overview = await getOverviewJson();
     const alreadyReserved = overview?.reservedPublicNames?.includes(cleanCustomName);
     if (alreadyReserved) {
-      pushZrokLog(`Numele "${cleanCustomName}" există în cont; se conectează direct la https://${cleanCustomName}.shares.zrok.io...`);
+      pushZrokLog('Numele rezervat există în cont; se conectează direct la tunel ([ADRESA_ASCUNSA])...');
     } else {
       try {
         pushZrokLog(`Se rezervă numele "${cleanCustomName}" în namespace-ul public...`);
@@ -1688,13 +1698,13 @@ async function startZrokTunnelInternal(
         if (settled || !zrokRunning || zrokPublicUrl) return;
         if (info.publicUrl) {
           zrokPublicUrl = normalizeZrokUrl(info.publicUrl);
-          pushZrokLog(`Tunel activ conectat direct: ${zrokPublicUrl}`);
+          pushZrokLog('Tunel activ conectat direct ([ADRESA_ASCUNSA]).');
           finishSuccess();
           return;
         }
         if (cleanCustomName) {
           zrokPublicUrl = `https://${cleanCustomName}.shares.zrok.io`;
-          pushZrokLog(`Tunel activ conectat direct pe ${zrokPublicUrl}`);
+          pushZrokLog('Tunel activ conectat direct ([ADRESA_ASCUNSA]).');
           finishSuccess();
         }
       }, 3500);

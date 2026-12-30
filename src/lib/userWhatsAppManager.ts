@@ -121,6 +121,16 @@ function getOrCreateSessionRecord(rawUid: string, ownerAuthDir?: string): Intern
         sessions.delete(oldestKey);
       }
     }
+    let persistedAutoReply = true;
+    try {
+      const prefsPath = path.join(authDir, 'wa_prefs.json');
+      if (fs.existsSync(prefsPath)) {
+        const parsed = JSON.parse(fs.readFileSync(prefsPath, 'utf8'));
+        if (typeof parsed?.autoReplyEnabled === 'boolean') {
+          persistedAutoReply = parsed.autoReplyEnabled;
+        }
+      }
+    } catch {}
     rec = {
       uid: rawUid,
       safeUid,
@@ -133,7 +143,7 @@ function getOrCreateSessionRecord(rawUid: string, ownerAuthDir?: string): Intern
       userName: null,
       connectedAt: null,
       lastError: null,
-      autoReplyEnabled: true,
+      autoReplyEnabled: persistedAutoReply,
       autoRepliesSent: 0,
       incomingHandler: null,
       lastTouchMs: Date.now(),
@@ -182,6 +192,14 @@ export function setUserWhatsAppAutoReply(
 ): UserWhatsAppSnapshot {
   const rec = getOrCreateSessionRecord(rawUid, ownerAuthDir);
   rec.autoReplyEnabled = Boolean(enabled);
+  try {
+    fs.mkdirSync(rec.authDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(rec.authDir, 'wa_prefs.json'),
+      JSON.stringify({ autoReplyEnabled: rec.autoReplyEnabled, updatedAt: new Date().toISOString() }),
+      'utf8'
+    );
+  } catch {}
   return buildSnapshot(rec);
 }
 
@@ -359,6 +377,37 @@ export async function disconnectUserWhatsApp(rawUid: string, ownerAuthDir?: stri
   rec.connectedAt = null;
   rec.lastError = null;
   return buildSnapshot(rec);
+}
+
+export async function deleteUserWhatsAppSession(
+  rawUid: string,
+  ownerAuthDir?: string
+): Promise<{ ok: boolean; authDirRemoved: boolean }> {
+  const { safeUid, authDir } = resolveUserWaAuthDir(rawUid, ownerAuthDir);
+  const existing = sessions.get(safeUid);
+  if (existing) {
+    existing.instanceGen += 1;
+    if (existing.sock) {
+      try {
+        await existing.sock.logout().catch(() => {});
+      } catch {}
+      try {
+        existing.sock.end(undefined);
+      } catch {}
+      existing.sock = null;
+    }
+    sessions.delete(safeUid);
+  }
+  let authDirRemoved = false;
+  try {
+    if (fs.existsSync(authDir)) {
+      fs.rmSync(authDir, { recursive: true, force: true });
+      authDirRemoved = true;
+    }
+  } catch {
+    authDirRemoved = false;
+  }
+  return { ok: true, authDirRemoved };
 }
 
 export function getActiveUserWaSessionCount(): number {

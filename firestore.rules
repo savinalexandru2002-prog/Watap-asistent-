@@ -9,7 +9,13 @@ service cloud.firestore {
     function isOwner() {
       return isAuthenticated()
         && request.auth.token.email_verified == true
-        && request.auth.token.email == 'savinalexandru2002@gmail.com';
+        && (
+          request.auth.token.owner == true
+          || (
+            exists(/databases/$(database)/documents/system_config/owner)
+            && get(/databases/$(database)/documents/system_config/owner).data.ownerUid == request.auth.uid
+          )
+        );
     }
 
     function isSelf(userId) {
@@ -189,6 +195,12 @@ service cloud.firestore {
     match /test/{docId} {
       allow get, list, delete: if isOwner();
       allow create, update: if false;
+    }
+
+    // Protected owner bootstrap doc (no hardcoded email in rules; writable only via Firebase Console / IAM).
+    match /system_config/{docId} {
+      allow get: if isAuthenticated() && docId == 'owner' && resource.data.ownerUid == request.auth.uid;
+      allow list, create, update, delete: if false;
     }
 
     // Default deny-all fallback.

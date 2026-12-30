@@ -5,6 +5,7 @@ import { eq } from 'drizzle-orm';
 export interface SettingsStoreAdapter {
   readFromDb: (key: string) => Promise<string | null>;
   writeToDb: (key: string, value: string) => Promise<void>;
+  deleteFromDb?: (key: string) => Promise<void>;
 }
 
 const defaultAdapter: SettingsStoreAdapter = {
@@ -33,6 +34,12 @@ const defaultAdapter: SettingsStoreAdapter = {
             },
           }),
       `setSetting(${key})`
+    );
+  },
+  async deleteFromDb(key: string): Promise<void> {
+    await withDbRetry(
+      (db) => db.delete(appSettings).where(eq(appSettings.key, key)),
+      `deleteSetting(${key})`
     );
   },
 };
@@ -142,4 +149,19 @@ export async function setSetting(key: string, value: string): Promise<boolean> {
     return false;
   }
 }
+
+export async function deleteSetting(key: string): Promise<boolean> {
+  memorySettings.delete(key);
+  try {
+    if (activeAdapter.deleteFromDb) {
+      await activeAdapter.deleteFromDb(key);
+    } else {
+      await activeAdapter.writeToDb(key, '');
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 

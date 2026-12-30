@@ -11245,3 +11245,125 @@ test('Point 15 integration: approved non-owner accounts get isolated WhatsApp, M
   }
 });
 
+test('Point 16 integration: Firestore backup restore, full account deletion + owner guard, zero email/UID in logs, email-free rules, persistent WA auto-reply & masked Zrok URLs', async () => {
+  const express = (await import('express')).default;
+  const fsMod = await import('node:fs');
+  const pathMod = await import('node:path');
+  const serverMod = await import('../server.ts');
+  const usersMod = await import('../src/db/users.ts');
+  const settingsMod = await import('../src/db/settings.ts');
+  const userWaMod = await import('../src/lib/userWhatsAppManager.ts');
+  const zrokMod = await import('../src/lib/zrokManager.ts');
+  const journalMod = await import('../src/lib/actionFactJournal.ts');
+  const firestoreBakMod = await import('../src/lib/firestoreBackup.ts');
+
+  const memDb = new Map<string, string>();
+  const origAdminEmail = process.env.ADMIN_EMAIL;
+  process.env.ADMIN_EMAIL = ['owner-guard', '@example.test'].join('');
+
+  settingsMod.__clearMemorySettingsForTest();
+  settingsMod.__setSettingsAdapterForTest({
+    readFromDb: async (k: string) => memDb.get(k) ?? null,
+    writeToDb: async (k: string, v: string) => { memDb.set(k, v); },
+    deleteFromDb: async (k: string) => { memDb.delete(k); },
+  });
+  usersMod.resetManagedUsersCacheForTest();
+
+  const uidOwner = 'uid-owner-p16';
+  const uidDelete = 'uid-delete-p16';
+  const app = express();
+  app.use(express.json());
+  const mockAdmin: any = (req: any, _res: any, next: any) => {
+    req.authRole = 'owner';
+    req.authUid = uidOwner;
+    next();
+  };
+  const mockApproved: any = (req: any, res: any, next: any) => {
+    const uid = String(req.headers['x-test-uid'] || '');
+    if (!uid) return res.status(403).json({ error: 'denied' });
+    req.authUid = uid;
+    req.authRole = 'approved';
+    next();
+  };
+  serverMod.registerOwnerAccountApprovalRoutes(app, mockAdmin, mockApproved);
+
+  const httpSrv = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, () => resolve(s));
+  });
+  const addr = httpSrv.address() as any;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. firestore.rules must NOT contain hardcoded emails
+    const rulesText = fsMod.readFileSync(pathMod.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+    assert.ok(!/@[a-z0-9.-]+\.[a-z]{2,}/i.test(rulesText), 'firestore.rules must never contain a hardcoded email address');
+    assert.ok(rulesText.includes('system_config/owner'), 'firestore.rules must verify owner via protected system_config/owner or claim');
+
+    // 2. Zrok journal URL masking hides tunnel addresses completely
+    const maskedUrlLine = zrokMod.maskZrokUrlsInLog('Conectat la https://secret-tunnel-123.shares.zrok.io si https://abc-xyz.trycloudflare.com');
+    assert.ok(!maskedUrlLine.includes('shares.zrok.io'), 'Masked Zrok journal must omit shares.zrok.io URL');
+    assert.ok(!maskedUrlLine.includes('trycloudflare.com'), 'Masked Zrok journal must omit trycloudflare.com URL');
+    assert.ok(maskedUrlLine.includes('[ADRESA_ASCUNSA]'));
+
+    // 3. Firestore backup restore parser scrubs secrets while restoring settings, VIPs, memories & global providers
+    const restored = firestoreBakMod.parseFirestoreBackupForRestore(
+      JSON.stringify({
+        version: '2027.5.0',
+        createdAt: new Date().toISOString(),
+        app: 'Alexia',
+        aiSettings: { persona: 'prietenos', apiKey: 'AIzaSyFakeSecretValue1234567890' },
+        vipContacts: [{ label: 'VIP Test' }],
+        contactMemories: [{ contactRef: 'c-1', summary: 'Notă test' }],
+        globalAiProviders: [{ id: 'gemini', name: 'Gemini', configured: true }],
+      })
+    );
+    assert.equal(restored.ok, true);
+    assert.equal(restored.backupData?.aiSettings?.persona, 'prietenos');
+    assert.equal(restored.backupData?.aiSettings?.apiKey, '[REDACTED]');
+    assert.equal(restored.backupData?.vipContacts?.length, 1);
+    assert.equal(restored.backupData?.contactMemories?.length, 1);
+    assert.equal(restored.backupData?.globalAiProviders?.length, 1);
+
+    // 4. Persistent per-user WhatsApp autoReplyEnabled survives session reset
+    userWaMod.setUserWhatsAppAutoReply(uidDelete, false);
+    const { authDir } = userWaMod.resolveUserWaAuthDir(uidDelete);
+    assert.ok(fsMod.existsSync(pathMod.join(authDir, 'wa_prefs.json')), 'wa_prefs.json must persist autoReplyEnabled');
+    userWaMod.resetUserWhatsAppSessionsForTest();
+    const afterRestart = userWaMod.getUserWhatsAppStatus(uidDelete);
+    assert.equal(afterRestart.autoReplyEnabled, false, 'autoReplyEnabled must stay false after restart');
+
+    // 5. Register owner & regular user + write isolated space data
+    await usersMod.ensureManagedUser({ uid: uidOwner, email: process.env.ADMIN_EMAIL!, displayName: 'Patron' });
+    await usersMod.ensureManagedUser({ uid: uidDelete, email: 'delete-me@example.test', displayName: 'UserDeSters' });
+    await usersMod.setManagedUserStatus(uidDelete, 'approved');
+    await usersMod.setUserSpaceData(uidDelete, 'reports', ['Raport user']);
+    await usersMod.setUserSpaceData(uidDelete, 'memory', ['Memorie user']);
+
+    // Owner deletion MUST be blocked (403)
+    const delOwnerRes = await fetch(`${baseUrl}/api/owner/users/${uidOwner}`, { method: 'DELETE' });
+    assert.equal(delOwnerRes.status, 403, 'Owner account deletion must be refused with 403');
+
+    // Normal user deletion MUST succeed, wipe space data, wipe WA authDir, and NOT leak email/UID in journal
+    const delUserRes = await fetch(`${baseUrl}/api/owner/users/${uidDelete}`, { method: 'DELETE' });
+    assert.equal(delUserRes.status, 200);
+    const delJson: any = await delUserRes.json();
+    assert.equal(delJson.success, true);
+    assert.equal(await usersMod.getUserSpaceData(uidDelete, 'reports', null), null, 'Deleted user reports must be purged');
+    assert.equal(await usersMod.getUserSpaceData(uidDelete, 'memory', null), null, 'Deleted user memory must be purged');
+    assert.equal(fsMod.existsSync(authDir), false, 'Deleted user WhatsApp session dir must be removed');
+
+    const recentJournal = journalMod.getFactJournal(20).map((j) => `${j.actor} ${j.toolName} ${j.resultSummary}`).join('\n');
+    assert.ok(!recentJournal.includes('delete-me@example.test'), 'Journal must never contain deleted user email');
+    assert.ok(!recentJournal.includes(uidDelete), 'Journal must never contain deleted user UID');
+  } finally {
+    if (origAdminEmail === undefined) delete process.env.ADMIN_EMAIL;
+    else process.env.ADMIN_EMAIL = origAdminEmail;
+    userWaMod.resetUserWhatsAppSessionsForTest();
+    usersMod.resetManagedUsersCacheForTest();
+    settingsMod.__setSettingsAdapterForTest(null);
+    settingsMod.__clearMemorySettingsForTest();
+    await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
+  }
+});
+
+

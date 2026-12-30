@@ -1,6 +1,6 @@
 import { withDbRetry } from './index.ts';
 import { users } from './schema.ts';
-import { getSetting, setSetting } from './settings.ts';
+import { getSetting, setSetting, deleteSetting } from './settings.ts';
 import { redactSecretsBeforeAi } from '../lib/secretRedactor.ts';
 
 export type UserApprovalStatus = 'pending' | 'approved' | 'blocked';
@@ -167,21 +167,42 @@ export function isSyntheticTestManagedUser(user: Pick<ManagedUserRecord, 'uid' |
   );
 }
 
+export async function deleteUserSpaceData(uid: string): Promise<{ deletedSections: string[] }> {
+  const safeUid = normalizeSpaceUid(uid);
+  const deletedSections: string[] = [];
+  if (!safeUid) return { deletedSections };
+  for (const section of SAFE_SECTIONS) {
+    const ok = await deleteSetting(`user:${safeUid}:${section}`);
+    if (ok) deletedSections.push(section);
+  }
+  return { deletedSections };
+}
+
 export async function deleteManagedUser(
-  uid: string
-): Promise<{ ok: boolean; deleted?: ManagedUserRecord; persistOk?: boolean; error?: string }> {
+  uid: string,
+  opts?: { ownerUid?: string; ownerEmail?: string }
+): Promise<{ ok: boolean; deleted?: ManagedUserRecord; deletedSections?: string[]; persistOk?: boolean; statusCode?: number; error?: string }> {
   const cleanUid = String(uid || '').trim();
   if (!cleanUid) {
-    return { ok: false, error: 'ID cont invalid.' };
+    return { ok: false, statusCode: 400, error: 'ID cont invalid.' };
+  }
+  const ownerUid = String(opts?.ownerUid || '').trim();
+  const ownerEmail = String(opts?.ownerEmail ?? process.env.ADMIN_EMAIL ?? '').trim().toLowerCase();
+  if (cleanUid === 'owner' || (ownerUid && cleanUid === ownerUid)) {
+    return { ok: false, statusCode: 403, error: 'Contul proprietarului este protejat și nu poate fi șters.' };
   }
   const map = { ...(await loadUserRolesMap()) };
   const existing = map[cleanUid];
   if (!existing) {
-    return { ok: false, error: 'Utilizator negăsit.' };
+    return { ok: false, statusCode: 404, error: 'Utilizator negăsit.' };
+  }
+  if (ownerEmail && String(existing.email || '').trim().toLowerCase() === ownerEmail) {
+    return { ok: false, statusCode: 403, error: 'Contul proprietarului este protejat și nu poate fi șters.' };
   }
   delete map[cleanUid];
   const persistOk = await saveUserRolesMap(map);
-  return { ok: true, deleted: existing, persistOk };
+  const { deletedSections } = await deleteUserSpaceData(cleanUid);
+  return { ok: true, deleted: existing, deletedSections, persistOk };
 }
 
 export async function purgeSyntheticTestManagedUsers(): Promise<{

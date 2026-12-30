@@ -68,6 +68,7 @@ import {
   hasConfiguredZrokBasicAuth,
   isTunnelProxiedRequest,
   verifyZrokBasicAuthHeader,
+  getMaskedZrokJournalForDisplay,
 } from './src/lib/zrokManager.ts';
 import { generateWhatsAppVoiceNote, generateWhatsAppVideoClip } from './src/lib/mediaGenerator.ts';
 import {
@@ -110,6 +111,7 @@ import {
   getUserWhatsAppStatus,
   connectUserWhatsApp,
   disconnectUserWhatsApp,
+  deleteUserWhatsAppSession,
   setUserWhatsAppAutoReply,
 } from './src/lib/userWhatsAppManager.ts';
 import { searchSocialProfiles } from './src/lib/socialAvatarService.ts';
@@ -3126,7 +3128,7 @@ export function formatBucharestTimeHms(date: Date = new Date()): string {
   }
 }
 
-const UNIFIED_HEALTH_CACHE_TTL_MS = 4000;
+const UNIFIED_HEALTH_CACHE_TTL_MS = 8000;
 let unifiedHealthSnapshotCache: { report: HonestHealthReport; atMs: number; key: string } | null = null;
 let unifiedHealthInFlight: Promise<HonestHealthReport> | null = null;
 
@@ -5751,7 +5753,10 @@ export function registerZrokRoutes(
   app.get('/api/zrok/status', authMiddleware, async (_req, res) => {
     try {
       const status = await getZrokStatus();
-      res.json({ success: true, status });
+      res.json({
+        success: true,
+        status: { ...status, logs: getMaskedZrokJournalForDisplay() },
+      });
     } catch (e: any) {
       res.status(503).json({
         success: false,
@@ -6342,7 +6347,7 @@ export function registerOwnerAccountApprovalRoutes(
     }
     const roNow = formatRoTimestamp();
     const label = normalizedStatus === 'approved' ? 'aprobat' : normalizedStatus === 'blocked' ? 'respins/blocat' : 'în așteptare';
-    recordFactJournal('Proprietar', 'users:status', `Cont ${maskUidForJournal(targetUid)} -> ${label} (${roNow} România)`);
+    recordFactJournal('Proprietar', 'users:status', `Status cont actualizat -> ${label} (${roNow} România)`);
     res.json({
       success: true,
       user: out.user,
@@ -6381,23 +6386,29 @@ export function registerOwnerAccountApprovalRoutes(
     });
   });
 
-  app.delete('/api/owner/users/:uid', adminMiddleware, async (req, res) => {
+  app.delete('/api/owner/users/:uid', adminMiddleware, async (req: AuthRequest, res) => {
     const targetUid = String(req.params.uid || '').trim();
     if (!targetUid) {
       return res.status(400).json({ success: false, error: 'ID cont invalid.' });
     }
-    const out = await deleteManagedUser(targetUid);
+    const out = await deleteManagedUser(targetUid, {
+      ownerUid: req.authUid,
+      ownerEmail: process.env.ADMIN_EMAIL,
+    });
     if (!out.ok) {
-      return res.status(out.error === 'Utilizator negăsit.' ? 404 : 400).json({ success: false, error: out.error });
+      return res
+        .status(out.statusCode || (out.error === 'Utilizator negăsit.' ? 404 : 400))
+        .json({ success: false, error: out.error });
     }
     if (out.persistOk === false) {
       return res.status(503).json({ success: false, error: 'Ștergerea contului nu a putut fi salvată persistent.' });
     }
+    await deleteUserWhatsAppSession(targetUid, AUTH_DIR).catch(() => {});
     const roNow = formatRoTimestamp();
-    recordFactJournal('Proprietar', 'users:delete', `Cont șters ${maskUidForJournal(targetUid)} (${roNow} România)`);
+    recordFactJournal('Proprietar', 'users:delete', `Cont șters de proprietar (spațiu și sesiune curățate · ${roNow} România)`);
     res.json({
       success: true,
-      deletedUid: targetUid,
+      deletedSections: out.deletedSections || [],
       persistOk: Boolean(out.persistOk),
       loggedAtRo: roNow,
     });

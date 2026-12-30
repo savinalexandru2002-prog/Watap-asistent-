@@ -15,6 +15,7 @@ import {
   listFirestoreProjectFiles,
   listFirestoreAppMemory,
   deleteFirestoreBackup,
+  restoreBackupFromFirestore,
   cleanupFirestoreJunk,
   deleteSpecificFirestoreDoc,
 } from '../lib/firestoreBackup.ts';
@@ -44,11 +45,12 @@ export function FirestoreBackupCard() {
   const [appMemories, setAppMemories] = useState<FirestoreAppMemoryDoc[]>([]);
   const [lastDoc, setLastDoc] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
   const [hasMore, setHasMore] = useState(false);
-  const [busy, setBusy] = useState<'idle' | 'load' | 'sync' | 'files' | 'cleanup' | 'delete'>('idle');
+  const [busy, setBusy] = useState<'idle' | 'load' | 'sync' | 'files' | 'cleanup' | 'delete' | 'restore'>('idle');
   const [notice, setNotice] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
   const [junkDocId, setJunkDocId] = useState('lO7aCGaOxIBfd2TtLbML');
   const [junkCollection, setJunkCollection] = useState<'test' | 'owner_backups' | 'global_ai_providers' | 'project_files' | 'app_memory' | 'app_memory_files'>('test');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [pendingRestore, setPendingRestore] = useState<{ backupId: string; confirmationId: string; summary: string; backupData: Record<string, any> } | null>(null);
 
   const loadFirestoreState = useCallback(async (append = false, cursor?: QueryDocumentSnapshot<DocumentData> | null) => {
     setBusy('load');
@@ -225,6 +227,49 @@ export function FirestoreBackupCard() {
     }
   };
 
+  const handleRestoreRow = async (backupId: string, stagedConfirmationId?: string, preloadedData?: Record<string, any>) => {
+    setBusy('restore');
+    setNotice(null);
+    try {
+      let backupData = preloadedData;
+      if (!backupData) {
+        const loaded = await restoreBackupFromFirestore(backupId);
+        if (!loaded.ok || !loaded.backupData) {
+          setNotice({ kind: 'error', text: loaded.error || 'Nu am putut citi backup-ul Firestore.' });
+          return;
+        }
+        backupData = loaded.backupData;
+      }
+      const res = await authedFetch('/api/backup/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          backupData,
+          ...(stagedConfirmationId ? { stagedConfirmationId } : {}),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (data?.success) {
+        setPendingRestore(null);
+        setNotice({ kind: 'ok', text: `Backup-ul Firestore ${backupId} a fost restaurat (setări, VIP și memorie).` });
+      } else if (res.status === 409 && data?.confirmationId) {
+        setPendingRestore({
+          backupId,
+          confirmationId: String(data.confirmationId),
+          summary: String(data.summary || data.error || 'Restaurarea atinge o zonă protejată — confirmă separat.'),
+          backupData,
+        });
+        setNotice({ kind: 'error', text: 'Confirmă separat restaurarea backup-ului mai jos.' });
+      } else {
+        setNotice({ kind: 'error', text: data?.error || 'Restaurarea backup-ului Firestore a eșuat.' });
+      }
+    } catch (e: any) {
+      setNotice({ kind: 'error', text: e?.message || 'Eroare la restaurarea backup-ului din Firestore.' });
+    } finally {
+      setBusy('idle');
+    }
+  };
+
   const configuredCount = providers.filter((p) => p.isConfigured).length;
   const workingCount = providers.filter((p) => p.verifiedWorking).length;
 
@@ -371,23 +416,57 @@ export function FirestoreBackupCard() {
                   {formatRo(b.createdAt)} · VIP: {b.vipCount} · Memorii: {b.memoriesCount} · AI Global: {b.globalAiConfigured}/{b.globalAiTotal} ({b.globalAiWorking} activi)
                 </div>
               </div>
-              <button
-                type="button"
-                disabled={busy !== 'idle'}
-                onClick={() => handleDeleteRow(b.id)}
-                onBlur={() => {
-                  if (confirmDeleteId === b.id) setConfirmDeleteId(null);
-                }}
-                className={`h-7 px-2.5 rounded-lg border text-[11px] cursor-pointer disabled:opacity-50 self-start sm:self-center ${
-                  confirmDeleteId === b.id
-                    ? 'bg-red-600 border-red-400 text-white'
-                    : 'bg-white/[0.04] hover:bg-red-950/60 border-white/[0.1] text-slate-300'
-                }`}
-              >
-                {confirmDeleteId === b.id ? 'Confirmă' : 'Șterge'}
-              </button>
+              <div className="flex items-center gap-1.5 self-start sm:self-center">
+                <button
+                  type="button"
+                  disabled={busy !== 'idle'}
+                  onClick={() => void handleRestoreRow(b.id)}
+                  className="h-7 px-2.5 rounded-lg border border-amber-500/35 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 text-[11px] cursor-pointer disabled:opacity-50"
+                >
+                  Restaurează
+                </button>
+                <button
+                  type="button"
+                  disabled={busy !== 'idle'}
+                  onClick={() => handleDeleteRow(b.id)}
+                  onBlur={() => {
+                    if (confirmDeleteId === b.id) setConfirmDeleteId(null);
+                  }}
+                  className={`h-7 px-2.5 rounded-lg border text-[11px] cursor-pointer disabled:opacity-50 ${
+                    confirmDeleteId === b.id
+                      ? 'bg-red-600 border-red-400 text-white'
+                      : 'bg-white/[0.04] hover:bg-red-950/60 border-white/[0.1] text-slate-300'
+                  }`}
+                >
+                  {confirmDeleteId === b.id ? 'Confirmă' : 'Șterge'}
+                </button>
+              </div>
             </div>
           ))}
+        </div>
+      )}
+
+      {pendingRestore && (
+        <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/35 space-y-2 text-xs">
+          <div className="font-semibold text-amber-200">Confirmare restaurare din Firestore ({pendingRestore.backupId})</div>
+          <div className="text-[11px] text-amber-100/80">{pendingRestore.summary}</div>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              disabled={busy !== 'idle'}
+              onClick={() => void handleRestoreRow(pendingRestore.backupId, pendingRestore.confirmationId, pendingRestore.backupData)}
+              className="h-7 px-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+            >
+              Confirmă restaurarea
+            </button>
+            <button
+              type="button"
+              onClick={() => setPendingRestore(null)}
+              className="h-7 px-3 rounded-lg bg-white/[0.06] text-slate-300 text-[11px] cursor-pointer"
+            >
+              Anulează
+            </button>
+          </div>
         </div>
       )}
 

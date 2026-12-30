@@ -200,6 +200,15 @@
         "updatedAt": { "type": "string", "format": "date-time", "minLength": 10, "maxLength": 64 }
       },
       "required": ["ownerId", "entryId", "label", "excerpt", "explanation", "updatedAt"]
+    },
+    "SystemOwnerConfig": {
+      "title": "SystemOwnerConfig",
+      "description": "Protected owner UID reference stored outside rules so no email literal is hardcoded in code or security rules.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["ownerUid"]
     }
   },
   "firestore": {
@@ -226,6 +235,10 @@
     "/app_memory/{entryId}": {
       "schema": { "$ref": "AppMemoryEntry" },
       "description": "Owner-only separate collection for masked app memory documents."
+    },
+    "/system_config/owner": {
+      "schema": { "$ref": "SystemOwnerConfig" },
+      "description": "Protected owner UID bootstrap document (no email literals in rules)."
     }
   }
 }

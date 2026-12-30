@@ -5901,18 +5901,16 @@ export default function App() {
                         </div>
                       </div>
                       <span className={`font-mono text-[10px] font-semibold px-2 py-0.5 rounded ${
-                        !(dailySummary || verificationReport)
+                        !dailySummary
                           ? 'text-slate-400 bg-white/[0.05]'
-                          : (dailySummary?.healthScore ?? verificationReport?.healthScore ?? 0) >= 85
+                          : dailySummary.healthScore >= 85
                           ? 'text-emerald-400 bg-emerald-500/10'
-                          : (dailySummary?.healthScore ?? verificationReport?.healthScore ?? 0) >= 50
+                          : dailySummary.healthScore >= 50
                           ? 'text-amber-400 bg-amber-500/10'
                           : 'text-rose-400 bg-rose-500/10'
                       }`}>
                         {dailySummary
                           ? `${dailySummary.healthScore}/100 ${dailySummary.healthStatus}${dailySummary.checkedAtRo ? ` · ${dailySummary.checkedAtRo}` : ''}`
-                          : verificationReport
-                          ? `${verificationReport.healthScore}/100 ${verificationReport.overallStatus}`
                           : '--/100 NEVERIFICAT'}
                       </span>
                     </div>

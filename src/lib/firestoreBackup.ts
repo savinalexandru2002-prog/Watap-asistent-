@@ -165,6 +165,8 @@ function buildCompactSummaryJson(snapshot: any, providers: FirestoreGlobalProvid
     scheduledCount: Array.isArray(snapshot?.scheduledMessages) ? snapshot.scheduledMessages.length : 0,
     remindersCount: Array.isArray(snapshot?.systemReminders) ? snapshot.systemReminders.length : 0,
     aiSettings: sanitizeDeep(snapshot?.aiSettings || {}),
+    vipContacts: Array.isArray(snapshot?.vipContacts) ? sanitizeDeep(snapshot.vipContacts.slice(0, 100)) : [],
+    contactMemories: Array.isArray(snapshot?.contactMemories) ? sanitizeDeep(snapshot.contactMemories.slice(0, 50)) : [],
     globalAiProviders: providers.map((p) => ({
       id: p.providerId,
       name: p.name,
@@ -349,6 +351,60 @@ export async function deleteFirestoreBackup(backupId: string): Promise<void> {
     await deleteDoc(doc(db, 'owner_backups', cleanId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export function parseFirestoreBackupForRestore(summaryJson: string): {
+  ok: boolean;
+  backupData?: Record<string, any>;
+  error?: string;
+} {
+  try {
+    const parsed = JSON.parse(String(summaryJson || ''));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, error: 'Backup Firestore invalid (format JSON neașteptat).' };
+    }
+    const clean = sanitizeDeep(parsed) as Record<string, any>;
+    const normalized: Record<string, any> = {
+      version: String(clean.version || '2027.5.0'),
+      createdAt: String(clean.createdAt || new Date().toISOString()),
+      app: String(clean.app || 'Alexia'),
+    };
+    if (clean.aiSettings && typeof clean.aiSettings === 'object') {
+      normalized.aiSettings = clean.aiSettings;
+    }
+    if (Array.isArray(clean.vipContacts)) {
+      normalized.vipContacts = clean.vipContacts;
+    }
+    if (Array.isArray(clean.contactMemories)) {
+      normalized.contactMemories = clean.contactMemories;
+    }
+    if (Array.isArray(clean.globalAiProviders)) {
+      normalized.globalAiProviders = clean.globalAiProviders;
+    }
+    return { ok: true, backupData: normalized };
+  } catch {
+    return { ok: false, error: 'Backup Firestore corupt — nu a putut fi citit.' };
+  }
+}
+
+export async function restoreBackupFromFirestore(backupId: string): Promise<{
+  ok: boolean;
+  backupData?: Record<string, any>;
+  error?: string;
+}> {
+  const cleanId = String(backupId || '').trim();
+  if (!cleanId) return { ok: false, error: 'ID backup invalid.' };
+  const path = `owner_backups/${cleanId}`;
+  try {
+    const snap = await getDoc(doc(db, 'owner_backups', cleanId));
+    if (!snap.exists()) {
+      return { ok: false, error: 'Backup-ul nu există în Firestore.' };
+    }
+    const data = snap.data() as Partial<FirestoreBackupItem>;
+    return parseFirestoreBackupForRestore(String(data.summaryJson || ''));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
   }
 }
 
