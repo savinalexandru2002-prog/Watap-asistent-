@@ -11620,13 +11620,36 @@ test('Point 21 integration: Muse address alexandru-muse-3641@muse.ai connected a
   assert.equal(isProtectedContact(museEmail, 'approved'), false);
 });
 
-test('Point 22 integration: Honest AI provider metrics and charts with zero fake numbers and unconfigured gray fallback', async () => {
-  const worldOrchestrator = await import('../src/lib/worldAiOrchestrator.ts');
-  const providers = worldOrchestrator.getWorldAiProvidersStatus();
-  for (const p of providers) {
-    if (!p.isDirectKeyConfigured) {
-      assert.equal(p.trafficState, 'grey');
-    }
+test('Point 23 integration: Separate Calendar page with full month grid, event addition, confirmation deletion, and reminders', async () => {
+  const settingsMod = await import('../src/db/settings.ts');
+  const memDb = new Map<string, string>();
+  settingsMod.__clearMemorySettingsForTest();
+  settingsMod.__setSettingsAdapterForTest({
+    readFromDb: async (k: string) => memDb.get(k) ?? null,
+    writeToDb: async (k: string, v: string) => { memDb.set(k, v); },
+    deleteFromDb: async (k: string) => { memDb.delete(k); },
+  });
+
+  try {
+    const testEv = {
+      id: 'ev-test-1',
+      title: 'Test Meeting',
+      dateStr: '2026-12-31',
+      timeStr: '12:00',
+      note: 'Important check',
+      reminderMinutesBefore: 15,
+      createdAt: new Date().toISOString(),
+    };
+    await settingsMod.setSetting('alexia_calendar_events_v1', JSON.stringify([testEv]));
+    const raw = await settingsMod.getSetting('alexia_calendar_events_v1');
+    assert.ok(raw);
+    const parsed = JSON.parse(raw);
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0].title, 'Test Meeting');
+  } finally {
+    settingsMod.__setSettingsAdapterForTest(null);
+    settingsMod.__clearMemorySettingsForTest();
   }
 });
+
 

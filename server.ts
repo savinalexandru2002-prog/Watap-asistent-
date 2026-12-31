@@ -10659,6 +10659,26 @@ Text de tradus:
     res.json({ success: true, config: getMorningDigestConfig() });
   });
 
+  app.get('/api/calendar/events', requireApprovedUser, async (_req, res) => {
+    try {
+      const raw = await getSetting('alexia_calendar_events_v1');
+      const events = raw ? JSON.parse(raw) : [];
+      res.json({ success: true, events });
+    } catch {
+      res.json({ success: true, events: [] });
+    }
+  });
+
+  app.post('/api/calendar/events', requireApprovedUser, async (req, res) => {
+    try {
+      const events = Array.isArray(req.body?.events) ? req.body.events : [];
+      await setSetting('alexia_calendar_events_v1', JSON.stringify(events));
+      res.json({ success: true, events });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || 'Eroare la salvarea evenimentelor' });
+    }
+  });
+
   app.post('/api/morning-digest/config', requireAdmin, async (req, res) => {
     let result: { ok: boolean; config: any; error?: string } = { ok: true, config: getMorningDigestConfig() };
     if (typeof req.body?.timeHHMM === 'string') {

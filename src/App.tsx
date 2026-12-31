@@ -60,6 +60,7 @@ import { AccountApprovalsPanel } from './components/AccountApprovalsPanel.tsx';
 import { UserPersonalWorkspaceTabs } from './components/UserPersonalWorkspaceTabs.tsx';
 import { KaliDefenseLabPage } from './components/KaliDefenseLabPage.tsx';
 import { OwnerDesktopPage } from './components/OwnerDesktopPage.tsx';
+import { CalendarPage } from './components/CalendarPage.tsx';
 import adminAvatar2027 from './assets/images/admin_avatar_2027_1797006931562.jpg';
 
 export interface AppUser {
@@ -194,7 +195,7 @@ export interface SystemVerificationReportData {
 }
 
 type DailySyncPageId = 'connect' | 'avatar' | 'ai' | 'scp' | 'cd' | 'zrok';
-type AppPageId = DailySyncPageId | 'alphabet' | 'autonomous' | 'telegram' | 'tasks' | 'approvals' | 'kali' | 'pc';
+type AppPageId = DailySyncPageId | 'alphabet' | 'autonomous' | 'telegram' | 'tasks' | 'approvals' | 'kali' | 'pc' | 'calendar';
 
 interface DailyGlobalSyncData {
   dateKey: string;
@@ -2862,6 +2863,13 @@ export default function App() {
       mobileLabel: 'Tasks',
       hint: 'Simulare',
       emoji: '📝',
+    },
+    {
+      id: 'calendar',
+      label: 'Calendar & Memento',
+      mobileLabel: 'Calendar',
+      hint: 'Lunar',
+      emoji: '🗓️',
     },
   ];
 
@@ -6387,6 +6395,13 @@ export default function App() {
           {activeTab === 'tasks' && (
             <div className="space-y-6 animate-fadeIn">
               <GoogleTasksPanel />
+            </div>
+          )}
+
+          {/* ==================== TAB 11: CALENDAR PAGE ==================== */}
+          {activeTab === 'calendar' && (
+            <div className="space-y-6 animate-fadeIn">
+              <CalendarPage />
             </div>
           )}
         </main>
