@@ -284,6 +284,8 @@ interface ZrokStatus {
   errorCode?: string | null;
   errorAtRo?: string | null;
   publicUrl: string | null;
+  zrokUrl?: string | null;
+  cloudflareUrl?: string | null;
   tunnelProvider?: 'zrok' | 'cloudflare' | null;
   fallbackNotice?: string | null;
   customName: string;
@@ -427,6 +429,7 @@ export default function App() {
   const [zrokCopiedUrl, setZrokCopiedUrl] = useState(false);
   const [zrokTestLoading, setZrokTestLoading] = useState(false);
   const [zrokQrDataUrl, setZrokQrDataUrl] = useState<string | null>(null);
+  const [mobileAdminToken, setMobileAdminToken] = useState<string | null>(null);
   const [zrokTestReport, setZrokTestReport] = useState<{
     success: boolean;
     overallStatus: string;
@@ -867,9 +870,52 @@ export default function App() {
     }
   };
 
+  // Detectează tokenul admin în URL pentru autologin instant de pe telefon/tunel
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const targetUrl = zrokStatus?.publicUrl || window.location.href;
+    try {
+      const hash = window.location.hash || '';
+      const search = window.location.search || '';
+      let extractedToken: string | null = null;
+      if (hash.includes('adm=')) {
+        const match = hash.match(/adm=([a-zA-Z0-9_-]+)/);
+        if (match && match[1]) extractedToken = match[1];
+      } else if (search.includes('adm=')) {
+        const match = search.match(/adm=([a-zA-Z0-9_-]+)/);
+        if (match && match[1]) extractedToken = match[1];
+      }
+      if (extractedToken) {
+        localStorage.setItem('alexia_admin_token', extractedToken);
+        const cleanUrl = window.location.pathname;
+        window.history.replaceState({}, document.title, cleanUrl);
+        handleDirectLogin(extractedToken);
+      }
+    } catch {}
+  }, []);
+
+  // Încarcă credențialele de acces mobil pentru proprietar
+  useEffect(() => {
+    if (user) {
+      authedFetch('/api/auth/mobile-credentials')
+        .then((r) => r.json())
+        .then((d) => {
+          if (d?.success && d?.adminToken) {
+            setMobileAdminToken(d.adminToken);
+            try {
+              if (!localStorage.getItem('alexia_admin_token')) {
+                localStorage.setItem('alexia_admin_token', d.adminToken);
+              }
+            } catch {}
+          }
+        })
+        .catch(() => {});
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const base = zrokStatus?.publicUrl || window.location.href;
+    const targetUrl = mobileAdminToken ? `${base}#adm=${mobileAdminToken}` : base;
     QRCode.toDataURL(targetUrl, {
       width: 220,
       margin: 2,
@@ -877,7 +923,7 @@ export default function App() {
     })
       .then(setZrokQrDataUrl)
       .catch(() => setZrokQrDataUrl(null));
-  }, [zrokStatus?.publicUrl, activeTab]);
+  }, [zrokStatus?.publicUrl, mobileAdminToken, activeTab]);
 
   const fetchCdStatus = async () => {
     if (inFlightRequestsRef.current.has('cd')) return;
@@ -2121,10 +2167,8 @@ export default function App() {
     };
     try {
       localStorage.setItem('alexia_active_user', JSON.stringify(adminUser));
-      // Tokenul admin (ADMIN_API_TOKEN din .env) se păstrează doar în
-      // acest browser și se trimite ca X-Admin-Token la rutele protejate.
-      if (adminToken) localStorage.setItem('alexia_admin_token', adminToken);
-      else localStorage.removeItem('alexia_admin_token');
+      const effectiveToken = adminToken || localStorage.getItem('alexia_admin_token');
+      if (effectiveToken) localStorage.setItem('alexia_admin_token', effectiveToken);
     } catch {}
     setUser(adminUser);
     setAuthLoading(false);
@@ -6078,20 +6122,62 @@ export default function App() {
                     <input
                       type="text"
                       readOnly
-                      value={zrokStatus?.publicUrl || (typeof window !== 'undefined' ? window.location.href : '')}
+                      value={
+                        mobileAdminToken
+                          ? `${zrokStatus?.publicUrl || (typeof window !== 'undefined' ? window.location.href : '')}#adm=${mobileAdminToken}`
+                          : (zrokStatus?.publicUrl || (typeof window !== 'undefined' ? window.location.href : ''))
+                      }
                       className="flex-1 h-10 px-3.5 bg-[#05070B] border border-white/[0.1] rounded-xl text-xs font-mono text-emerald-300 select-all"
                     />
                     <button
                       onClick={() => {
-                        const target = zrokStatus?.publicUrl || (typeof window !== 'undefined' ? window.location.href : '');
+                        const base = zrokStatus?.publicUrl || (typeof window !== 'undefined' ? window.location.href : '');
+                        const target = mobileAdminToken ? `${base}#adm=${mobileAdminToken}` : base;
                         navigator.clipboard.writeText(target);
-                        setActionNotice({ type: 'success', text: 'Link copiat pentru telefon/PC.' });
+                        setActionNotice({ type: 'success', text: 'Link mobil cu autologin copiat.' });
                       }}
                       className="h-10 px-4 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold rounded-xl text-xs flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
                     >
                       <Copy className="w-3.5 h-3.5" />
-                      <span>Copiază Link</span>
+                      <span>Copiază Link Mobil</span>
                     </button>
+                  </div>
+
+                  <div className="p-3.5 bg-[#05070B] border border-white/[0.08] rounded-xl text-xs text-slate-300 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-white flex items-center gap-1.5">
+                        <span>🔐</span>
+                        <span>Autorizare Google Login pentru Tunel (Firebase Auth)</span>
+                      </span>
+                      <a
+                        href="https://console.firebase.google.com/project/adroit-timer-dz37z/authentication/settings"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-[11px] text-emerald-400 hover:underline flex items-center gap-1"
+                      >
+                        <span>Firebase Console</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      Pentru a permite autentificarea Google pe mobil/tunel fără erori de domeniu neautorizat, adaugă în Firebase Console &rarr; Authentication &rarr; Settings &rarr; Authorized domains domeniile:
+                    </p>
+                    <div className="flex flex-wrap gap-2 pt-0.5">
+                      {['shares.zrok.io', 'trycloudflare.com'].map((dom) => (
+                        <button
+                          key={dom}
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard.writeText(dom);
+                            setActionNotice({ type: 'success', text: `Domeniul ${dom} a fost copiat în clipboard.` });
+                          }}
+                          className="px-2 py-0.5 rounded bg-white/[0.05] border border-white/[0.1] hover:border-emerald-500/50 text-[11px] font-mono text-emerald-300 flex items-center gap-1 cursor-pointer"
+                        >
+                          <Copy className="w-3 h-3" />
+                          <span>{dom}</span>
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
 
@@ -6140,30 +6226,77 @@ export default function App() {
                   </span>
                 </div>
 
-                {zrokStatus?.isRunning && zrokStatus?.publicUrl && (
-                  <div className="p-4 bg-[#05070B] border border-emerald-500/35 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="text-[11px] font-mono text-emerald-400 uppercase">URL Public Activ</div>
-                      <div className="font-mono text-sm font-semibold text-white truncate">{zrokStatus.publicUrl}</div>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        onClick={() => handleCopyZrokUrl(zrokStatus.publicUrl!)}
-                        className="h-9 px-3 bg-white/[0.06] text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                      >
-                        {zrokCopiedUrl ? <CheckCheck className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                        <span>{zrokCopiedUrl ? 'Copiat' : 'Copiază'}</span>
-                      </button>
-                      <a
-                        href={zrokStatus.publicUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="h-9 px-3 bg-emerald-500 text-slate-950 rounded-lg text-xs font-semibold flex items-center gap-1.5"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        <span>Deschide</span>
-                      </a>
-                    </div>
+                {(zrokStatus?.zrokUrl || zrokStatus?.cloudflareUrl || zrokStatus?.publicUrl) && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    {zrokStatus?.zrokUrl && (
+                      <div className="p-4 bg-[#05070B] border border-emerald-500/35 rounded-xl flex flex-col justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-[11px] font-mono text-emerald-400 uppercase flex items-center gap-1.5">
+                            <span>🌐</span>
+                            <span>Tunel Zrok Public</span>
+                            {zrokStatus.tunnelProvider === 'zrok' && zrokStatus.isRunning && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px]">Activ acum</span>
+                            )}
+                          </div>
+                          <div className="font-mono text-sm font-semibold text-white truncate mt-1">{zrokStatus.zrokUrl}</div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyZrokUrl(zrokStatus.zrokUrl!)}
+                            className="h-8 px-3 bg-white/[0.06] text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>Copiază</span>
+                          </button>
+                          <a
+                            href={zrokStatus.zrokUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="h-8 px-3 bg-emerald-500 text-slate-950 rounded-lg text-xs font-semibold flex items-center gap-1.5"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>Deschide</span>
+                          </a>
+                        </div>
+                      </div>
+                    )}
+
+                    {(zrokStatus?.cloudflareUrl || (zrokStatus?.tunnelProvider === 'cloudflare' && zrokStatus?.publicUrl)) && (
+                      <div className="p-4 bg-[#05070B] border border-sky-500/35 rounded-xl flex flex-col justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-[11px] font-mono text-sky-400 uppercase flex items-center gap-1.5">
+                            <span>☁️</span>
+                            <span>Tunel Cloudflare Quick</span>
+                            {zrokStatus.tunnelProvider === 'cloudflare' && zrokStatus.isRunning && (
+                              <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 text-[10px]">Activ acum</span>
+                            )}
+                          </div>
+                          <div className="font-mono text-sm font-semibold text-white truncate mt-1">
+                            {zrokStatus.cloudflareUrl || zrokStatus.publicUrl}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyZrokUrl(zrokStatus.cloudflareUrl || zrokStatus.publicUrl!)}
+                            className="h-8 px-3 bg-white/[0.06] text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>Copiază</span>
+                          </button>
+                          <a
+                            href={zrokStatus.cloudflareUrl || zrokStatus.publicUrl!}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="h-8 px-3 bg-sky-500 text-slate-950 rounded-lg text-xs font-semibold flex items-center gap-1.5"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>Deschide</span>
+                          </a>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -6315,8 +6448,32 @@ export default function App() {
                       </div>
                     )}
                     {zrokStatus.authPaused && (
-                      <div className="text-[11px] text-amber-300">
-                        Repornirea automată este oprită după 401 până la introducerea unui token nou.
+                      <div className="text-[11px] text-amber-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1.5">
+                        <span>Repornirea automată este oprită după 401 până la introducerea unui token nou sau resetare.</span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setZrokActionLoading(true);
+                            try {
+                              const res = await authedFetch('/api/zrok/reset-error', { method: 'POST' });
+                              const data = await res.json();
+                              if (res.ok) {
+                                setZrokStatus((data.status || data) as ZrokStatus);
+                                setActionNotice({ type: 'success', text: 'Eroarea și pauza 401 au fost resetate. Poți porni tunelul sau Cloudflare.' });
+                              } else {
+                                setActionNotice({ type: 'error', text: data?.error || 'Eroare la resetarea erorii.' });
+                              }
+                            } catch (e: any) {
+                              setActionNotice({ type: 'error', text: e?.message || 'Eroare de rețea la resetarea erorii.' });
+                            } finally {
+                              setZrokActionLoading(false);
+                            }
+                          }}
+                          disabled={zrokActionLoading}
+                          className="h-7 px-3 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 rounded-lg font-semibold text-[11px] flex items-center justify-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-50"
+                        >
+                          Resetează Pauza 401
+                        </button>
                       </div>
                     )}
                   </div>

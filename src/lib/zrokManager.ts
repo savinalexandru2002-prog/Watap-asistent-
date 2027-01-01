@@ -22,6 +22,8 @@ export interface ZrokSettings {
   autoStart: boolean;
   basicAuth: string;
   lastPublicUrl: string;
+  lastZrokUrl?: string;
+  lastCloudflareUrl?: string;
   authPauseUntilMs?: number;
   lastFailedAuthTokenHash?: string;
 }
@@ -34,6 +36,8 @@ export interface ZrokStatusSnapshot {
   isEnabled: boolean;
   isRunning: boolean;
   publicUrl: string | null;
+  zrokUrl: string | null;
+  cloudflareUrl: string | null;
   tunnelProvider: 'zrok' | 'cloudflare' | null;
   tunnelState?: ZrokTunnelState;
   statusLabel?: string;
@@ -816,6 +820,8 @@ export function resetZrokSettingsForTest(): void {
     autoStart: process.env.ZROK_AUTO_START === 'true',
     basicAuth: '',
     lastPublicUrl: '',
+    lastZrokUrl: '',
+    lastCloudflareUrl: '',
     authPauseUntilMs: 0,
     lastFailedAuthTokenHash: '',
   };
@@ -849,6 +855,8 @@ async function loadZrokSettings(): Promise<ZrokSettings> {
         autoStart: typeof parsed.autoStart === 'boolean' ? parsed.autoStart : process.env.ZROK_AUTO_START === 'true',
         basicAuth: decryptedBasicAuth || '',
         lastPublicUrl: parsed.lastPublicUrl || '',
+        lastZrokUrl: parsed.lastZrokUrl || '',
+        lastCloudflareUrl: parsed.lastCloudflareUrl || '',
         authPauseUntilMs: effectiveAuthPauseUntilMs,
         lastFailedAuthTokenHash:
           authPauseStateVersion > 0
@@ -885,6 +893,8 @@ async function saveZrokSettings(partial: Partial<ZrokSettings>): Promise<void> {
         basicAuthEncrypted,
         hasBasicAuthStored: Boolean(zrokSettingsCache.basicAuth),
         lastPublicUrl: zrokSettingsCache.lastPublicUrl,
+        lastZrokUrl: zrokSettingsCache.lastZrokUrl || '',
+        lastCloudflareUrl: zrokSettingsCache.lastCloudflareUrl || '',
         authPauseUntilMs: zrokSettingsCache.authPauseUntilMs || 0,
         lastFailedAuthTokenHash: zrokSettingsCache.lastFailedAuthTokenHash || '',
       };
@@ -1179,12 +1189,26 @@ async function buildStatusSnapshot(): Promise<ZrokStatusSnapshot> {
     statusLabel = manualStoppedAtRo ? `Oprit de proprietar (${manualStoppedAtRo})` : 'Oprit de proprietar';
   }
 
+  const activeZrokUrl = isLive && activeTunnelProvider === 'zrok' ? zrokPublicUrl : null;
+  const activeCloudflareUrl = isLive && activeTunnelProvider === 'cloudflare' ? zrokPublicUrl : null;
+  const zrokUrl = activeZrokUrl || settings.lastZrokUrl || null;
+  const cloudflareUrl = activeCloudflareUrl || settings.lastCloudflareUrl || null;
+
+  if (activeZrokUrl && activeZrokUrl !== settings.lastZrokUrl) {
+    await saveZrokSettings({ lastZrokUrl: activeZrokUrl });
+  }
+  if (activeCloudflareUrl && activeCloudflareUrl !== settings.lastCloudflareUrl) {
+    await saveZrokSettings({ lastCloudflareUrl: activeCloudflareUrl });
+  }
+
   return {
     binaryInstalled,
     version,
     isEnabled,
     isRunning: isLive,
     publicUrl: isLive ? zrokPublicUrl : null,
+    zrokUrl,
+    cloudflareUrl,
     tunnelProvider: isLive ? activeTunnelProvider : null,
     tunnelState,
     statusLabel,

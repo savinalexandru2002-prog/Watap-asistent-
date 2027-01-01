@@ -3,6 +3,7 @@ import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
+import { createHash } from 'crypto';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import dotenv from 'dotenv';
@@ -71,6 +72,7 @@ import {
   isTunnelProxiedRequest,
   verifyZrokBasicAuthHeader,
   getMaskedZrokJournalForDisplay,
+  clearZrokAuthPauseAsync,
 } from './src/lib/zrokManager.ts';
 import { generateWhatsAppVoiceNote, generateWhatsAppVideoClip } from './src/lib/mediaGenerator.ts';
 import {
@@ -93,7 +95,8 @@ import {
   buildGeneratedImageEndpointUrl,
   verifyAndRepairThemeList,
 } from './src/lib/webImageEngine.ts';
-import { requireAdmin, requireUser, requireApprovedUser, AuthRequest } from './src/middleware/auth.ts';
+import { requireAdmin, requireUser, requireApprovedUser, AuthRequest, getEffectiveAdminToken, setDynamicAdminToken } from './src/middleware/auth.ts';
+import firebaseConfig from './firebase-applet-config.json';
 import {
   listManagedUsers,
   setManagedUserStatus,
@@ -5843,6 +5846,16 @@ export function registerZrokRoutes(
     }
   });
 
+  app.post('/api/zrok/reset-error', authMiddleware, async (_req, res) => {
+    try {
+      await clearZrokAuthPauseAsync();
+      const status = await getZrokStatus();
+      res.json({ success: true, status: { ...status, logs: getMaskedZrokJournalForDisplay() } });
+    } catch (e: any) {
+      res.status(500).json({ error: sanitizeTunnelError(e?.message || 'Error resetting zrok error') });
+    }
+  });
+
   app.post('/api/zrok/test', authMiddleware, async (_req, res) => {
     try {
       const report = await runZrokDiagnostics(Number(getPort()));
@@ -10155,6 +10168,34 @@ Text de tradus:
     });
   });
 
+  app.get('/api/auth/domain-info', (_req, res) => {
+    res.json({
+      success: true,
+      projectId: firebaseConfig.projectId,
+      firebaseConsoleUrl: `https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`,
+      suggestedDomains: ['shares.zrok.io', 'trycloudflare.com'],
+    });
+  });
+
+  app.get('/api/auth/mobile-credentials', requireAdmin, (_req, res) => {
+    res.json({
+      success: true,
+      adminToken: getEffectiveAdminToken(),
+      firebaseConsoleUrl: `https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`,
+      suggestedDomains: ['shares.zrok.io', 'trycloudflare.com'],
+    });
+  });
+
+  app.post('/api/auth/verify-token', (req, res) => {
+    const candidate = String(req.body?.adminToken || '').trim();
+    if (!candidate) return res.status(400).json({ success: false, error: 'Token lipsă.' });
+    const effective = getEffectiveAdminToken();
+    if (effective && candidate === effective) {
+      return res.json({ success: true, valid: true });
+    }
+    return res.status(401).json({ success: false, error: 'Token admin invalid.' });
+  });
+
   app.post('/api/links/inspect', requireAdmin, async (req, res) => {
     const rawUrl = String(req.body?.url || '').trim();
     if (!rawUrl) {
@@ -10661,21 +10702,29 @@ Text de tradus:
 
   app.get('/api/calendar/events', requireApprovedUser, async (_req, res) => {
     try {
-      const raw = await getSetting('alexia_calendar_events_v1');
-      const events = raw ? JSON.parse(raw) : [];
-      res.json({ success: true, events });
+      const raw = await getSetting('alexia_calendar_payload_v2');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return res.json({ success: true, events: parsed.events || [], birthdays: parsed.birthdays || [] });
+      }
+      const rawOld = await getSetting('alexia_calendar_events_v1');
+      const events = rawOld ? JSON.parse(rawOld) : [];
+      res.json({ success: true, events, birthdays: [] });
     } catch {
-      res.json({ success: true, events: [] });
+      res.json({ success: true, events: [], birthdays: [] });
     }
   });
 
   app.post('/api/calendar/events', requireApprovedUser, async (req, res) => {
     try {
       const events = Array.isArray(req.body?.events) ? req.body.events : [];
+      const birthdays = Array.isArray(req.body?.birthdays) ? req.body.birthdays : [];
+      const payload = JSON.stringify({ events, birthdays });
+      await setSetting('alexia_calendar_payload_v2', payload);
       await setSetting('alexia_calendar_events_v1', JSON.stringify(events));
-      res.json({ success: true, events });
+      res.json({ success: true, events, birthdays });
     } catch (e: any) {
-      res.status(500).json({ success: false, error: e?.message || 'Eroare la salvarea evenimentelor' });
+      res.status(500).json({ success: false, error: e?.message || 'Eroare la salvarea calendarului' });
     }
   });
 
@@ -10718,6 +10767,23 @@ Text de tradus:
     await warmDbPoolOnce().catch(() => {});
     await loadAutonomousPersistedState().catch(() => {});
     await initStagedProtectedConfirmations(getSetting).catch(() => {});
+    const initServerAdminToken = async () => {
+      if (process.env.ADMIN_API_TOKEN && process.env.ADMIN_API_TOKEN.trim()) {
+        setDynamicAdminToken(process.env.ADMIN_API_TOKEN.trim());
+        return;
+      }
+      try {
+        const saved = await getSetting('admin_api_token');
+        if (saved && saved.trim()) {
+          setDynamicAdminToken(saved.trim());
+        } else {
+          const generated = createHash('sha256').update(`alexia-owner-${Date.now()}-${Math.random()}`).digest('hex').slice(0, 32);
+          await setSetting('admin_api_token', generated);
+          setDynamicAdminToken(generated);
+        }
+      } catch {}
+    };
+
     await Promise.allSettled([
       initTeamNotebook(getSetting, __dirname),
       initTeamGovernanceState(getSetting, __dirname),
@@ -10730,6 +10796,7 @@ Text de tradus:
       initSmartAlerts(),
       loadBackgroundTheme(),
       initClassroomExperiment(getConfiguredExperimentAis()),
+      initServerAdminToken(),
     ]);
   })();
   await Promise.race([

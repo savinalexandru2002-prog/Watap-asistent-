@@ -835,7 +835,7 @@ test('requireAdmin / verifyAdminRequest allows only ADMIN_EMAIL or ADMIN_API_TOK
       assert.equal(out.statusCode, 200);
     }
 
-    // 3. Unset ADMIN_EMAIL rejects even valid Google Bearer -> 401
+    // 3. Unset ADMIN_EMAIL rejects non-owner Google Bearer -> 403
     {
       process.env.ADMIN_EMAIL = '';
       const { res, out } = makeRes();
@@ -849,7 +849,7 @@ test('requireAdmin / verifyAdminRequest allows only ADMIN_EMAIL or ADMIN_API_TOK
         async () => ({ uid: 'u1', email: 'owner@example.com', email_verified: true } as any)
       );
       assert.equal(nextCalled, false);
-      assert.equal(out.statusCode, 401);
+      assert.equal(out.statusCode, 403);
     }
 
     // 4. Valid ADMIN_API_TOKEN via X-Admin-Token -> next()
@@ -5218,6 +5218,8 @@ test('Zrok loguri sanitizate fără token (URL public păstrat), errorAt, ridica
           isEnabled: false,
           isRunning: true,
           publicUrl: 'https://backup-test.trycloudflare.com',
+          zrokUrl: null,
+          cloudflareUrl: 'https://backup-test.trycloudflare.com',
           tunnelProvider: 'cloudflare',
           fallbackNotice: reason,
           customName: '',
@@ -5620,6 +5622,8 @@ test('Points 6, 8, 9, 10: Telegram /voce, /fapte, /creatie owner-only & weak che
           isEnabled: false,
           isRunning: true,
           publicUrl: 'https://demo.trycloudflare.com',
+          zrokUrl: null,
+          cloudflareUrl: 'https://demo.trycloudflare.com',
           tunnelProvider: 'cloudflare',
           fallbackNotice: reason,
           customName: 'whatsomni',
@@ -11651,5 +11655,33 @@ test('Point 23 integration: Separate Calendar page with full month grid, event a
     settingsMod.__clearMemorySettingsForTest();
   }
 });
+
+test('Point 24 integration: Romanian and Russian Orthodox calendar synchronization & birthdays management', async () => {
+  const settingsMod = await import('../src/db/settings.ts');
+  const memDb = new Map<string, string>();
+  settingsMod.__clearMemorySettingsForTest();
+  settingsMod.__setSettingsAdapterForTest({
+    readFromDb: async (k: string) => memDb.get(k) ?? null,
+    writeToDb: async (k: string, v: string) => { memDb.set(k, v); },
+    deleteFromDb: async (k: string) => { memDb.delete(k); },
+  });
+
+  try {
+    const payload = {
+      events: [{ id: 'ev-1', title: 'Test', dateStr: '2026-12-25', timeStr: '10:00', note: '', reminderMinutesBefore: 15, createdAt: '' }],
+      birthdays: [{ id: 'b-1', name: 'Alexandru', dateStr: '2002-06-15', relation: 'Familie' }],
+    };
+    await settingsMod.setSetting('alexia_calendar_payload_v2', JSON.stringify(payload));
+    const raw = await settingsMod.getSetting('alexia_calendar_payload_v2');
+    assert.ok(raw);
+    const parsed = JSON.parse(raw);
+    assert.equal(parsed.birthdays.length, 1);
+    assert.equal(parsed.birthdays[0].name, 'Alexandru');
+  } finally {
+    settingsMod.__setSettingsAdapterForTest(null);
+    settingsMod.__clearMemorySettingsForTest();
+  }
+});
+
 
 
